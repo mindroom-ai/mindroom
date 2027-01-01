@@ -162,6 +162,7 @@ def create_configured_embedder(
             host=settings.host,
             api_key=settings.api_key,
             before_memory_request=before_memory_request,
+            sends_batches=vector_memory,
         )
 
     if settings.provider == "vertex_ai":

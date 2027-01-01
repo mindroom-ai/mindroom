@@ -7,9 +7,9 @@ import json
 from datetime import UTC, datetime
 from functools import partial
 from importlib.resources import files
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, SkipValidation, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SkipValidation
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyError, require_memory_llm_allowed, require_vector_embedder_allowed
@@ -63,23 +63,22 @@ _RESERVED_METADATA_KEYS = frozenset(
 _EXTRACTION_INSTRUCTIONS = files("mindroom.memory").joinpath("_mem0_2_2_1_extraction.txt").read_text(encoding="utf-8")
 
 
+def _validate_fact_text(text: str) -> str:
+    """Keep the nonblank check local; older Ollama servers reject unanchored schema patterns."""
+    if not text.strip():
+        msg = "Extracted fact text must not be blank"
+        raise ValueError(msg)
+    return text
+
+
 class _ExtractedFact(BaseModel):
     model_config = ConfigDict(strict=True)
 
-    text: str = Field(min_length=1)
+    text: Annotated[str, Field(min_length=1), AfterValidator(_validate_fact_text)]
     # Advertise the supported fields to schema-enforcing providers without letting optional metadata reject facts.
     id: SkipValidation[str | None] = None
     attributed_to: SkipValidation[str | None] = None
     linked_memory_ids: SkipValidation[list[str] | None] = None
-
-    @field_validator("text")
-    @classmethod
-    def _nonblank_text(cls, text: str) -> str:
-        """Keep the nonblank check local; older Ollama servers reject unanchored schema patterns."""
-        if not text.strip():
-            msg = "Extracted fact text must not be blank"
-            raise ValueError(msg)
-        return text
 
 
 class _ExtractedFacts(BaseModel):

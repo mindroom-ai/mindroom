@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -1081,23 +1082,74 @@ async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_clien
     assert opened._client.is_closed
 
 
-@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.asyncio
+async def test_ollama_vector_embedder_sends_extracted_facts_in_one_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native memory sends an extraction's documents in one request and keeps vector order."""
+    paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA})
+    config = Config(memory={"embedder": {"provider": "ollama", "config": {"model": "embed-model"}}})
+    facts = {"The launch is Friday.": [1.0, 0.0], "The launch is in Paris.": [0.0, 1.0]}
+
+    def respond(_request: SentRequest) -> httpx.Response:
+        inputs = wire.body()["input"]
+        texts = [inputs] if isinstance(inputs, str) else inputs
+        return httpx.Response(200, json={"embeddings": [facts[text] for text in texts]})
+
+    wire = Wire(respond)
+    monkeypatch.setattr(ollama_embedder, "AsyncClient", partial(ollama.AsyncClient, transport=wire.transport))
+    async with (
+        wire.client,
+        open_memory_embedder(
+            config,
+            paths,
+            before_request=lambda: require_vector_embedder_allowed(config, config),
+        ) as embedder,
+    ):
+        vectors = await embedder.aembed(list(facts), purpose="document")
+
+    assert [request.url.path for request in wire.requests] == ["/api/embed"]
+    assert wire.body()["input"] == list(facts)
+    assert vectors == list(facts.values())
+
+
+@pytest.mark.parametrize(
+    ("status", "revoke_after", "expected_paths"),
+    [
+        (401, None, ["/api/embed"]),
+        (404, None, ["/api/embed", "/api/pull", "/api/embed"]),
+        (404, "/api/embed", ["/api/embed"]),
+        (404, "/api/pull", ["/api/embed", "/api/pull"]),
+    ],
+    ids=["auth-rejected", "model-missing", "blocked-before-pull", "blocked-before-reissue"],
+)
 @pytest.mark.asyncio
 async def test_ollama_vector_embedder_only_pulls_a_missing_model_and_closes_transport(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    revoke_after: str | None,
+    expected_paths: list[str],
 ) -> None:
-    """A first-use model download must not turn an auth rejection into another request."""
+    """Only a missing model triggers a pull, and each subsequent request still needs live policy approval."""
     (tmp_path / ".env").write_text("OLLAMA_API_KEY=dotenv-key\n")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA})
     config = Config(memory={"embedder": {"provider": "ollama", "config": {"model": "embed-model"}}})
-    wire = Wire(
-        httpx.Response(status, json={"error": "model not found" if status == 404 else "test-ollama-key"}),
-        httpx.Response(200, json={"status": "success"}),
-        httpx.Response(200, json={"embeddings": [[1, 2]]}),
-    )
+    facts = ["first fact", "second fact"]
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+
+    def respond(request: SentRequest) -> httpx.Response:
+        if request.url.path == revoke_after:
+            config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+        if request.url.path == "/api/pull":
+            return httpx.Response(200, json={"status": "success"})
+        if len(wire.requests) == 1:
+            return httpx.Response(status, json={"error": "model not found" if status == 404 else "unauthorized"})
+        return httpx.Response(200, json={"embeddings": vectors})
+
+    wire = Wire(respond)
     clients: list[ollama.AsyncClient] = []
 
     def client(*, host: str | None, headers: dict[str, str] | None) -> ollama.AsyncClient:
@@ -1106,21 +1158,24 @@ async def test_ollama_vector_embedder_only_pulls_a_missing_model_and_closes_tran
         return result
 
     monkeypatch.setattr(ollama_embedder, "AsyncClient", client)
-    async with wire.client, open_memory_embedder(config, paths, before_request=lambda: None) as embedder:
+    async with (
+        wire.client,
+        open_memory_embedder(
+            config,
+            paths,
+            before_request=lambda: require_vector_embedder_allowed(config, config),
+        ) as embedder,
+    ):
         if status == 401:
             with pytest.raises(EmbedderRequestError, match=r"^embedder authentication failed \(HTTP 401\)$"):
-                await embedder.aembed(["query"], purpose="query")
+                await embedder.aembed(facts, purpose="document")
+        elif revoke_after is not None:
+            with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+                await embedder.aembed(facts, purpose="document")
         else:
-            assert await embedder.aembed(["query"], purpose="query") == [[1, 2]]
-    assert [request.url.path for request in wire.requests] == (
-        ["/api/embed"]
-        if status == 401
-        else [
-            "/api/embed",
-            "/api/pull",
-            "/api/embed",
-        ]
-    )
+            assert await embedder.aembed(facts, purpose="document") == vectors
+    assert [request.url.path for request in wire.requests] == expected_paths
+    assert all(wire.body(i)["input"] == facts for i, path in enumerate(expected_paths) if path == "/api/embed")
     assert all("Authorization" not in request.headers for request in wire.requests)
     [opened] = clients
     assert opened._client.is_closed
