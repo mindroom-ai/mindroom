@@ -71,6 +71,7 @@ from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
+from mindroom.providers.pipeline.retry import retrying_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
@@ -222,7 +223,7 @@ async def open_extraction_provider(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> AsyncIterator[ModelProvider]:
-    """Open a memory helper route with ordinary dispatch accounting, but no chat fallback, retry or deadline."""
+    """Open a memory route with per-attempt policy and accounting, without chat fallback or deadlines."""
 
     def check_policy() -> None:
         require_memory_llm_allowed(config, live=live_runtime_config())
@@ -260,7 +261,10 @@ async def open_extraction_provider(
             if isinstance(adapter, ChatAdapter):
                 # Existing compatible memory endpoints need JSON object mode, not necessarily JSON Schema mode.
                 adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
-            yield WrappedProvider(adapter, guard)
+            provider = WrappedProvider(adapter, guard)
+            if model.provider in {"openai", "openrouter", "anthropic"}:
+                provider = WrappedProvider(provider, partial(retrying_stream, wire_retries=2))
+            yield provider
         finally:
             if (close := getattr(adapter, "aclose", None)) is not None:
                 await run_coroutine_until_complete(close())

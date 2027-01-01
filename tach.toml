@@ -144,6 +144,7 @@ depends_on = ["mindroom.llm", "mindroom.providers.openai"]
 path = "mindroom.embeddings.openai_embedder"
 depends_on = [
     "mindroom.embeddings.errors",
+    "mindroom.embeddings.retry",
     "mindroom.model_defaults",
     "mindroom.providers.errors",
     "mindroom.providers.model_http_client",
@@ -12868,7 +12869,7 @@ depends_on = [
     "mindroom.knowledge.chunk_context",
     "mindroom.knowledge.collections",
     "mindroom.knowledge.corpus_signature",
-    "mindroom.knowledge.index_retry",
+    "mindroom.embeddings.retry",
     "mindroom.knowledge.readers",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -12941,9 +12942,9 @@ depends_on = [
 visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager"]
 
 [[modules]]
-path = "mindroom.knowledge.index_retry"
+path = "mindroom.embeddings.retry"
 depends_on = ["mindroom.embeddings.errors", "mindroom.logging_config"]
-visibility = ["mindroom.knowledge.file_indexer"]
+visibility = ["mindroom.embeddings.openai_embedder", "mindroom.knowledge.file_indexer"]
 
 [[modules]]
 path = "mindroom.knowledge.git_source"

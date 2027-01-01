@@ -156,7 +156,7 @@ async def extraction_wire(
 ) -> AsyncIterator[Wire]:
     """Run the real Messages API adapter against canned SSE, leaving the store and helper unchanged."""
     del embedder
-    wire = Wire(lambda _request: claude_reply[0])
+    wire = Wire(lambda _request: claude_reply.pop(0) if len(claude_reply) > 1 else claude_reply[0])
     build = anthropic_adapter.build_provider
     monkeypatch.setattr(
         anthropic_adapter,
@@ -316,9 +316,32 @@ async def test_claude_reply_that_starts_with_thinking_stores_its_extracted_memor
 
 
 @pytest.mark.asyncio
+async def test_claude_extraction_recovers_from_transient_failure(
+    config: Config,
+    claude_reply: list[httpx.Response],
+    extraction_wire: Wire,
+) -> None:
+    """A transient Messages API rejection must not discard the fact or replay the whole add."""
+    claude_reply[:] = [
+        httpx.Response(503, headers={"Retry-After": "0.001"}),
+        _claude_reply(facts=["Saved after recovery"], thinking_first=False),
+    ]
+    paths = runtime_paths_for(config)
+    added = await add_agent_memory("Remember my notes.", "general", config, paths)
+    assert added is not None
+    assert added.status == "created"
+    assert len(extraction_wire.requests) == 2
+    assert extraction_wire.body(0) == extraction_wire.body(1)
+    assert [row["memory"] for row in await list_all_agent_memories("general", config, paths)] == [
+        "Saved after recovery",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_memory_model_call_reaches_the_memory_tool_without_the_rejected_key(
     config: Config,
     claude_reply: list[httpx.Response],
+    extraction_wire: Wire,
 ) -> None:
     """A genuine Messages API rejection must reach the tool without disclosing credentials."""
     rejected_key = "sk-ant-" + "api03-" + "Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe9Dc8Ba7"
@@ -340,6 +363,7 @@ async def test_a_failed_memory_model_call_reaches_the_memory_tool_without_the_re
     assert result.startswith("Failed to store memory:")
     assert "invalid x-api-key" in result or "401" in result
     assert rejected_key not in result
+    assert len(extraction_wire.requests) == 1
 
 
 @pytest.mark.asyncio

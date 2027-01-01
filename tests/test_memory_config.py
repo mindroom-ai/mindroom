@@ -6,6 +6,7 @@ import asyncio
 import re
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -13,6 +14,7 @@ import ollama
 import openai
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyError, require_vector_embedder_allowed
@@ -29,6 +31,7 @@ from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
 from mindroom.embeddings import ollama_embedder, openai_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, resolve_embedder_settings
+from mindroom.llm.errors import ProviderError
 from mindroom.memory._vector_backend import _ExtractedFacts
 from mindroom.memory.config import memory_model_config, open_memory_embedder, vector_collection_name
 from mindroom.memory.vector_store import vector_memory_path
@@ -38,6 +41,7 @@ from mindroom.path_globs import matches_root_glob
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.ollama import adapter as ollama_adapter
 from mindroom.providers.openai.chat import ChatAdapter
+from mindroom.providers.pipeline import wrapped
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.memory_test_support import wire_openai_extraction
 from tests.providers.family_support import chat_chunk
@@ -722,6 +726,113 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_count", [1, 2, 3])
+async def test_extraction_retries_transient_dispatches_and_accounts_only_for_actual_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_count: int,
+) -> None:
+    """Retry only the selected route twice, recording each HTTP attempt and exactly one reported usage."""
+    config = Config(memory={"llm": {"provider": "openai", "config": {"model": "test", "api_key": "test-key"}}})
+    paths = _runtime_paths(tmp_path, {})
+    wire = Wire(
+        *(
+            httpx.Response(
+                status,
+                headers={"Retry-After": "0.001"},
+                json={"error": {"message": "Do not log this synthetic memory content"}},
+            )
+            for status in (429, 503, 503)[:failure_count]
+        ),
+        sse_response(
+            [
+                chat_chunk({"content": '{"facts":["A fact"]}'}),
+                chat_chunk({}, finish_reason="stop"),
+                chat_chunk(None),
+                "[DONE]",
+            ],
+        ),
+    )
+    wire_openai_extraction(monkeypatch, wire)
+    billed: list[HelperUsage] = []
+    async with (
+        wire.client,
+        provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
+    ):
+
+        async def complete() -> HelperUsage:
+            result = await complete_prompt_with_failed_usage(
+                model,
+                "A fact",
+                schema=_ExtractedFacts,
+                on_failed_usage=billed.append,
+            )
+            assert result.content == _ExtractedFacts(facts=["A fact"])
+            return result.usage
+
+        with capture_logs() as logs:
+            if failure_count == 3:
+                with pytest.raises(ProviderError):
+                    await complete()
+            else:
+                billed.append(await complete())
+    retries = [entry for entry in logs if entry.get("event") == "provider_request_retried"]
+    assert len(retries) == min(failure_count, 2)
+    assert all(entry.get("error") is None for entry in retries)
+    [spent] = billed
+    assert len(wire.requests) == min(failure_count + 1, 3)
+    assert len(spent.provider_calls) == len(wire.requests)
+    assert len({call.provider_attempt_id for call in spent.provider_calls}) == len(wire.requests)
+    assert all(wire.body(i) == wire.body(0) for i in range(len(wire.requests)))
+    assert spent.metrics.tokens.total_tokens == (49 if failure_count < 3 else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["revoke", "cancel"])
+async def test_extraction_stops_in_retry_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """Cancellation or live policy denial during backoff must not dispatch again."""
+    config = Config(memory={"llm": {"provider": "openai", "config": {"model": "test", "api_key": "test-key"}}})
+    paths = _runtime_paths(tmp_path, {})
+    wire = Wire(httpx.Response(429))
+    wire_openai_extraction(monkeypatch, wire)
+    live = config
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def backoff(_delay: float) -> None:
+        waiting.set()
+        await release.wait()
+
+    monkeypatch.setattr(wrapped, "asyncio", SimpleNamespace(sleep=backoff))
+    failed: list[HelperUsage] = []
+    async with (
+        wire.client,
+        provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
+        asyncio.TaskGroup() as group,
+    ):
+
+        async def extract() -> None:
+            with pytest.raises(asyncio.CancelledError if cancel else AIPolicyError):
+                await complete_prompt_with_failed_usage(model, "A fact", on_failed_usage=failed.append)
+
+        with live_config_context(lambda: live):
+            task = group.create_task(extract())
+        async with asyncio.timeout(3):
+            await waiting.wait()
+        if cancel:
+            task.cancel()
+        else:
+            live = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+        release.set()
+    [spent] = failed
+    assert len(wire.requests) == len(spent.provider_calls) == 1
+    assert spent.metrics.tokens.total_tokens == 0
+
+
+@pytest.mark.asyncio
 async def test_extraction_policy_revoked_while_chat_prepares_never_reaches_wire(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -982,20 +1093,61 @@ async def test_openai_vector_embedder_rechecks_policy_before_the_next_batch(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_embedder_clients")
-async def test_openai_vector_embedder_does_not_retry_after_rate_limit(
+@pytest.mark.parametrize("status", [429, 503, 401, 200])
+async def test_openai_vector_embedder_retries_only_transient_failed_batches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    status: int,
 ) -> None:
-    """A 429 cannot start a second attempt below the memory admission check."""
-    config = Config(memory={"embedder": {"provider": "openai", "config": {"model": "test", "api_key": "fake"}}})
+    """A retry repeats only the failed batch; credentials and malformed successful responses are terminal."""
+    config = Config(memory={"embedder": {"provider": "openai", "config": {"model": "test", "api_key": "test-key"}}})
     paths = _runtime_paths(tmp_path, {})
-
-    async def revoke(*_args: object, **_kwargs: object) -> None:
-        config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
-
-    wire = Wire(httpx.Response(429), httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]}))
+    transient = status in {429, 503}
+    failure = httpx.Response(status, json={"data": []}, headers={"Retry-After": "0.001"})
+    wire = Wire(
+        httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]}),
+        failure,
+        failure,
+        httpx.Response(200, json={"data": [{"index": 0, "embedding": [2.0]}]}),
+    )
     monkeypatch.setattr(openai_embedder, "MODEL_HTTP_CLIENT", wire.client)
-    monkeypatch.setattr(openai.AsyncOpenAI, "_sleep_for_retry", revoke)
+    monkeypatch.setattr(openai_embedder, "_MAX_TEXTS_PER_REQUEST", 1)
+    async with wire.client, open_memory_embedder(config, paths, before_request=lambda: None) as embedder:
+        if transient:
+            assert await embedder.aembed(["first", "second"], purpose="document") == [[1.0], [2.0]]
+        else:
+            with pytest.raises(EmbedderRequestError, match="401" if status == 401 else "0 embeddings for 1"):
+                await embedder.aembed(["first", "second"], purpose="document")
+    assert [wire.body(i)["input"] for i in range(len(wire.requests))] == [
+        "first",
+        *(["second"] * (3 if transient else 1)),
+    ]
+    assert all(request.headers["x-stainless-retry-count"] == "0" for request in wire.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_embedder_clients")
+@pytest.mark.parametrize("cancel", [False, True], ids=["revoke", "cancel"])
+async def test_openai_vector_embedder_stops_in_retry_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """A transient response cannot yield a second send after policy revocation or cancellation."""
+    config = Config(memory={"embedder": {"provider": "openai", "config": {"model": "test", "api_key": "test-key"}}})
+    paths = _runtime_paths(tmp_path, {})
+    failed = asyncio.Event()
+
+    def rate_limited(_request: SentRequest) -> httpx.Response:
+        failed.set()
+        return httpx.Response(429, headers={"Retry-After": "0.2"})
+
+    async def reject_sdk_retry(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("SDK retried below the policy check")
+
+    wire = Wire(rate_limited)
+    monkeypatch.setattr(openai_embedder, "MODEL_HTTP_CLIENT", wire.client)
+    monkeypatch.setattr(openai.AsyncOpenAI, "_sleep_for_retry", reject_sdk_retry)
     async with (
         wire.client,
         open_memory_embedder(
@@ -1003,7 +1155,19 @@ async def test_openai_vector_embedder_does_not_retry_after_rate_limit(
             paths,
             before_request=lambda: require_vector_embedder_allowed(config, config),
         ) as embedder,
+        asyncio.TaskGroup() as group,
     ):
-        with pytest.raises(EmbedderRequestError, match="429"):
-            await embedder.aembed(["synthetic memory"], purpose="query")
+
+        async def embed() -> None:
+            with pytest.raises(asyncio.CancelledError if cancel else AIPolicyError):
+                await embedder.aembed(["synthetic memory"], purpose="query")
+
+        task = group.create_task(embed())
+        async with asyncio.timeout(3):
+            await failed.wait()
+        assert not task.done()
+        if cancel:
+            task.cancel()
+        else:
+            config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
     assert len(wire.requests) == 1

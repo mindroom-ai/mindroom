@@ -20,6 +20,7 @@ from mindroom.llm.provider import STRUCTURED_OUTPUT_TOOL, json_output_prompt
 if TYPE_CHECKING:
     from mindroom.llm.provider import Capabilities, ModelTurn
 
+_JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 _MARKDOWN_KEY = re.compile(r'[*`#]?"([A-Za-z0-9_]+)"[*`#]?')
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1F\x7F]")
 _QUOTED_VALUE = re.compile(r'"(?P<key>[^"]+)"\s*:\s*"(?P<value>.*?)(?="\s*(?:,|\}))')
@@ -45,14 +46,24 @@ def structured_answer_text(turn: ModelTurn, capabilities: Capabilities) -> str:
     return turn.content
 
 
-def parse_structured[T: BaseModel](content: str, schema: type[T], *, lenient: bool) -> T | None:
+def parse_structured[T: BaseModel](
+    content: str,
+    schema: type[T],
+    *,
+    lenient: bool,
+    allow_fenced_json: bool = False,
+) -> T | None:
     """Read a model's text answer into ``schema``, or return None when it does not validate.
 
     Inline reasoning is dropped first (``_answer_text``). A route that enforces the schema answers with the object, so
     its answer is validated as it is. With ``lenient``, for a JSON-mode answer, the text is tried with code fences,
     markdown around keys, control characters, and unescaped quotes in values cleaned up, then each top-level JSON
-    object, merging several by the schema's fields.
+    object, merging several by the schema's fields. ``allow_fenced_json`` instead validates the whole answer,
+    optionally inside a single fence, without dropping reasoning text or repairing JSON.
     """
+    if allow_fenced_json:
+        fence = _JSON_FENCE.fullmatch(content.strip())
+        return _validated(fence[1] if fence else content, schema)
     content = _answer_text(content)
     parsed = _validated(content, schema)
     if parsed is not None or not lenient:

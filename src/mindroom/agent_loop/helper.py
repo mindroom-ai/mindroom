@@ -145,7 +145,7 @@ async def complete_prompt_with_failed_usage[T: BaseModel](
 ) -> HelperResult[T]:
     """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure.
 
-    Disable ``repair_json`` to validate a JSON-mode answer without repairing or merging objects.
+    Disable ``repair_json`` to validate one JSON answer, optionally fenced, without repairing or merging objects.
     """
     system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
@@ -177,7 +177,9 @@ async def complete_prompt_with_failed_usage[T: BaseModel](
     answered = count_turn_usage(metrics, turn, provider.identity)
     text = turn.content if schema is None else structured_answer_text(turn, capabilities)
     lenient = repair_json and capabilities.structured_output == "json_mode"
-    parsed = None if schema is None else parse_structured(text, schema, lenient=lenient)
+    parsed = (
+        None if schema is None else parse_structured(text, schema, lenient=lenient, allow_fenced_json=not repair_json)
+    )
     if schema is not None and parsed is None:
         logger.warning("helper_structured_output_unparsed", schema=schema.__name__)
     requests = ()

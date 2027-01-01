@@ -1,4 +1,4 @@
-"""Bounded retry for embedding work during knowledge indexing.
+"""Bounded retry for embedding work.
 
 One transient embedding failure used to abort an entire refresh, so a corpus
 large enough to hit any transient fault could never finish. Retrying here keeps
@@ -82,7 +82,7 @@ async def run_with_embedding_retry(
             if on_retry is not None:
                 on_retry()
             logger.debug(
-                "Retrying knowledge embedding after a transient failure",
+                "Retrying embedding after a transient failure",
                 attempt=attempt,
                 delay_seconds=round(delay_seconds, 3),
                 detail=describe_embedder_error(exc),

@@ -46,6 +46,7 @@ from mindroom.embeddings.errors import (
     openai_embedder_error,
 )
 from mindroom.embeddings.factory import create_configured_embedder
+from mindroom.embeddings.retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature, effective_mem0_embedder_signature
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.chunking import KnowledgeChunk
@@ -59,7 +60,6 @@ from mindroom.knowledge.collections import (
 from mindroom.knowledge.corpus_signature import scan_corpus
 from mindroom.knowledge.file_indexer import FileIndexer, _PreparedFile, max_concurrent_file_indexes
 from mindroom.knowledge.index_metadata import load_publication, publication_path, save_publication
-from mindroom.knowledge.index_retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.readers import read_knowledge_file
 from mindroom.knowledge.refresh_outcome import RefreshOutcome

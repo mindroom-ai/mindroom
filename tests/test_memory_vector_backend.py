@@ -280,35 +280,49 @@ async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "content",
+    ("content", "stop", "valid"),
     [
-        '{"facts":["A fact"],"error":"incomplete"}',
-        '{"facts":"incomplete"} {"facts":["A fact"]}',
+        pytest.param('```json\n{"facts":["A fact"]}\n```', "stop", True, id="json-fence"),
+        pytest.param('```\n{"facts":["A fact"]}\n```', "stop", True, id="bare-fence"),
+        pytest.param('{"facts":["A fact"],"error":"incomplete"}', "stop", False, id="extra-field"),
+        pytest.param('{"facts":"incomplete"} {"facts":["A fact"]}', "stop", False, id="mixed-objects"),
+        pytest.param('Here are the facts:\n```json\n{"facts":["A fact"]}\n```', "stop", False, id="prose"),
+        pytest.param('```\n{"facts":[]}\n```\n```\n{"facts":[]}\n```', "stop", False, id="multiple-fences"),
+        pytest.param('```json\n{"facts":["A fact"]}\n```', "length", False, id="truncated"),
+        pytest.param("", "length", False, id="empty-truncation"),
     ],
-    ids=["extra-field", "mixed-objects"],
 )
-async def test_malformed_chat_extraction_records_usage_but_writes_no_context(
+async def test_chat_extraction_only_accepts_one_strict_complete_object_and_records_usage(
     config: Config,
     monkeypatch: pytest.MonkeyPatch,
     content: str,
+    stop: str,
+    valid: bool,
 ) -> None:
-    """Use JSON object mode on the wire, without repairing an invalid answer into facts or a recent window."""
+    """Accept just the complete object with its optional fence, never repair or retry an invalid answer."""
     paths = runtime_paths_for(config)
     config.memory.llm = _MemoryLLMConfig(provider="openai", config={"api_key": "test-key", "model": "gpt-6-luna"})
     wire = Wire(
         sse_response(
-            [chat_chunk({"content": content}), chat_chunk({}, finish_reason="stop"), chat_chunk(None), "[DONE]"],
+            [chat_chunk({"content": content}), chat_chunk({}, finish_reason=stop), chat_chunk(None), "[DONE]"],
         ),
     )
     wire_openai_extraction(monkeypatch, wire)
     embedder = TestMemoryEmbedder()
     monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_args, **_kwargs: embedder)
     async with wire.client:
-        with pytest.raises(ValueError, match="invalid or incomplete facts"):
-            await add_agent_memory("Remember a private fact", "one", config, paths)
+        if valid:
+            result = await add_agent_memory("Remember a private fact", "one", config, paths)
+            assert result is not None
+            assert result.status == "created"
+            assert [fact["memory"] for fact in await _agent_facts(config)] == ["A fact"]
+        else:
+            with pytest.raises(ValueError, match="invalid or incomplete facts"):
+                await add_agent_memory("Remember a private fact", "one", config, paths)
+            assert not list(paths.storage_root.rglob("facts.sqlite3"))
+    assert len(wire.requests) == 1
     assert wire.body()["response_format"] == {"type": "json_object"}
-    assert not list(paths.storage_root.rglob("facts.sqlite3"))
-    assert [purpose for purpose, _ in embedder.calls] == ["query"]
+    assert [purpose for purpose, _ in embedder.calls] == (["query", "document"] if valid else ["query"])
     rows = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).request_breakdown
     assert rows is not None
     [row] = [row for row in rows if row.kind == "memory_extraction"]

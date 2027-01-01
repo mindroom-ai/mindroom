@@ -134,9 +134,9 @@ def create_configured_embedder(
     """Create the configured embedding provider used for semantic indexes.
 
     ``caller_retries`` turns off the OpenAI embedder's own retries for a caller that retries failed requests itself, as
-    a knowledge refresh does, so its classified failures alone decide what is sent again. Other callers keep those
-    retries unless vector memory must check its live policy for each dispatch. The knowledge graph retries only a whole episode minutes
-    later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
+    a knowledge refresh does, so its classified failures alone decide what is sent again. Vector memory retries each
+    transiently failed batch above its live policy check. Other callers keep SDK retries; the knowledge graph retries
+    only a whole episode minutes later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
