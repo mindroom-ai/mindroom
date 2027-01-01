@@ -7,7 +7,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import allowed_tags
-from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_vector
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -123,9 +123,9 @@ def semantic_embedder_configured(config: Config) -> bool:
         return True
     for name in config.agents or (None,):
         backend = memory_backend(config, name)
-        if backend == "mem0" or (backend == "file" and memory_search(config, name).mode == "semantic"):
+        if backend == "vector" or (backend == "file" and memory_search(config, name).mode == "semantic"):
             return True
-    return any(team_uses_mem0(config, name) for name in config.teams) or any(
+    return any(team_uses_vector(config, name) for name in config.teams) or any(
         policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values()
     )
 

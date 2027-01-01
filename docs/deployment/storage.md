@@ -11,10 +11,10 @@ This page covers where MindRoom keeps its data, what to back up, how to configur
 MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `MINDROOM_STORAGE_PATH` to use another directory.
 
 - `agent_state/agents/*/sessions/`, `agent_state/private_instances/*/*/sessions/`, and `teams/*/sessions/` - Conversation history (SQLite)
-- `agent_state/agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
-- `agent_state/agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
+- `agent_state/agents/*/vector_memory/` - Per-agent SQLite vector facts and bounded extraction context
+- `agent_state/agents/*/chroma/` and `agent_state/agents/*/mem0/` - Retained legacy embedded Mem0 vectors and history, not used by native vector memory
 - `agents/*/workspace/` - Per-agent workspace files, including file-backed memory
-- `team_memory/` - Team memory shared by each team's members: one Mem0 store all teams share (`chroma/`, `mem0/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
+- `team_memory/` - Team memory shared by each team's members: one SQLite vector database all teams share (`vector_memory/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
 - `private_instances/` - Private workspaces, one tree per requester scope; their primary-owned state lives in `agent_state/private_instances/`
 - `shared_directories/` - [Shared directories](../tools/execution-and-coding.md#shared_directories) at `shared_directories/<agent>/<name>/`; deleting one leaves an empty folder, and the directories of agents removed from the config stay until you delete them
 - `knowledge_db/` - Knowledge base vector stores

@@ -27,7 +27,7 @@ from structlog.testing import capture_logs
 import mindroom.orchestration.plugin_watch as plugin_watch_module
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
-from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
+from mindroom.ai_policy import AIPolicyError, is_vector_extraction_allowed
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -4227,7 +4227,7 @@ async def test_startup_embedder_health_uses_policy_reloaded_during_first_sync(tm
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
-async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
+async def test_reload_passes_incoming_vector_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
     """Both removal and restart stop their bots before publication, but see the incoming policy."""
     old = _owner_reload_config(["lobby"])
     new = _owner_reload_config(["lobby"], display_name="Generalist")
@@ -4242,7 +4242,7 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
         assert runtime.config is old
         effective = runtime.effective_policy_config()
         assert effective is new
-        assert not is_mem0_extraction_allowed(old, effective)
+        assert not is_vector_extraction_allowed(old, effective)
 
     runtime, bots, _ = await _reload_with_bots(
         old,

@@ -18,12 +18,10 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
-from openai.types import CompletionUsage
 
 from mindroom import topic_generator
 from mindroom.call_transcripts.notes import ModelNotesWriter
@@ -36,7 +34,7 @@ from mindroom.config.models import CompactionOverrideConfig, ModelConfig
 from mindroom.config.resolution import entity_model_name
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.custom_tools import claude_agent
-from mindroom.helper_usage import HelperUsageOwner
+from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
@@ -53,9 +51,8 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_rtc.call_tools import record_call_token_usage, record_call_voice_usage
 from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage, _RealtimeResponseUsage
-from mindroom.memory._mem0_backend import _record_extraction_usage
-from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture
 from mindroom.memory.auto_flush import _extract_memory_summary
+from mindroom.memory.functions import add_agent_memory
 from mindroom.router import selection as routing
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.reviewer import review_conversation
@@ -68,6 +65,7 @@ from mindroom.voice import handler as voice_handler
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.history_helpers import _forced_compaction_context, _make_config, _session
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.memory_test_support import offline_vector_memory
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
@@ -292,18 +290,23 @@ async def _knowledge_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
 
 
 async def _memory_extraction(tmp_path: Path, *, owned: bool) -> Path:
-    _config, paths, owner, _context = _conversation(tmp_path)
-    reported = CompletionUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
-    create = MagicMock(return_value=SimpleNamespace(usage=reported))
-    llm = SimpleNamespace(
-        config=SimpleNamespace(model="gpt-6-luna"),
-        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
+    config, paths, owner, _context = _conversation(tmp_path)
+    model = ScriptedModel(
+        [answer('{"facts":["Vector fact"]}', usage(120, 30))],
+        identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
     )
-    install_mem0_usage_capture(llm, "openai")
-    with counted_mem0_usage() as calls:
-        llm.client.chat.completions.create()
-        llm.client.chat.completions.create()
-    await _record_extraction_usage(paths, calls, owner if owned else None, "@user:localhost")
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="test_agent",
+        requester_id="@user:localhost",
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id="session",
+    )
+    async with offline_vector_memory(model):
+        with helper_usage_owner_context(owner if owned else None):
+            await add_agent_memory("Vector fact", "test_agent", config, paths, execution_identity=identity)
     return paths.storage_root
 
 

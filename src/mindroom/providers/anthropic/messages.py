@@ -901,7 +901,7 @@ def _sends_thinking_binding(params: dict[str, Any]) -> bool:
 
 
 def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
-    """Build a direct client that sends its key in ``X-Api-Key`` (``send_key_as_x_api_key``), else as SDK 1 would.
+    """Build a direct client that sends its key in ``X-Api-Key`` (``_send_key_as_x_api_key``), else as SDK 1 would.
 
     The SDK takes one credential. A resolved key alone becomes an empty one, which keeps the SDK off the process env; an
     ``auth_token`` beside a ``credentials``, ``config``, or ``profile`` provider goes on the client after it, so the
@@ -922,7 +922,7 @@ def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
     elif key is None and token is None and client.api_key and client.auth_token is None:
         # SDK 2 keeps only ANTHROPIC_API_KEY when both env credentials are set; SDK 1 sent the token beside it.
         client.auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
-    return send_key_as_x_api_key(client, client.api_key if key is None else key)
+    return _send_key_as_x_api_key(client, client.api_key if key is None else key)
 
 
 @functools.cache
@@ -931,7 +931,7 @@ def _warn_token_shadows_provider() -> None:
     logger.warning("claude_auth_token_shadows_credentials_provider")
 
 
-def send_key_as_x_api_key[ClientT: anthropic.Anthropic | AsyncAnthropic](client: ClientT, key: str | None) -> ClientT:
+def _send_key_as_x_api_key(client: AsyncAnthropic, key: str | None) -> AsyncAnthropic:
     """Make a direct client send ``key`` in ``X-Api-Key``, as SDK 1 did, where SDK 2 sends its ``api_key`` as a bearer.
 
     An ``X-Api-Key`` from the config, ``ANTHROPIC_CUSTOM_HEADERS``, or the request then replaces the key, and an
@@ -1234,6 +1234,5 @@ def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: Clau
 __all__ = [
     "ClaudeProvider",
     "build_provider",
-    "send_key_as_x_api_key",
     "vertex_project_and_region",
 ]

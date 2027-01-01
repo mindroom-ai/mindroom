@@ -7,7 +7,7 @@ icon: fontawesome/brands/openai
 MindRoom serves an OpenAI-compatible chat completions API at `/v1`, so any chat frontend that speaks the OpenAI protocol (LibreChat, Open WebUI, LobeChat, ChatBox, BoltAI, and others) can use MindRoom agents and teams as selectable models.
 Each request runs the selected agent or team with its configured tools, instructions, and knowledge bases, without Matrix.
 Agents can recall configured memories, and [session history](#session-continuity) works without Matrix.
-Automatic Mem0 extraction and skill review run only on Matrix turns.
+Automatic vector memory extraction and skill review run only on Matrix turns.
 To run an agent from a Python program without `mindroom run`, use [headless runs](headless.md) instead.
 For runs that continue after the client disconnects or the server restarts, use the [Run API](run-api.md).
 

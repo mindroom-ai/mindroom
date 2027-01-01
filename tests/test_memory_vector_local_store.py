@@ -1,4 +1,4 @@
-"""Mem0 memory on a real local Chroma store, with offline embeddings and memory-model replies."""
+"""Vector memory on a real SQLite store, with offline embeddings and Messages API replies."""
 
 from __future__ import annotations
 
@@ -6,16 +6,12 @@ import asyncio
 import json
 import math
 import threading
+from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import httpx
 import pytest
-from anthropic import AuthenticationError
-from anthropic.types import Message as AnthropicMessage
-from chromadb.api.rust import RustBindingsAPI
-from mem0.embeddings.base import EmbeddingBase
-from mem0.utils.factory import EmbedderFactory
+import pytest_asyncio
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
@@ -23,6 +19,7 @@ from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryL
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.memory import vector_store
 from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
@@ -31,12 +28,15 @@ from mindroom.memory.functions import (
     store_conversation_memory,
     update_agent_memory,
 )
+from mindroom.providers.anthropic import messages as anthropic_adapter
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.providers.anthropic_family_support import claude_message
+from tests.providers.golden_support import Wire, claude_stream_events, sse_response
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
     from mindroom.embeddings.base import EmbeddingPurpose
@@ -49,7 +49,7 @@ def _unit(cosine: float, axis: int = 1) -> list[float]:
     return vector
 
 
-# The query embeds as [1, 0, 0, 0]. Chroma measures squared L2 distance, which is 2 - 2 * cosine for unit vectors.
+# The query embeds as [1, 0, 0, 0]. The store measures squared L2 distance, which is 2 - 2 * cosine for unit vectors.
 _QUERY = "PR review"
 _VECTORS = {
     "PR review": _unit(1.0),
@@ -80,72 +80,48 @@ class _TableEmbedder:
 
     sends_batches = True
 
+    def __init__(self) -> None:
+        self.calls: list[tuple[EmbeddingPurpose, list[str]]] = []
+
     def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        del purpose
+        self.calls.append((purpose, list(texts)))
         return [list(_VECTORS.get(text, _OTHER_TEXT_VECTOR)) for text in texts]
 
     async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         return self.embed(texts, purpose=purpose)
 
 
-class _TableLocalEmbedding(EmbeddingBase):
-    """Replace Mem0's huggingface embedder, which both local providers load, with the table vectors, offline."""
-
-    def embed(self, text: str, memory_action: str | None = None) -> list[float]:
-        del memory_action
-        return list(_VECTORS.get(text, _OTHER_TEXT_VECTOR))
-
-
-def _claude_reply(*, facts: list[str], thinking_first: bool) -> AnthropicMessage:
-    """Return a Claude message carrying Mem0's extraction JSON, after a thinking block as thinking models reply."""
-    text_block = {"type": "text", "text": json.dumps({"memory": [{"text": fact} for fact in facts]})}
+def _claude_reply(*, facts: list[str], thinking_first: bool) -> httpx.Response:
+    text_block = {"type": "text", "text": json.dumps({"facts": facts})}
     thinking_block = {"type": "thinking", "thinking": "Listing the facts worth keeping.", "signature": "sig"}
-    return AnthropicMessage.model_validate(
-        {
-            "id": "msg_extraction",
-            "type": "message",
-            "role": "assistant",
-            "content": [thinking_block, text_block] if thinking_first else [text_block],
-            "model": "claude-sonnet-5-6",
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {"input_tokens": 50, "output_tokens": 20},
-        },
-    )
-
-
-class _FakeAnthropicClient:
-    """Answer every Messages API request with one canned reply, or raise it when it is an error."""
-
-    def __init__(self, reply: AnthropicMessage | Exception, prompts: list[str], api_key: str | None) -> None:
-        self.messages = self
-        self.api_key = api_key
-        self._custom_headers: dict[str, str] = {}
-        self._reply = reply
-        self._prompts = prompts
-
-    def create(self, **request: object) -> AnthropicMessage:
-        self._prompts.append(json.dumps(request["messages"]))
-        if isinstance(self._reply, Exception):
-            raise self._reply
-        return self._reply
+    blocks = [thinking_block, text_block] if thinking_first else [text_block]
+    message = claude_message(blocks, usage={"input_tokens": 50, "output_tokens": 20})
+    return sse_response(claude_stream_events(message), named=True)
 
 
 @pytest.fixture
 def config(tmp_path: Path) -> Config:
-    """Return a config whose Mem0 memory embeds through OpenAI and extracts with Claude."""
+    """Return a config whose vector memory embeds through OpenAI and extracts with Claude."""
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
         process_env={"MATRIX_HOMESERVER": "http://localhost:8008", "MINDROOM_NAMESPACE": ""},
     )
     memory = MemoryConfig(
-        backend="mem0",
+        backend="vector",
         embedder=_MemoryEmbedderConfig(
             provider="openai",
             config=EmbedderConfig(model="text-embedding-3-small", api_key="sk-test"),
         ),
-        llm=_MemoryLLMConfig(provider="anthropic", config={"model": "claude-sonnet-5-6", "api_key": "sk-ant-test"}),
+        llm=_MemoryLLMConfig(
+            provider="anthropic",
+            config={
+                "model": "claude-sonnet-5-6",
+                "api_key": "sk-ant-test",
+                "anthropic_base_url": "https://claude.example.test",
+                "temperature": 0.5,
+            },
+        ),
     )
     agents = {
         "general": AgentConfig(display_name="General", role="General assistant"),
@@ -157,37 +133,41 @@ def config(tmp_path: Path) -> Config:
 
 
 @pytest.fixture
-def claude_reply() -> list[AnthropicMessage | Exception]:
+def claude_reply() -> list[httpx.Response]:
     """Hold the reply the memory model gives; a test replaces it before writing."""
     return [_claude_reply(facts=[], thinking_first=False)]
 
 
 @pytest.fixture
-def extraction_prompts() -> list[str]:
-    """Collect the messages of every request the memory model receives."""
-    return []
+def embedder(monkeypatch: pytest.MonkeyPatch) -> _TableEmbedder:
+    """Supply deterministic embeddings while the store ranks real vectors."""
+    table = _TableEmbedder()
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_a, **_kw: table)
+    return table
 
 
-@pytest.fixture(autouse=True)
-def offline_mem0(claude_reply: list[AnthropicMessage | Exception], extraction_prompts: list[str]) -> Iterator[None]:
-    """Run real Mem0 and Chroma with table embeddings and a canned Claude reply."""
-    with (
-        patch("mindroom.embeddings.factory.create_configured_embedder", return_value=_TableEmbedder()),
-        patch(
-            "anthropic.Anthropic",
-            side_effect=lambda **kwargs: _FakeAnthropicClient(
-                claude_reply[0],
-                extraction_prompts,
-                kwargs.get("api_key"),
-            ),
-        ),
-    ):
-        yield
+@pytest_asyncio.fixture(autouse=True)
+async def extraction_wire(
+    claude_reply: list[httpx.Response],
+    embedder: _TableEmbedder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[Wire]:
+    """Run the real Messages API adapter against canned SSE, leaving the store and helper unchanged."""
+    del embedder
+    wire = Wire(lambda _request: claude_reply[0])
+    build = anthropic_adapter.build_provider
+    monkeypatch.setattr(
+        anthropic_adapter,
+        "build_provider",
+        lambda *args: replace(build(*args), http_client=wire.client),
+    )
+    async with wire.client:
+        yield wire
 
 
 async def _remember(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
     facts: list[str],
     *,
     thinking_first: bool = False,
@@ -213,11 +193,11 @@ async def _search(config: Config, *, limit: int = 5) -> list[tuple[str, float]]:
 
 
 @pytest.mark.asyncio
-async def test_memory_search_ranks_the_closest_memory_first_and_drops_cosine_below_one_tenth(
+async def test_memory_search_ranks_raw_l2_and_drops_distant_results(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
 ) -> None:
-    """Mem0 reports Chroma hits as 1 / (1 + distance); search keeps their order and the cosine-0.1 cutoff."""
+    """Search scores match released Chroma, with the cutoff applied to squared L2, not cosine."""
     await _remember(config, claude_reply, ["PR review", "Hardware notes", "Barely related", "Hardly related"])
     await _remember(config, claude_reply, ["Grocery list", "Opposite of everything"])
 
@@ -230,7 +210,8 @@ async def test_memory_search_ranks_the_closest_memory_first_and_drops_cosine_bel
 @pytest.mark.asyncio
 async def test_an_exact_team_memory_outranks_the_agents_loosely_related_memories(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
+    embedder: _TableEmbedder,
 ) -> None:
     """Agent and team hits are ranked together, so the agent's own memories cannot push out a better team match."""
     await _remember(config, claude_reply, list(_AGENT_MEMORY_COSINES))
@@ -245,7 +226,9 @@ async def test_an_exact_team_memory_outranks_the_agents_loosely_related_memories
     )
 
     # Automatic recall searches with a limit of three, which the agent's own memories could fill.
+    embedder.calls.clear()
     recall = await _search(config, limit=3)
+    assert embedder.calls == [("query", [_QUERY])]
     # A larger limit leaves room, so the unrelated agent memories must stay out by the cutoff alone.
     search = await _search(config, limit=5)
 
@@ -273,7 +256,7 @@ async def _team_facts(config: Config, member: str) -> dict[str, str]:
 @pytest.mark.asyncio
 async def test_editing_or_deleting_one_team_fact_through_a_member_changes_only_that_fact_for_every_member(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
 ) -> None:
     """One team fact edited or deleted through one member leaves every other fact of its turn, for both members."""
     runtime_paths = runtime_paths_for(config)
@@ -313,7 +296,8 @@ async def test_editing_or_deleting_one_team_fact_through_a_member_changes_only_t
 @pytest.mark.asyncio
 async def test_claude_reply_that_starts_with_thinking_stores_its_extracted_memories(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
+    extraction_wire: Wire,
 ) -> None:
     """A Claude extraction reply that opens with a thinking block still stores the facts in its text block."""
     facts = ["PR review", "Hardware notes", "Grocery list"]
@@ -323,60 +307,63 @@ async def test_claude_reply_that_starts_with_thinking_stores_its_extracted_memor
     stored = await list_all_agent_memories("general", config, runtime_paths)
 
     assert sorted(memory["memory"] for memory in stored) == sorted(facts)
+    [request] = extraction_wire.requests
+    assert str(request.url).startswith("https://claude.example.test/v1/messages")
+    assert request.headers["X-Api-Key"] == "sk-ant-test"
+    assert not {"temperature", "top_p", "top_k"} & extraction_wire.body().keys()
 
 
 @pytest.mark.asyncio
 async def test_a_failed_memory_model_call_reaches_the_memory_tool_without_the_rejected_key(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
 ) -> None:
-    """Mem0 raises the provider's error text when extraction fails, and the tool output redacts its credentials."""
+    """A genuine Messages API rejection must reach the tool without disclosing credentials."""
     rejected_key = "sk-ant-" + "api03-" + "Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe9Dc8Ba7"
-    message = f"Error code: 401 - invalid x-api-key {rejected_key}"
-    response = httpx.Response(401, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    claude_reply[0] = AuthenticationError(message, response=response, body=None)
+    claude_reply[0] = httpx.Response(
+        401,
+        json={
+            "type": "error",
+            "error": {
+                "type": "authentication_error",
+                "message": f"invalid x-api-key {rejected_key}",
+            },
+        },
+    )
     runtime_paths = runtime_paths_for(config)
     tools = MemoryTools("general", config, runtime_paths)
 
     result = await tools.memory(action="add", content="Remember my notes.")
 
-    assert result.startswith("Failed to store memory: LLM extraction failed: Error code: 401 - invalid x-api-key ")
+    assert result.startswith("Failed to store memory:")
+    assert "invalid x-api-key" in result or "401" in result
     assert rejected_key not in result
 
 
 @pytest.mark.asyncio
-async def test_a_save_and_a_search_that_first_open_one_store_together_both_succeed(
+async def test_search_racing_first_save_never_sees_partial_facts(
     config: Config,
-    claude_reply: list[AnthropicMessage | Exception],
+    claude_reply: list[httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After a restart, the last turn's memory save and the next message's search can first open one store together."""
-    config.memory.embedder.provider = "sentence_transformers"
-    first_start = threading.Event()
-    finish_first_start = threading.Event()
-    start_store = RustBindingsAPI.start
+    """A reader racing the first writer sees none of its uncommitted facts."""
+    original = vector_store.insert_facts
+    entered, commit = threading.Event(), threading.Event()
 
-    def slow_first_start(api: RustBindingsAPI) -> None:
-        # Chroma has registered the store's client and is starting it, which is when an overlapping build fails.
-        if not first_start.is_set():
-            first_start.set()
-            finish_first_start.wait(5)
-        start_store(api)
+    def paused(*args: object) -> None:
+        original(*args)
+        entered.set()
+        assert commit.wait(5)
 
-    with (
-        patch.dict(EmbedderFactory.provider_to_class, {"huggingface": f"{__name__}.{_TableLocalEmbedding.__name__}"}),
-        patch("mindroom.memory.config.ensure_sentence_transformers_dependencies"),
-        patch.object(RustBindingsAPI, "start", slow_first_start),
-    ):
-        saving = asyncio.create_task(_remember(config, claude_reply, ["PR review"]))
-        assert await asyncio.to_thread(first_start.wait, 5)
-        searching = asyncio.create_task(_search(config))
-        # An overlapping build reaches the store during this wait and fails both operations.
-        await asyncio.wait({searching}, timeout=0.5)
-        finish_first_start.set()
+    monkeypatch.setattr(vector_store, "insert_facts", paused)
+    saving = asyncio.create_task(_remember(config, claude_reply, ["PR review"]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert await _search(config) == []
+    finally:
+        commit.set()
         await saving
-        await searching
-
-        assert [memory for memory, _ in await _search(config)] == ["PR review"]
+    assert await _search(config) == [("PR review", 1.0)]
 
 
 def _requester(requester_id: str) -> ToolExecutionIdentity:
@@ -394,9 +381,9 @@ def _requester(requester_id: str) -> ToolExecutionIdentity:
 @pytest.mark.asyncio
 async def test_one_requesters_messages_never_reach_another_requesters_private_memory_extraction(
     config: Config,
-    extraction_prompts: list[str],
+    extraction_wire: Wire,
 ) -> None:
-    """Each private instance keeps Mem0's recent-message context beside its own memories, not in one shared file."""
+    """Each private instance keeps recent messages in its own primary state, even for a save with zero facts."""
     runtime_paths = runtime_paths_for(config)
     alice = _requester("@alice:example.org")
     bob = _requester("@bob:example.org")
@@ -410,11 +397,26 @@ async def test_one_requesters_messages_never_reach_another_requesters_private_me
             execution_identity=identity,
         )
 
-    alice_extraction, bob_extraction = extraction_prompts
+    alice_extraction, bob_extraction = [json.dumps(extraction_wire.body(i)["messages"]) for i in range(2)]
     assert "4512" in alice_extraction
     assert "Plan my week." in bob_extraction
     assert "4512" not in bob_extraction
-    assert set(runtime_paths.storage_root.rglob("history.db")) == {
-        resolve_agent_storage("mind", config, runtime_paths, identity).state_root / "mem0" / "history.db"
+    assert set(runtime_paths.storage_root.rglob("facts.sqlite3")) == {
+        resolve_agent_storage("mind", config, runtime_paths, identity).state_root / "vector_memory" / "facts.sqlite3"
         for identity in (alice, bob)
     }
+
+
+@pytest.mark.asyncio
+async def test_identical_extraction_in_one_scope_reports_no_write(
+    config: Config,
+    claude_reply: list[httpx.Response],
+) -> None:
+    """An explicit add extracts several facts, but repeating them does not claim to store more."""
+    facts = ["PR review", "Hardware notes"]
+    await _remember(config, claude_reply, facts)
+    paths = runtime_paths_for(config)
+    outcome = await add_agent_memory("Repeat my notes.", "general", config, paths)
+    assert outcome is not None
+    assert outcome.status == "duplicate"
+    assert sorted(item["memory"] for item in await list_all_agent_memories("general", config, paths)) == sorted(facts)

@@ -6,7 +6,7 @@ import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -23,7 +23,6 @@ __all__ = [
     "MemoryNotFoundError",
     "MemoryResult",
     "MemorySearchOutcome",
-    "ScopedMemoryCrud",
     "daily_memory_refresh_loop",
     "new_memory_id",
 ]
@@ -40,46 +39,6 @@ class MemoryResult(TypedDict, total=False):
     created_at: str
     updated_at: str | None
     user_id: str
-
-
-class ScopedMemoryCrud(Protocol):
-    """Minimal protocol for mem0 CRUD operations used by this package."""
-
-    async def add(
-        self,
-        messages: list[dict],
-        *,
-        user_id: str | None = None,
-        metadata: dict[str, object] | None = None,
-    ) -> object:
-        """Persist messages for a scoped memory user ID."""
-
-    async def get(self, memory_id: str) -> dict[str, Any] | None:
-        """Return the memory payload for a given memory ID."""
-
-    async def get_all(
-        self,
-        *,
-        filters: dict[str, object] | None = None,
-        top_k: int = 100,
-    ) -> dict[str, list[MemoryResult]]:
-        """List memories for one scoped user ID."""
-
-    async def update(self, memory_id: str, text: str) -> object:
-        """Update one memory by its backend-native ID."""
-
-    async def delete(self, memory_id: str) -> object:
-        """Delete one memory by its backend-native ID."""
-
-    async def search(
-        self,
-        query: str,
-        *,
-        filters: dict[str, object] | None = None,
-        top_k: int = 100,
-        threshold: float = 0.1,
-    ) -> dict[str, list[MemoryResult]] | list[MemoryResult]:
-        """Search memories for one scoped user ID, dropping hits that score below ``threshold``."""
 
 
 @dataclass(frozen=True)

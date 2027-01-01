@@ -360,7 +360,7 @@ print(result.state, result.result)
 The lead agent and each subagent are separate runs, and a `continue_subagent` follow-up belongs to the run it continues.
 MindRoom calls the function with the `HeadlessRun` sending a model request, compaction summaries included, as it sends that request; it runs on the event loop, so keep it quick and free of blocking calls.
 The headers it returns win over headers of the same name that the model's config sets, subject to SDK-managed authentication.
-Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [Mem0](memory.md) makes to store a memory, and requests that tools make do not.
+Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [vector memory](memory.md) makes to store a memory, and requests that tools make do not.
 Custom non-authentication headers reach generation on both the Gemini API and Vertex AI. An `Authorization` override works on the Gemini API (`vertexai: false`); when Vertex AI uses Application Default Credentials (ADC), the Google SDK supplies its own `Authorization` bearer token instead. Gemini Files API uploads do not carry request headers.
 Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
 
@@ -396,8 +396,8 @@ The checks cover the agent or team roster and every agent they can reach through
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
-Headless turns recall [Mem0](memory.md) memories and read file memory as in Matrix; set `memory: none` to run without memory.
-[`HeadlessSession`](#keep-a-conversation-open) retains session history across turns, but automatic Mem0 extraction and skill review run only on Matrix turns.
+Headless turns recall [vector memory](memory.md) memories and read file memory as in Matrix; set `memory: none` to run without memory.
+[`HeadlessSession`](#keep-a-conversation-open) retains session history across turns, but automatic vector memory extraction and skill review run only on Matrix turns.
 As in the [OpenAI-compatible API](openai-api.md#limitations), tools that need a Matrix room, such as `scheduler`, are hidden from the agent.
 
 ## MCP servers

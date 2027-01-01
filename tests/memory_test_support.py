@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import re
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from mindroom.memory._policy import caller_memory_backend
-from mindroom.memory.config import mem0_chroma_path
 from mindroom.memory.contracts import MemoryCallContext
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-    from pathlib import Path
+    from collections.abc import AsyncIterator, Sequence
 
     from mindroom.config.main import Config
+    from mindroom.embeddings.base import EmbeddingPurpose
+    from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.memory.contracts import MemoryOperation
-    from mindroom.memory.shared import MemoryResult
 
 
 def memory_context(
@@ -46,90 +50,56 @@ class MockTeamConfig:
         self.agents = agents
 
 
-class FakeMem0ScopedMemory:
-    """Small fake mem0 store used by backend tests."""
+class TestMemoryEmbedder:
+    """Deterministic unit vectors for test words; independent of the store and its scope logic."""
 
-    def __init__(self, *, id_prefix: str = "mem") -> None:
-        """Initialize a fake scoped store with deterministic IDs."""
-        self._id_prefix = id_prefix
-        self._entries: dict[str, MemoryResult] = {}
-        self._next_id = 1
+    __test__ = False
+    sends_batches = True
 
-    async def add(
-        self,
-        messages: list[dict],
-        *,
-        user_id: str | None = None,
-        metadata: dict[str, object] | None = None,
-    ) -> None:
-        """Store a memory entry derived from the last message."""
-        memory_id = f"{self._id_prefix}-{self._next_id}"
-        self._next_id += 1
-        self._entries[memory_id] = {
-            "id": memory_id,
-            "memory": messages[-1]["content"],
-            "user_id": user_id,
-            "metadata": metadata,
-        }
+    def __init__(self) -> None:
+        self.words: dict[str, int] = {}
+        self.calls: list[tuple[EmbeddingPurpose, list[str]]] = []
 
-    async def get(self, memory_id: str) -> MemoryResult | None:
-        """Return one stored memory by ID."""
-        return self._entries.get(memory_id)
-
-    async def get_all(
-        self,
-        *,
-        filters: dict[str, object] | None = None,
-        top_k: int = 100,
-    ) -> dict[str, list[MemoryResult]]:
-        """Return all stored memories for a scope."""
-        user_id = filters.get("user_id") if filters is not None else None
-        entries = [entry for entry in self._entries.values() if user_id is None or entry.get("user_id") == user_id]
-        return {"results": entries[:top_k]}
-
-    async def search(
-        self,
-        query: str,
-        *,
-        filters: dict[str, object] | None = None,
-        top_k: int = 100,
-        threshold: float = 0.1,
-    ) -> dict[str, list[MemoryResult]]:
-        """Return entries with a simple substring-based score; real scores are not modeled, so no threshold applies."""
-        del threshold
-        user_id = filters.get("user_id") if filters is not None else None
-        lowered = query.lower()
-        entries: list[MemoryResult] = []
-        for entry in self._entries.values():
-            if user_id is not None and entry.get("user_id") != user_id:
-                continue
-            memory_text = entry["memory"]
-            if lowered.split()[0] not in memory_text.lower():
-                continue
-            entries.append(
-                {
-                    **entry,
-                    "score": 1.0 if lowered in memory_text.lower() else 0.5,
-                },
-            )
-        return {"results": entries[:top_k]}
-
-    async def update(self, memory_id: str, content: str) -> None:
-        """Update one stored memory entry."""
-        self._entries[memory_id]["memory"] = content
-
-    async def delete(self, memory_id: str) -> None:
-        """Delete one stored memory entry."""
-        self._entries.pop(memory_id, None)
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+        """Orthogonal for unrelated texts, with real squared L2 ranking for term overlap."""
+        self.calls.append((purpose, list(texts)))
+        output = []
+        for text in texts:
+            words = set(re.findall(r"\w+", text.lower())) or {""}
+            vector = [0.0] * 512
+            for word in sorted(words):
+                vector[self.words.setdefault(word, len(self.words))] = len(words) ** -0.5
+            output.append(vector)
+        return output
 
 
-def fake_mem0_stores() -> tuple[dict[Path, FakeMem0ScopedMemory], Callable[..., Awaitable[FakeMem0ScopedMemory]]]:
-    """Return fake Mem0 stores by root, in opening order, and a factory that opens them like the real one."""
-    stores: dict[Path, FakeMem0ScopedMemory] = {}
+class EchoExtraction(ScriptedModel):
+    """Return the final new message as one fact, after the real facade's redaction and handoff."""
 
-    async def create_memory(store_root: Path, _config: Config, **_kwargs: object) -> FakeMem0ScopedMemory:
-        # A real store leaves its Chroma directory behind, which tells reads the store exists.
-        mem0_chroma_path(store_root).mkdir(parents=True, exist_ok=True)
-        return stores.setdefault(store_root, FakeMem0ScopedMemory(id_prefix=f"mem{len(stores)}"))
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Read the structured prompt and report one valid model reply."""
+        prompt = json.loads(request.messages[-1].get_content_string())
+        fact = prompt["new_messages"][-1]["content"]
+        self.turns.append(answer(json.dumps({"facts": [fact]})))
+        async for event in super().stream(request):
+            yield event
 
-    return stores, create_memory
+
+@asynccontextmanager
+async def offline_vector_memory(
+    model: ModelProvider | None = None,
+    *,
+    embedder: TestMemoryEmbedder | None = None,
+) -> AsyncIterator[ModelProvider]:
+    """Replace only AI destinations; run the facade, helper and native SQLite store unchanged."""
+    model = model or EchoExtraction([])
+
+    @asynccontextmanager
+    async def extraction(*_args: object) -> AsyncIterator[ModelProvider]:
+        yield model
+
+    with (
+        patch("mindroom.providers.registry.open_extraction_provider", extraction),
+        patch("mindroom.memory.config.create_configured_embedder", return_value=embedder or TestMemoryEmbedder()),
+    ):
+        yield model

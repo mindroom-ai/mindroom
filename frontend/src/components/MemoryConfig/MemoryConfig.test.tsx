@@ -239,6 +239,22 @@ describe("MemoryConfig", () => {
     expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
   });
 
+  it("shows the legacy backend as vector memory and emits the canonical selector", () => {
+    mockStore({ memory: { ...mockConfig.memory!, backend: "mem0" } });
+    const { rerender } = render(<MemoryConfig />);
+    const backend = screen.getByLabelText(/Memory Backend/);
+    expect(backend).toHaveTextContent("Vector memory");
+    fireEvent.click(backend);
+    fireEvent.click(screen.getByRole("option", { name: "File (markdown)" }));
+    mockStore({ memory: { ...mockConfig.memory!, backend: "file" } });
+    rerender(<MemoryConfig />);
+    fireEvent.click(backend);
+    fireEvent.click(screen.getByRole("option", { name: "Vector memory" }));
+    expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ backend: "vector" }),
+    );
+  });
+
   it("keeps incomplete and invalid names local until corrected or replaced", () => {
     mockStore({ memory: { ...mockConfig.memory!, backend: "none" } });
     const { rerender } = render(<MemoryConfig />);
@@ -780,7 +796,7 @@ describe("MemoryConfig", () => {
               llm: {
                 anyOf: [{ $ref: "#/$defs/_MemoryLLMConfig" }, { type: "null" }],
                 default: null,
-                description: "LLM used by Mem0 for memory extraction",
+                description: "LLM used for memory extraction",
               },
             },
           },

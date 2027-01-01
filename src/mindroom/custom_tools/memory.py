@@ -75,11 +75,9 @@ def _with_matches(message: str, results: Sequence[MemoryResult]) -> str:
 def _embedder_credential_advice(config: Config) -> str:
     """Describe the active credential binding without recommending a fallback that cannot win."""
     if config.memory.embedder.provider == "ollama":
-        # The Mem0 backend's own Ollama client reads OLLAMA_API_KEY only from the process environment, while the file
-        # backend's embedder also reads the .env beside config.yaml, so the advice names the place both read.
         return (
             "Repair the embedder credential: the Ollama embedder sends only OLLAMA_API_KEY, "
-            "so set it in the environment of the MindRoom process and restart MindRoom."
+            "so set it in .env beside config.yaml or in the MindRoom process environment, then restart MindRoom."
         )
     if config.memory.embedder.provider == "vertex_ai":
         return (
@@ -319,6 +317,7 @@ class MemoryTools(Toolkit):
             "updated": f"Updated memory: {content}",
             "duplicate": "Memory already present.",
             "similar": "Similar memory found; nothing stored.",
+            "unchanged": "Nothing stored.",
         }[result.status]
         if result.status != "created" or not related:
             return _with_matches(message, result.similar[:_SIMILAR_MEMORY_LIMIT])

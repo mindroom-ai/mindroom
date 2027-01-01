@@ -219,9 +219,9 @@ def test_non_openai_provider_is_never_in_use() -> None:
     assert not embedder_in_use(config)
 
 
-def test_mem0_backend_uses_embedder() -> None:
-    """The mem0 backend always embeds."""
-    assert embedder_in_use(_config(memory={"backend": "mem0"}))
+def test_vector_backend_uses_embedder() -> None:
+    """The vector backend always embeds."""
+    assert embedder_in_use(_config(memory={"backend": "vector"}))
 
 
 def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:

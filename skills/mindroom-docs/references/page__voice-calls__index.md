@@ -407,8 +407,8 @@ Calls write a markdown transcript as they go.
 MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
 Shared frames and stills are never added to transcripts.
 Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
-A shared agent with file memory or Mem0 can also recall them later in conversations with other people.
-The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
+A shared agent with file or vector memory can also recall them later in conversations with other people.
+The transcript file keeps speech in arrival order and stamps each line with its arrival time.
 
 | Agent | Transcript location |
 |-------|---------------------|
@@ -417,7 +417,7 @@ The file, and the copy Mem0 stores, keep the order in which speech arrived, each
 | Requester-private, file memory | `calls/` in the requester's workspace |
 | Requester-private, other memory | `calls/` in the requester-scoped state directory |
 
-When the call ends, file memory stores a reference to the transcript, Mem0 stores the transcript as recallable context, and `memory: none` keeps only the transcript file.
+When the call ends, file memory stores a reference to the transcript, vector memory extracts durable facts from a redacted copy, and `memory: none` keeps only the transcript file.
 
 ## Call transcripts
 

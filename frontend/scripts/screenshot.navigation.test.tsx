@@ -144,7 +144,7 @@ beforeEach(() => {
   useConfigStore.setState(useConfigStore.getInitialState(), true);
   useConfigStore.setState({
     config: {
-      memory: { backend: "mem0" },
+      memory: { backend: "vector" },
       models: { default: { provider: "openai", id: "gpt-6-astra" } },
       agents: {},
       defaults: { markdown: true },

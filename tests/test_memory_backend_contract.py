@@ -15,14 +15,14 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.memory._backend import resolve_memory_backend
-from mindroom.memory._mem0_backend import Mem0MemoryBackend
 from mindroom.memory._policy import caller_memory_backend
+from mindroom.memory._vector_backend import VectorMemoryBackend
 from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import search_agent_memories, store_conversation_memory
 from mindroom.memory.shared import MemoryNotFoundError
 from tests.memory_plugin_support import PROVIDER_SOURCE, bound_memory_plugins, memory_provider, write_memory_plugin
-from tests.memory_test_support import fake_mem0_stores, memory_context
+from tests.memory_test_support import memory_context, offline_vector_memory
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
 
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
     from mindroom.memory.contracts import MemoryCallContext, MemoryProvider
     from mindroom.tool_system.plugins import ConfigPlugins
-    from tests.memory_test_support import FakeMem0ScopedMemory
 
 
 @dataclass
@@ -41,11 +40,6 @@ class BackendEnv:
 
     backend: MemoryProvider
     config: Config
-
-
-@dataclass
-class _BuiltinEnv(BackendEnv):
-    stores: dict[Path, FakeMem0ScopedMemory]
 
 
 @dataclass
@@ -71,24 +65,22 @@ def _contract_config(tmp_path: Path, memory_backend: str) -> Config:
     return config
 
 
-def _builtin_env(tmp_path: Path, selector: str) -> _BuiltinEnv:
+def _builtin_env(tmp_path: Path, selector: str) -> BackendEnv:
     config = _contract_config(tmp_path, selector)
-    stores, create_memory = fake_mem0_stores()
-    backend: MemoryProvider = (
-        FileMemoryBackend() if selector == "file" else Mem0MemoryBackend(create_memory=create_memory)
-    )
-    return _BuiltinEnv(backend, config, stores)
+    return BackendEnv(FileMemoryBackend() if selector == "file" else VectorMemoryBackend(), config)
 
 
-@pytest.fixture(params=["file", "mem0"])
-def builtin_env(request: pytest.FixtureRequest, tmp_path: Path) -> _BuiltinEnv:
-    return _builtin_env(tmp_path, request.param)
+@pytest_asyncio.fixture(params=["file", "vector"])
+async def builtin_env(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[BackendEnv]:
+    async with offline_vector_memory():
+        yield _builtin_env(tmp_path, request.param)
 
 
-@pytest_asyncio.fixture(params=["file", "mem0", "plugin:notes"])
+@pytest_asyncio.fixture(params=["file", "vector", "plugin:notes"])
 async def backend_env(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[BackendEnv]:
     if request.param != "plugin:notes":
-        yield _builtin_env(tmp_path, request.param)
+        async with offline_vector_memory():
+            yield _builtin_env(tmp_path, request.param)
         return
     config = _contract_config(tmp_path, "plugin:notes")
     paths = runtime_paths_for(config)
@@ -224,7 +216,7 @@ async def test_a_team_turn_writes_once_to_the_one_store_every_member_reads_and_e
 
 
 @pytest.mark.asyncio
-async def test_builtin_memory_scopes_and_store_layout(builtin_env: _BuiltinEnv) -> None:
+async def test_builtin_memory_scopes_and_store_layout(builtin_env: BackendEnv) -> None:
     backend, config = builtin_env.backend, builtin_env.config
     assert backend.capabilities.supports_entrypoint_context is isinstance(backend, FileMemoryBackend)
     assert not backend.capabilities.supports_scope_hint
@@ -233,13 +225,13 @@ async def test_builtin_memory_scopes_and_store_layout(builtin_env: _BuiltinEnv) 
     assert result["user_id"] == "team_alpha+beta"
 
     storage_path = runtime_paths_for(config).storage_root
-    # Mem0 keeps every team's scope in one store; file memory gives each team its own directory.
-    is_mem0 = isinstance(backend, Mem0MemoryBackend)
-    team_store = storage_path / "team_memory" if is_mem0 else storage_path / "team_memory" / "team_alpha+beta"
+    # Vector memory keeps every team's scope in one store; file memory gives each team its own directory.
+    is_vector = isinstance(backend, VectorMemoryBackend)
+    team_store = storage_path / "team_memory" if is_vector else storage_path / "team_memory" / "team_alpha+beta"
     assert team_store.is_dir()
     assert not any((storage_path / "agents").glob("*/memory_files"))
-    holding = {root for root, store in builtin_env.stores.items() if (await store.get_all())["results"]}
-    assert holding == ({team_store} if is_mem0 else set())
+    holding = set(storage_path.rglob("facts.sqlite3"))
+    assert holding == ({team_store / "vector_memory" / "facts.sqlite3"} if is_vector else set())
 
     alpha = memory_context(config, "alpha", "store_conversation", "session-solo")
     await backend.store_conversation(alpha, [{"role": "user", "content": "Personal note"}])
@@ -281,7 +273,7 @@ async def test_a_member_never_sees_edits_or_deletes_another_teams_memories(backe
 
 
 @pytest.mark.asyncio
-async def test_builtin_reads_create_no_team_store(builtin_env: _BuiltinEnv) -> None:
+async def test_builtin_reads_create_no_team_store(builtin_env: BackendEnv) -> None:
     backend, config = builtin_env.backend, builtin_env.config
 
     await backend.add(memory_context(config, "alpha", "add"), "Alpha keeps notes")
@@ -298,7 +290,7 @@ async def test_builtin_reads_create_no_team_store(builtin_env: _BuiltinEnv) -> N
 
 @pytest.mark.asyncio
 async def test_a_member_still_reads_its_teams_store_after_a_teammate_turns_memory_off(
-    builtin_env: _BuiltinEnv,
+    builtin_env: BackendEnv,
 ) -> None:
     backend, config = builtin_env.backend, builtin_env.config
     await backend.store_conversation(
@@ -313,33 +305,31 @@ async def test_a_member_still_reads_its_teams_store_after_a_teammate_turns_memor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", ["file", "mem0"])
+@pytest.mark.parametrize("selector", ["file", "vector"])
 async def test_builtin_contract_preserves_automatic_redaction_and_scope(
     tmp_path: Path,
     selector: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Automatic saves redact before storage; neither adapter leaks the team turn to a nonmember."""
     config = _contract_config(tmp_path, selector)
     paths = runtime_paths_for(config)
-    _, create_memory = fake_mem0_stores()
-    monkeypatch.setattr("mindroom.memory._backend.create_memory_instance", create_memory)
-    await store_conversation_memory(
-        "Release approved.\nUse API key: my-secret-key for the local endpoint.",
-        ["beta", "alpha"],
-        "session-team",
-        config,
-        paths,
-        thread_history=[make_visible_message(sender="@user:localhost", body="Earlier question")],
-        user_id="@user:localhost",
-        team_name="pair",
-    )
-    [result] = (await search_agent_memories("Release", "alpha", config, paths)).results
-    assert result["user_id"] == "team_alpha+beta"
-    assert "Release approved" in result["memory"]
-    assert "my-secret-key" not in result["memory"]
-    assert "Earlier question" not in result["memory"]
-    assert (await search_agent_memories("Release", "gamma", config, paths)).results == []
+    async with offline_vector_memory():
+        await store_conversation_memory(
+            "Release approved.\nUse API key: my-secret-key for the local endpoint.",
+            ["beta", "alpha"],
+            "session-team",
+            config,
+            paths,
+            thread_history=[make_visible_message(sender="@user:localhost", body="Earlier question")],
+            user_id="@user:localhost",
+            team_name="pair",
+        )
+        [result] = (await search_agent_memories("Release", "alpha", config, paths)).results
+        assert result["user_id"] == "team_alpha+beta"
+        assert "Release approved" in result["memory"]
+        assert "my-secret-key" not in result["memory"]
+        assert "Earlier question" not in result["memory"]
+        assert (await search_agent_memories("Release", "gamma", config, paths)).results == []
 
 
 def test_unbound_plugin_is_not_a_builtin(tmp_path: Path) -> None:
@@ -357,9 +347,9 @@ def test_resolve_memory_backend_maps_scopes_to_adapters(tmp_path: Path) -> None:
         return resolve_memory_backend(caller_memory_backend(config, caller), runtime_paths)
 
     assert isinstance(resolve("alpha"), FileMemoryBackend)
-    assert isinstance(resolve("beta"), Mem0MemoryBackend)
+    assert isinstance(resolve("beta"), VectorMemoryBackend)
     assert isinstance(resolve(["alpha", "alpha"]), FileMemoryBackend)
-    assert isinstance(resolve(["alpha", "beta"]), Mem0MemoryBackend)
+    assert isinstance(resolve(["alpha", "beta"]), VectorMemoryBackend)
 
     config.agents["alpha"].memory_backend = "none"
     assert resolve("alpha") is None

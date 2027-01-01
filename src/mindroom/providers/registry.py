@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
@@ -19,8 +20,10 @@ from mindroom.ai_policy import (
     payload_logging_opted_out,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
+    require_memory_llm_allowed,
     retained_model_tags,
 )
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -55,6 +58,7 @@ from mindroom.providers.openai.build import (
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
+from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
@@ -66,7 +70,7 @@ from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.request_log import RequestLog
+from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
@@ -101,6 +105,7 @@ __all__ = [
     "configured_model",
     "fallback_eligibility",
     "model_token_counter",
+    "open_extraction_provider",
     "supports_tool_free_requests",
 ]
 
@@ -207,6 +212,44 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
         return build_synthetic_provider(model_config)
     msg = f"Unsupported AI provider: {model_config.provider}"
     raise ValueError(msg)
+
+
+@asynccontextmanager
+async def open_extraction_provider(
+    model: ModelConfig,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[ModelProvider]:
+    """Open a memory helper route with ordinary dispatch accounting, but no chat fallback, retry or deadline."""
+
+    def check_policy() -> None:
+        require_memory_llm_allowed(config, live=live_runtime_config())
+
+    check_policy()
+    resolved = resolve_api_key_reference(model, runtime_paths)
+    if variable := api_key_env_reference(resolved):
+        msg = f"API key variable {variable} is not set"
+        raise AuthenticationFailed(msg, provider=model.provider)
+    adapter = await run_blocking_until_complete(
+        partial(_build_adapter, resolved, config, runtime_paths, execution_identity=None, codex_requester_id=None),
+    )
+    if isinstance(adapter, ChatAdapter):
+        # Existing compatible memory endpoints implement JSON object mode, not necessarily JSON Schema mode.
+        adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
+    log = RequestLog(
+        model_name="memory.llm",
+        configured_provider=model.provider,
+        debug_config=lambda: None,
+        storage_root=runtime_paths.storage_root,
+    )
+    try:
+        yield WrappedProvider(
+            WrappedProvider(adapter, partial(logged_stream, log=log)),
+            _policy_guard_stage(check_policy),
+        )
+    finally:
+        if (close := getattr(adapter, "aclose", None)) is not None:
+            await run_coroutine_until_complete(close())
 
 
 def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: str) -> AsyncIterator[StreamEvent]:

@@ -404,7 +404,8 @@ def test_plugin_api_defers_memory_storage_and_embedder_construction() -> None:
         "mindroom.plugin_api",
         (
             "mindroom.memory.file_backend",
-            "mindroom.memory._mem0_backend",
+            "mindroom.memory._vector_backend",
+            "mindroom.memory.vector_store",
             "mindroom.memory._backend",
             "mindroom.embeddings.factory",
         ),

@@ -33,16 +33,17 @@ __all__ = [
     "entity_ai_policy_scope",
     "immediate_switch_models",
     "intersect_allowlists",
-    "is_mem0_extraction_allowed",
     "is_model_allowed",
+    "is_vector_extraction_allowed",
     "narrowed_ai_policy",
     "payload_logging_opted_out",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
-    "require_mem0_llm_allowed",
+    "require_memory_llm_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
+    "require_vector_embedder_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
     "retained_model_tags",
@@ -377,14 +378,25 @@ def require_embedder_allowed(config: Config) -> None:
     require_tags_allowed(config.ai_policy, purpose="embedding", destination="memory.embedder", tags=tags)
 
 
-def require_mem0_llm_allowed(config: Config) -> None:
-    """Refuse to use the configured or implicit Mem0 extraction model."""
-    tags = llm.tags if (llm := config.memory.llm) is not None else ()
-    require_tags_allowed(config.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
+def require_memory_llm_allowed(config: Config, *, live: Config | None = None) -> None:
+    """Refuse to use the configured or implicit vector memory extraction model."""
+    llm = config.memory.llm
+    live = live or config
+    tags = retained_destination(llm, live.memory.llm).tags if llm is not None else ()
+    with refresh_active_ai_policy_scope(live):
+        require_tags_allowed(live.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
 
 
-def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
-    """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
+def require_vector_embedder_allowed(config: Config, live: Config | None) -> None:
+    """Check the same pinned embedding route when a memory operation crosses a reload."""
+    live = live or config
+    tags = retained_destination(config.memory.embedder, live.memory.embedder).tags
+    with refresh_active_ai_policy_scope(live):
+        require_tags_allowed(live.ai_policy, purpose="embedding", destination="memory.embedder", tags=tags)
+
+
+def is_vector_extraction_allowed(config: Config, live: Config) -> bool:
+    """Check whether the incoming policy still allows both retained vector memory extraction destinations."""
     policy = live.ai_policy
     if (embed := allowed_tags(policy, "embedding")) is not None and embed.isdisjoint(
         retained_destination(config.memory.embedder, live.memory.embedder).tags,

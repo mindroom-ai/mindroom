@@ -12,9 +12,9 @@ from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
     entity_ai_policy_scope,
-    is_mem0_extraction_allowed,
+    is_vector_extraction_allowed,
     require_embedder_allowed,
-    require_mem0_llm_allowed,
+    require_memory_llm_allowed,
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
@@ -124,18 +124,18 @@ def completed_conversation_destination(
 
 def allows_completed_conversation_write(selector: MemoryBackend, pinned_config: Config, live_config: Config) -> bool:
     """Recheck host extraction policy without changing the turn's pinned destination or config."""
-    if memory_provider_behavior(selector).enforces_mem0_extraction_policy:
-        return is_mem0_extraction_allowed(pinned_config, live_config)
+    if memory_provider_behavior(selector).enforces_vector_extraction_policy:
+        return is_vector_extraction_allowed(pinned_config, live_config)
     return True
 
 
 def prepare_tool_memory_add(config: Config, agent_name: str) -> bool:
     """Enforce host pre-add policy and report whether to run a host similarity search."""
     behavior = memory_provider_behavior(caller_memory_backend(config, agent_name))
-    if behavior.enforces_mem0_add_policy:
+    if behavior.enforces_vector_add_policy:
         # A rejected add must not send its content in the similar-memory lookup either.
         require_embedder_allowed(config)
-        require_mem0_llm_allowed(config)
+        require_memory_llm_allowed(config)
     return behavior.uses_host_similar_lookup
 
 
@@ -622,7 +622,6 @@ async def store_conversation_memory(
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
         return
-    messages = build_memory_messages(prompt, thread_history, user_id)
     async with _memory_call(
         "store_conversation",
         caller,
@@ -637,4 +636,7 @@ async def store_conversation_memory(
         if call is not None:
             backend, ctx = call
             if backend.capabilities.stores_conversations:
-                await backend.store_conversation(ctx, messages)
+                await backend.store_conversation(
+                    ctx,
+                    build_memory_messages(prompt, thread_history, user_id, include_speakers=ctx.backend == "vector"),
+                )

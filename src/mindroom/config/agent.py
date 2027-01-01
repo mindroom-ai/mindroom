@@ -97,6 +97,7 @@ _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
         # Mem0 vectors and history, and historical private knowledge, Learning and file memory.
         "chroma",
         "mem0",
+        "vector_memory",
         "knowledge_db",
         "learning",
         "memory_files",
@@ -418,7 +419,7 @@ class AgentConfig(BaseModel):
     memory_backend: MemoryBackend | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
+            "Memory backend override for this agent ('vector', 'file', 'none', or 'plugin:<name>'); "
             "inherits memory.backend when omitted"
         ),
     )

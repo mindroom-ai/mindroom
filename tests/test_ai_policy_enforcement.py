@@ -16,7 +16,13 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.memory.file_backend as file_memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope, team_ai_policy_scope
+from mindroom.ai_policy import (
+    AIPolicyError,
+    _narrow_ai_policy_scope,
+    agent_ai_policy_scope,
+    require_memory_llm_allowed,
+    team_ai_policy_scope,
+)
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.cli.avatar_generation import _generate_missing_avatars
@@ -580,35 +586,36 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
 
 
 @pytest.mark.asyncio
-async def test_embedder_probe_build_gate_and_mem0(
+async def test_embedder_probe_and_vector_embedding_respect_policy(
     runtime_paths: RuntimePaths,
-    tmp_path: Path,
     forbid_outbound_network: list[str],
 ) -> None:
-    """Both semantic embedding clients and Mem0 honor the configured allowlists."""
+    """Both general and vector embedding clients honor the configured allowlists."""
     config = Config.model_validate(
         {"ai_policy": {"default": ["local"]}, "memory": {"backend": "mem0", "embedder": {"tags": ["local"]}}},
     )
     policy = config.ai_policy
     assert policy is not None
     signature = embedder_client_signature(config, runtime_paths)
-    collection = memory_module.mem0_collection_name(config)
+    collection = memory_module.vector_collection_name(config)
     with _narrow_ai_policy_scope([], label="agents.helper"):
         assert embedder_client_signature(config, runtime_paths) == signature
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
             create_configured_embedder(config, runtime_paths)
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-            await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+            async with memory_module.open_memory_embedder(config, runtime_paths):
+                pytest.fail("denied embedder opened")
     with pytest.raises(AIPolicyError, match=r"memory\.llm"):
-        await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+        require_memory_llm_allowed(config)
     policy.purposes["embedding"] = []
     assert embedder_client_signature(config, runtime_paths) != signature
-    assert memory_module.mem0_collection_name(config) == collection
+    assert memory_module.vector_collection_name(config) == collection
     with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
         create_configured_embedder(config, runtime_paths)
     assert "memory.embedder is blocked" in (probe_embedder(config, runtime_paths) or "")
     with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
-        await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
+        async with memory_module.open_memory_embedder(config, runtime_paths):
+            pytest.fail("denied embedder opened")
     assert forbid_outbound_network == []
     policy.purposes["embedding"] = ["local"]
     embedder = create_configured_embedder(config, runtime_paths, caller_retries=True)
@@ -1169,7 +1176,7 @@ async def _retained_memory_call(
         ({"action": "add", "content": "notes"}, "llm-tags", "memory.llm"),
     ],
 )
-async def test_retained_memory_tool_checks_live_mem0_policy(
+async def test_retained_memory_tool_checks_live_vector_policy(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1205,8 +1212,8 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
             live.ai_policy.purposes["memory"] = []
         case "llm-tags":
             live.memory.llm.tags.clear()
-    prepare = Mock(wraps=memory_module._get_memory_config)
-    monkeypatch.setattr(memory_module, "_get_memory_config", prepare)
+    prepare = Mock(wraps=create_configured_embedder)
+    monkeypatch.setattr(memory_module, "create_configured_embedder", prepare)
 
     result = await _retained_memory_call(
         config,
@@ -1222,12 +1229,12 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
         assert forbid_outbound_network == []
         return
     prepare.assert_called_once()
-    retained = prepare.call_args.args[1]
-    name = memory_module.mem0_collection_name
+    retained = prepare.call_args.args[0]
+    name = memory_module.vector_collection_name
     assert name(retained) == name(config) != name(live)
     assert retained.memory.embedder.config.host == config.memory.embedder.config.host
     assert retained.ai_policy is live.ai_policy
-    assert forbid_outbound_network == ["ensure_optional_deps"]
+    assert "httpx2.AsyncClient.send" in forbid_outbound_network
 
 
 @pytest.mark.asyncio
@@ -1238,7 +1245,7 @@ async def test_memory_add_rechecks_live_policy_after_similar_lookup(
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reload during the similar-memory search must stop the later Mem0 extraction."""
+    """A reload during the similar-memory search must stop the later fact extraction."""
     config = Config.model_validate(
         {
             "agents": {"agent": {"display_name": "Agent", "allow_ai_tags": ["trusted"] if scoped else None}},
@@ -1261,8 +1268,8 @@ async def test_memory_add_rechecks_live_policy_after_similar_lookup(
         return MemorySearchOutcome(results=[])
 
     monkeypatch.setattr(memory_tool_module, "search_agent_memories", paused_search)
-    prepare = Mock(wraps=memory_module._get_memory_config)
-    monkeypatch.setattr(memory_module, "_get_memory_config", prepare)
+    prepare = Mock(wraps=create_configured_embedder)
+    monkeypatch.setattr(memory_module, "create_configured_embedder", prepare)
     with tool_runtime_context(context):
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             result = tasks.create_task(toolkit.memory(action="add", content="notes"))

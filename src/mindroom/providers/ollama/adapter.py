@@ -20,6 +20,7 @@ from uuid import uuid4
 from ollama import AsyncClient
 from ollama import Message as OllamaMessage
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.sync import get_ollama_api_key, get_ollama_host
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.messages import stored_tool_call, tool_result_view, with_joined_system
@@ -167,7 +168,7 @@ class OllamaProvider:
         reply = _OllamaReply()
         timer = TurnTimer()
         try:
-            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
+            client = self._client if self._client is not None else await run_blocking_until_complete(self._sdk_client)
             await request.on_send(call)
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
@@ -243,6 +244,11 @@ class OllamaProvider:
                 if self._client is None:
                     self._client = AsyncClient(**self.client_options())
         return self._client
+
+    async def aclose(self) -> None:
+        """Release the transport of a short-lived model."""
+        if self._client is not None:
+            await self._client._client.aclose()
 
     def client_options(self) -> dict[str, Any]:
         """Return the Ollama SDK client options every request of this model goes out with, as doctor checks them."""

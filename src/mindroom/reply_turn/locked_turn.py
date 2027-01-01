@@ -21,6 +21,7 @@ from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
+from mindroom.config.memory import canonical_memory_backend
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -80,6 +81,7 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -306,7 +308,9 @@ class LockedTurns:
         ):
             return None
         selector = self._conversation_memory_selector(config, agent_name, team_name)
-        if selector is None or (expected_destination is not None and selector != expected_destination):
+        if selector is None or (
+            expected_destination is not None and selector != canonical_memory_backend(expected_destination)
+        ):
             return None
         if expected_destination is not None and team_name is not None:
             # Recovery must agree with both the original members and the team's current roster.
@@ -359,7 +363,7 @@ class LockedTurns:
         async def save(source: MemorySource) -> None:
             # Pin the turn's destination, not permission to send data to it.
             live = self.deps.runtime.config
-            with entity_ai_policy_scope(live, agent_name):
+            with live_config_context(lambda: self.deps.runtime.config), entity_ai_policy_scope(live, agent_name):
                 if not allows_completed_conversation_write(selector, config, live):
                     return
                 try:

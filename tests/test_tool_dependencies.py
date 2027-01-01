@@ -1081,45 +1081,26 @@ if mode == 'reader':
     print('ready', flush=True)
     local_embedder.create_sentence_transformers_embedder(paths, 'sentence-transformers/test-model')
     print('imported complete metadata', flush=True)
-elif mode == 'mem0_reader':
-    import asyncio
-    from types import ModuleType, SimpleNamespace
-    from unittest.mock import MagicMock
-    from mindroom.config.main import Config
-    from mindroom.constants import resolve_primary_runtime_paths
-    from mindroom.memory import config as memory_config
+elif mode == 'chroma_reader':
+    from types import ModuleType
+    from mindroom.legacy_chroma import open_legacy_chroma
 
-    class Memory:
-        llm = SimpleNamespace(config=SimpleNamespace(model='gemma4'), client=SimpleNamespace(chat=lambda **_: None))
-        embedding_model = SimpleNamespace()
-        vector_store = MagicMock()
-
-        @classmethod
-        def from_config(cls, config):
-            # Mem0 imports Chroma and the provider SDKs here, so it runs inside the import scope.
-            assert dependencies._ENVIRONMENT_LOCK_STATE.held
-            for name in importlib.metadata.packages_distributions()['transient_embedding']:
-                assert importlib.metadata.version(name) == '1'
-            return cls()
-
-    def import_async_memory(name):
-        # Importing Mem0 also waits until no install runs.
-        if name != 'AsyncMemory':
-            raise AttributeError(name)
+    def chroma_attribute(name):
         assert dependencies._ENVIRONMENT_LOCK_STATE.held
-        return Memory
+        for distribution in importlib.metadata.packages_distributions()['transient_embedding']:
+            assert importlib.metadata.version(distribution) == '1'
+        if name == 'Settings':
+            return dict
+        if name == 'PersistentClient':
+            return lambda **kwargs: type('Client', (), {'close': lambda self: None})()
+        raise AttributeError(name)
 
-    mem0 = ModuleType('mem0')
-    mem0.__getattr__ = import_async_memory
-    sys.modules['mem0'] = mem0
-    memory_config.ensure_optional_deps = lambda *args, **kwargs: False
-    config = Config()
-    # A remote embedder, whose Mem0 build imports Chroma and the provider SDKs only from from_config.
-    config.memory.embedder.provider = 'ollama'
-    config.memory.llm = None
-    paths = resolve_primary_runtime_paths(config_path=root / 'mem0-runtime' / 'config.yaml', process_env={})
+    chroma = ModuleType('chromadb')
+    chroma.__getattr__ = chroma_attribute
+    sys.modules['chromadb'] = chroma
     print('ready', flush=True)
-    asyncio.run(memory_config.create_memory_instance(root / 'memory', config, paths))
+    with open_legacy_chroma(root / 'memory' / 'chroma'):
+        pass
     print('imported complete metadata', flush=True)
 else:
     if mode != 'writer':
@@ -1144,7 +1125,7 @@ def _stop_dependency_processes(*processes: subprocess.Popen[str] | None) -> None
             process.communicate(timeout=20)
 
 
-@pytest.mark.parametrize("contender", ["reader", "mem0_reader", "installer"])
+@pytest.mark.parametrize("contender", ["reader", "chroma_reader", "installer"])
 def test_optional_dependency_environment_coordinates_processes(tmp_path: Path, contender: str) -> None:
     """Imports wait for complete metadata, and concurrent uv installs preserve receipt extras."""
     # The scripts put this directory first on sys.path before importing MindRoom,

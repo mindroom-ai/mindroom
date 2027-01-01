@@ -65,16 +65,16 @@
     [
       "agent_state/agents/test_agent/sessions/test_agent.db",
       "session",
-      "memory_extraction:<hex id>",
-      "{\"run_id\": \"memory_extraction:<hex id>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": \"@user:localhost\", \"model_provider\": \"OpenAI\", \"model\": \"gpt-6-luna\", \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 240, \"output_tokens\": 60, \"total_tokens\": 300, \"details\": {\"model\": [{\"input_tokens\": 240, \"output_tokens\": 60, \"total_tokens\": 300, \"id\": \"gpt-6-luna\", \"provider\": \"OpenAI\"}]}}, \"requests\": [{\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}, {\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}], \"kind\": \"memory_extraction\"}"
+      "memory_extraction:<uuid>",
+      "{\"run_id\": \"memory_extraction:<uuid>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": \"@user:localhost\", \"model_provider\": \"OpenAI\", \"model\": \"gpt-6-luna\", \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150, \"details\": {\"model\": [{\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150, \"id\": \"gpt-6-luna\", \"provider\": \"OpenAI\"}]}}, \"requests\": [{\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}], \"kind\": \"memory_extraction\"}"
     ]
   ],
   "memory_extraction_system": [
     [
       "system/sessions/system.db",
       "memory_extraction",
-      "memory_extraction:<hex id>",
-      "{\"run_id\": \"memory_extraction:<hex id>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": null, \"model_provider\": \"OpenAI\", \"model\": \"gpt-6-luna\", \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 240, \"output_tokens\": 60, \"total_tokens\": 300, \"details\": {\"model\": [{\"input_tokens\": 240, \"output_tokens\": 60, \"total_tokens\": 300, \"id\": \"gpt-6-luna\", \"provider\": \"OpenAI\"}]}}, \"requests\": [{\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}, {\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}], \"kind\": \"memory_extraction\"}"
+      "memory_extraction:<uuid>",
+      "{\"run_id\": \"memory_extraction:<uuid>\", \"parent_run_id\": null, \"team_id\": null, \"user_id\": null, \"model_provider\": \"OpenAI\", \"model\": \"gpt-6-luna\", \"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150, \"details\": {\"model\": [{\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150, \"id\": \"gpt-6-luna\", \"provider\": \"OpenAI\"}]}}, \"requests\": [{\"created_at\": 1790000000, \"metrics\": {\"input_tokens\": 120, \"output_tokens\": 30, \"total_tokens\": 150}, \"model\": \"gpt-6-luna\", \"model_provider\": \"OpenAI\"}], \"kind\": \"memory_extraction\"}"
     ]
   ],
   "realtime_voice": [

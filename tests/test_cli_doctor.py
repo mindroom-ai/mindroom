@@ -535,7 +535,7 @@ def test_doctor_checks_the_ollama_servers_memory_reaches_as_the_runtime_resolves
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The saved Ollama host wins over the memory LLM's and embedder's own, and only the embedder sends the key."""
+    """The saved Ollama host wins over the memory LLM's and embedder's own and both routes send the shared key."""
     runtime_paths = _runtime_with_env(
         tmp_path,
         {"OLLAMA_HOST": "http://saved.example:11434", "OLLAMA_API_KEY": "embed-key"},
@@ -552,10 +552,7 @@ def test_doctor_checks_the_ollama_servers_memory_reaches_as_the_runtime_resolves
 
     assert _check_memory_llm(config, runtime_paths) == (1, 0, 0)
     assert _check_memory_embedder(config, runtime_paths) == (1, 0, 0)
-    assert _servers_and_keys(probed) == [
-        ("http://saved.example:11434/api/tags", None),
-        ("http://saved.example:11434/api/tags", "Bearer embed-key"),
-    ]
+    assert _servers_and_keys(probed) == [("http://saved.example:11434/api/tags", "Bearer embed-key")] * 2
 
 
 def test_doctor_checks_the_saved_ollama_host_for_a_memory_llm_without_one(
@@ -1208,12 +1205,12 @@ def test_doctor_skips_openai_key_with_process_authorization_override(
 @pytest.mark.parametrize(
     ("provider", "api_key", "probe", "diagnostic"),
     [
-        ("groq", "shared", True, "GROQ_API_KEY valid"),
+        ("anthropic", "shared", True, "ANTHROPIC_API_KEY valid"),
         ("openai", "shared", False, "OPENAI_CUSTOM_HEADERS"),
         ("openai", None, False, "OPENAI_API_KEY not set"),
     ],
 )
-def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
+def test_doctor_respects_which_extraction_routes_read_openai_custom_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1222,7 +1219,7 @@ def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
     probe: bool,
     diagnostic: str,
 ) -> None:
-    """Mem0's native Groq client does not read OpenAI's process-level authorization override."""
+    """The Anthropic route does not read OpenAI's process-level authorization override."""
     paths = _runtime_with_env(
         tmp_path,
         {f"{provider.upper()}_API_KEY": api_key} if api_key else {},
@@ -1515,14 +1512,13 @@ def test_doctor_checks_the_environment_variable_when_the_credential_store_is_unr
             [("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-dashboard"})],
             f"Memory LLM (openai/m): {_DASHBOARD} valid",
         ),
-        # Mem0 sends an exported OPENROUTER_API_KEY in place of the key it is given.
         (
             "openrouter",
             {"openrouter": "sk-dashboard"},
             {"OPENROUTER_API_KEY": "or-key"},
-            (0, 0, 1),
-            [],
-            f"Memory LLM (openrouter/m): {_DASHBOARD} not checked: OPENROUTER_API_KEY may send it elsewhere",
+            (1, 0, 0),
+            [("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer sk-dashboard"})],
+            f"Memory LLM (openrouter/m): {_DASHBOARD} valid",
         ),
     ],
 )
@@ -1537,7 +1533,7 @@ def test_memory_llm_shared_key_saved_in_the_dashboard_is_checked_like_one_from_t
     sent_request: list[tuple[str, dict[str, str]]],
     line: str,
 ) -> None:
-    """Mem0 gets the shared key the runtime reads, so a key saved in the dashboard is checked, or skipped, as such."""
+    """The resolver checks the same dashboard key that the runtime uses, even when an environment key exists."""
     runtime_paths = _runtime_with_env(tmp_path, {}, exported, dashboard=dashboard)
     sent = _record_key_checks(monkeypatch)
     config = Config(
@@ -1556,18 +1552,16 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
 @pytest.mark.parametrize(
     ("seeded", "env_file", "exported", "dashboard", "expected", "sent_request", "line"),
     [
-        # The seed's key replaces the variable's, but Mem0 sends the exported variable.
         pytest.param(
             "sk-seed",
             {},
             {"OPENROUTER_API_KEY": "or-key"},
             {},
-            (0, 0, 1),
-            [],
-            "Memory LLM (openrouter/m): MINDROOM_CREDENTIAL_SEEDS_FILE not checked: OPENROUTER_API_KEY may send it",
-            id="seed-replaced-by-exported-variable",
+            (1, 0, 0),
+            [(_OPENROUTER_KEY_CHECK, {"Authorization": "Bearer sk-seed"})],
+            "Memory LLM (openrouter/m): MINDROOM_CREDENTIAL_SEEDS_FILE valid",
+            id="seed-wins-over-exported-variable",
         ),
-        # The exported variable supplies the key, so Mem0 sends the key doctor checks.
         pytest.param(
             None,
             {},
@@ -1578,7 +1572,6 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
             "Memory LLM (openrouter/m): OPENROUTER_API_KEY valid",
             id="exported-variable",
         ),
-        # Mem0 reads only the process environment, so OPENROUTER_API_KEY in .env replaces no key.
         pytest.param(
             None,
             {"OPENROUTER_API_KEY": "or-key"},
@@ -1591,7 +1584,7 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
         ),
     ],
 )
-def test_memory_llm_openrouter_key_is_not_checked_only_when_mem0_sends_the_exported_variable_instead(
+def test_memory_llm_openrouter_checks_key_from_the_shared_resolver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1603,7 +1596,7 @@ def test_memory_llm_openrouter_key_is_not_checked_only_when_mem0_sends_the_expor
     sent_request: list[tuple[str, dict[str, str]]],
     line: str,
 ) -> None:
-    """Mem0 sends an exported OPENROUTER_API_KEY in place of any other key, whatever name doctor gives the shared key."""
+    """The credential source and value match the OpenRouter adapter's shared resolver."""
     seeds = _seeds_file(tmp_path, "openrouter", seeded) if seeded else {}
     runtime_paths = _runtime_with_env(tmp_path, {**env_file, **seeds}, exported, dashboard=dashboard)
     sent = _record_key_checks(monkeypatch)
@@ -1693,7 +1686,7 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
 @pytest.mark.parametrize(
     ("provider", "llm_config", "exported", "key_name", "reason"),
     [
-        # Mem0 sends the shared key to the memory LLM's configured endpoint.
+        # The memory LLM sends the shared key to its configured endpoint.
         (
             "openai",
             {"model": "m", "openai_base_url": "https://mem-gateway.example/v1"},
@@ -1724,7 +1717,7 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
             "memory.llm.config.api_key",
             "ANTHROPIC_BASE_URL",
         ),
-        # A configured key is skipped too: doctor never works out which endpoint Mem0 sends it to.
+        # A configured key is skipped too: doctor avoids probing when the route has endpoint overrides.
         (
             "openai",
             {"model": "m", "api_key": "sk-mem", "openai_base_url": "https://mem.example/v1"},
@@ -1732,38 +1725,13 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
             "memory.llm.config.api_key",
             "memory.llm.config.openai_base_url",
         ),
-        # An OpenRouter gateway: an exported OPENROUTER_API_KEY sends Mem0's OpenAI client, for openrouter and openai
-        # alike, to openrouter_base_url with that key, which is the configured openrouter key here.
+        # The explicitly configured OpenRouter endpoint is not the provider's default API.
         (
             "openrouter",
             {"model": "m", "api_key": "gateway-key", "openrouter_base_url": "https://gateway.example/v1"},
             {"OPENROUTER_API_KEY": "gateway-key"},
             "memory.llm.config.api_key",
             "memory.llm.config.openrouter_base_url",
-        ),
-        (
-            "openai",
-            {"model": "m", "api_key": "gateway-key", "openrouter_base_url": "https://gateway.example/v1"},
-            {"OPENROUTER_API_KEY": "gateway-key"},
-            "memory.llm.config.api_key",
-            "memory.llm.config.openrouter_base_url, OPENROUTER_API_KEY",
-        ),
-        # The exported OPENROUTER_API_KEY alone takes an openai memory LLM to OpenRouter, even with that same key, and it
-        # replaces a configured openrouter key.
-        ("openai", {"model": "m"}, {"OPENROUTER_API_KEY": "or-key"}, "OPENAI_API_KEY", "OPENROUTER_API_KEY"),
-        (
-            "openai",
-            {"model": "m", "api_key": "or-key"},
-            {"OPENROUTER_API_KEY": "or-key"},
-            "memory.llm.config.api_key",
-            "OPENROUTER_API_KEY",
-        ),
-        (
-            "openrouter",
-            {"model": "m", "api_key": "sk-or-config"},
-            {"OPENROUTER_API_KEY": "or-key"},
-            "memory.llm.config.api_key",
-            "OPENROUTER_API_KEY",
         ),
     ],
 )
@@ -1777,7 +1745,7 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
     key_name: str,
     reason: str,
 ) -> None:
-    """A memory LLM key that Mem0 may send to another server is sent nowhere, neither there nor to the provider."""
+    """A memory LLM key that may go to another server is sent nowhere, neither there nor to the provider."""
     env_key = env_key_for_provider(provider)
     assert env_key is not None
     runtime_paths = _runtime_with_env(tmp_path, {env_key: "shared"}, exported)
@@ -1802,10 +1770,9 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
         (
             "openai",
             {"model": "m", "api_key": "sk-mem"},
-            {},
+            {"OPENROUTER_API_KEY": "or-key"},
             ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-mem"}),
         ),
-        # Mem0 sends the exported OPENROUTER_API_KEY itself, which doctor checks at OpenRouter's own API.
         (
             "openrouter",
             {"model": "m"},

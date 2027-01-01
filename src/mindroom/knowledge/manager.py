@@ -46,11 +46,11 @@ from mindroom.knowledge.indexing_config import (
 from mindroom.knowledge.legacy_chroma_storage import (
     chroma_era_publication,
     legacy_chroma_rows,
-    legacy_chroma_store_exists,
 )
 from mindroom.knowledge.redaction import redact_credentials_in_text
 from mindroom.knowledge.refresh_outcome import RefreshOutcome
 from mindroom.knowledge.vector_store import CollectionMeta
+from mindroom.legacy_chroma import legacy_chroma_store_exists
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:

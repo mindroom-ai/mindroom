@@ -4095,8 +4095,12 @@ async def _acknowledge_resume_final(store: PrincipalStore, claimed: ApprovalCont
     )
 
 
-@pytest.mark.parametrize("backend", ["file", "mem0"])
-def test_recovered_team_approval_requires_the_checkpointed_destination(tmp_path: Path, backend: str) -> None:
+@pytest.mark.parametrize(("backend", "checkpoint"), [("file", "file"), ("vector", "mem0"), ("vector", "vector")])
+def test_recovered_team_approval_requires_the_checkpointed_destination(
+    tmp_path: Path,
+    backend: str,
+    checkpoint: str,
+) -> None:
     """A team may still save to the same shared backend, never to a replacement."""
     bot = _bot(tmp_path)
     bot.config.memory.backend = backend
@@ -4105,11 +4109,11 @@ def test_recovered_team_approval_requires_the_checkpointed_destination(tmp_path:
         entity_kind="team",
         entity_name="crew",
         team_member_names=("general",),
-        memory_destination=backend,
+        memory_destination=checkpoint,
     )
     persistence = bot._response_runner.approvals._approval_memory_persistence
     assert persistence(continuation, []) is not None
-    replacement = "file" if backend == "mem0" else "mem0"
+    replacement = "file" if backend == "vector" else "vector"
     bot.config.agents["helper"] = AgentConfig(display_name="Helper", memory_backend=replacement)
     bot.config.teams["crew"].agents = ["helper"]
     assert persistence(continuation, []) is None

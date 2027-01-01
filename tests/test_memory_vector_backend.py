@@ -1,0 +1,301 @@
+"""Policy, usage and cancellation through the built-in vector memory facade."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from contextlib import suppress
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.ai_policy import AIPolicyError
+from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.main import Config
+from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.memory import MemoryTools
+from mindroom.embeddings.errors import EmbedderRequestError
+from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
+from mindroom.llm.provider import ModelIdentity
+from mindroom.memory import vector_store
+from mindroom.memory.functions import (
+    add_agent_memory,
+    build_memory_prompt_parts,
+    delete_agent_memory,
+    get_agent_memory,
+    list_all_agent_memories,
+    search_agent_memories,
+    store_conversation_memory,
+    update_agent_memory,
+)
+from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.redaction import REDACTED
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
+from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.history_helpers import _completed_run
+from tests.memory_test_support import TestMemoryEmbedder, offline_vector_memory
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.turn_mocks import make_visible_message
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from mindroom.embeddings.base import EmbeddingPurpose
+    from mindroom.memory.shared import MemoryResult
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    """Build a scoped vector-memory fixture with one team and an unrelated agent."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    agents = {name: AgentConfig(display_name=name) for name in ("one", "two", "three")}
+    teams = {"pair": TeamConfig(display_name="Pair", role="Pair", agents=["one", "two"])}
+    return bind_runtime_paths(Config(agents=agents, teams=teams), paths)
+
+
+async def _agent_facts(config: Config, agent: str = "one") -> list[MemoryResult]:
+    return await list_all_agent_memories(agent, config, runtime_paths_for(config))
+
+
+@pytest.mark.asyncio
+async def test_spoofed_metadata_cannot_retarget_add_or_authorize_crud(config: Config) -> None:
+    """Identity derives from the facade, not content metadata or a caller's knowledge of a UUID."""
+    paths = runtime_paths_for(config)
+    async with offline_vector_memory():
+        await add_agent_memory(
+            "The launch is on Friday",
+            "one",
+            config,
+            paths,
+            metadata={"user_id": "agent_three", "agent": "three", "id": "chosen", "data": "wrong", "source": "tool"},
+        )
+        await store_conversation_memory("The launch is on Friday", ["one", "two"], "turn", config, paths)
+        [own] = await _agent_facts(config)
+        assert own["metadata"] == {"agent": "one", "source": "tool"}
+        assert own["id"] != "chosen"
+        results = (await search_agent_memories("launch", "one", config, paths)).results
+        assert {row["user_id"] for row in results} == {"agent_one", "team_one+two"}
+        assert len({row["id"] for row in results}) == 2
+        assert results[0]["memory"] == results[1]["memory"]
+        for row in results:
+            assert await get_agent_memory(row["id"], "three", config, paths) is None
+            with pytest.raises(MemoryNotFoundError):
+                await delete_agent_memory(row["id"], "three", config, paths)
+            with pytest.raises(MemoryNotFoundError):
+                await update_agent_memory(row["id"], "planted edit", "three", config, paths)
+
+
+@pytest.mark.asyncio
+async def test_pre_add_denial_does_not_embed_but_direct_crud_does_not_extract(config: Config) -> None:
+    """Deny before querying related facts and preserve separate policy for directly editing one ID."""
+    paths = runtime_paths_for(config)
+    embedder = TestMemoryEmbedder()
+    async with offline_vector_memory(embedder=embedder) as model:
+        await add_agent_memory("Old launch notes", "one", config, paths)
+        [record] = await _agent_facts(config)
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        embedder.calls.clear()
+        result = await MemoryTools("one", config, paths).memory(action="add", content="New launch notes")
+        assert "memory.llm is blocked for memory" in result
+        assert not embedder.calls
+        with pytest.raises(AIPolicyError, match=r"memory\.llm"):
+            await add_agent_memory("More launch notes", "one", config, paths)
+        await update_agent_memory(record["id"], "Corrected launch notes", "one", config, paths)
+        assert (await _agent_facts(config))[0]["memory"] == "Corrected launch notes"
+        assert embedder.calls == [("document", ["Corrected launch notes"])]
+        assert len(model.requests) == 1
+        config.ai_policy.purposes["embedding"] = []
+        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+            await delete_agent_memory(record["id"], "one", config, paths)
+        del config.ai_policy.purposes["embedding"]
+        await delete_agent_memory(record["id"], "one", config, paths)
+        assert await _agent_facts(config) == []
+        assert embedder.calls == [("document", ["Corrected launch notes"])]
+
+
+@pytest.mark.asyncio
+async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not(config: Config) -> None:
+    """Keep valid no-op context separate from new evidence and do not commit a malformed reply."""
+    paths = runtime_paths_for(config)
+    model = ScriptedModel([answer('{"facts":[]}'), answer('{"facts":[2]}'), answer('{"facts":["Launch is Thursday"]}')])
+    async with offline_vector_memory(model):
+        assert (await add_agent_memory("Discuss the launch", "one", config, paths)).status == "unchanged"
+        with pytest.raises(ValueError, match="invalid or incomplete facts"):
+            await add_agent_memory("Malformed extraction", "one", config, paths)
+        assert await _agent_facts(config) == []
+        await add_agent_memory("It is Thursday", "one", config, paths)
+    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
+    assert prompt.pop("observation_date")
+    assert prompt == {
+        "stored_facts": [],
+        "earlier_messages": [{"role": "user", "content": "Discuss the launch"}],
+        "new_messages": [{"role": "user", "content": "It is Thursday"}],
+    }
+    assert [row["memory"] for row in await _agent_facts(config)] == ["Launch is Thursday"]
+
+
+@pytest.mark.asyncio
+async def test_completed_turn_extraction_receives_attributed_redacted_messages(config: Config) -> None:
+    """Give extraction the real Matrix senders without transmitting credential-like text."""
+    paths = runtime_paths_for(config)
+    model = ScriptedModel([answer('{"facts":[] }')])
+    previous = make_visible_message(sender="@first:test.local", body="password: sample-only-key", event_id="$prev")
+    async with offline_vector_memory(model):
+        await store_conversation_memory(
+            "My project ships Friday.",
+            "one",
+            "turn",
+            config,
+            paths,
+            [previous],
+            "@second:test.local",
+        )
+    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
+    assert prompt["new_messages"] == [
+        {"role": "assistant", "content": f"password: {REDACTED}", "speaker": "@first:test.local"},
+        {"role": "user", "content": "My project ships Friday.", "speaker": "@second:test.local"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_kind", ["tool", "turn", "team", "system"])
+@pytest.mark.parametrize("fails", [False, True], ids=["stored", "embedder-rejected"])
+async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
+    config: Config,
+    owner_kind: str,
+    fails: bool,
+) -> None:
+    """Store usage for each real owner even if a spent completion cannot be embedded."""
+    paths = runtime_paths_for(config)
+    owner = HelperUsageOwner(
+        storage_factory=lambda: create_session_storage("one", config, paths, execution_identity=None),
+        session_id="session",
+        initial_session=ConversationSession(kind="agent", session_id="session", owner_id="one"),
+    )
+    # Automatic turn usage is attached to a conversation that already exists, just like the normal handoff.
+    if owner_kind == "turn":
+        assert owner.initial_session is not None
+        owner.storage_factory().save_replay_seed(owner.initial_session, [_completed_run("completed-turn")])
+
+    class Embedder(TestMemoryEmbedder):
+        async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+            if fails and purpose == "document":
+                msg = "embedder authentication failed (HTTP 401)"
+                raise EmbedderRequestError(msg)
+            return await super().aembed(texts, purpose=purpose)
+
+    model = ScriptedModel(
+        [answer('{"facts":["One fact worth storing"]}', usage(50, 20))],
+        identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
+    )
+    async with offline_vector_memory(model, embedder=Embedder()):
+        if owner_kind in {"turn", "team"}:
+            caller = "one" if owner_kind == "turn" else ["one", "two"]
+            await store_conversation_memory("New fact", caller, "session", config, paths, user_id="@human:test.local")
+        elif owner_kind == "tool":
+            with helper_usage_owner_context(owner):
+                result = await MemoryTools("one", config, paths).memory(action="add", content="New fact")
+            assert result.startswith("Failed to store memory" if fails else "Memorized")
+        elif fails:
+            with pytest.raises(EmbedderRequestError):
+                await add_agent_memory("New fact", "one", config, paths)
+        else:
+            assert (await add_agent_memory("New fact", "one", config, paths)).status == "created"
+    rows = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).request_breakdown
+    assert rows is not None
+    [row] = [row for row in rows if row.kind == "memory_extraction"]
+    assert (row.model_provider, row.model, row.totals.total_tokens) == ("OpenAI", "gpt-6-luna", 70)
+    assert row.entity == ("one" if owner_kind in {"tool", "turn"} else SYSTEM_USAGE_ENTITY)
+    assert len(await _agent_facts(config)) == int(not fails and owner_kind != "team")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_model_never_admits_a_late_write(config: Config) -> None:
+    """A cancelled or late model completion cannot write while storage is handed off."""
+    paths = runtime_paths_for(config)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def paused() -> None:
+        entered.set()
+        # A provider can finish a response even when its caller is no longer interested.
+        with suppress(asyncio.CancelledError):
+            await release.wait()
+
+    model = ScriptedModel([[Await(paused), *answer('{"facts":["Never write this"]}')]])
+    async with offline_vector_memory(model):
+        task = asyncio.create_task(add_agent_memory("Pending", "one", config, paths))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert not list(paths.storage_root.rglob("facts.sqlite3"))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_admitted_sqlite_write_drains_before_return(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writer already admitted to SQLite closes before cancellation completes."""
+    paths = runtime_paths_for(config)
+    entered, release = threading.Event(), threading.Event()
+    original = vector_store.insert_facts
+
+    def paused(*args: object) -> None:
+        original(*args)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(vector_store, "insert_facts", paused)
+    async with offline_vector_memory():
+        task = asyncio.create_task(add_agent_memory("Durable fact", "one", config, paths))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            assert not (await asyncio.wait({task}, timeout=0.01))[0]
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert [row["memory"] for row in await _agent_facts(config)] == ["Durable fact"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_adds_of_the_same_fact_deduplicate_at_commit(config: Config) -> None:
+    """Both writers saw an empty store before extraction; only one commits the shared text."""
+    paths = runtime_paths_for(config)
+    barrier = asyncio.Barrier(2)
+
+    async def both_extracting() -> None:
+        await barrier.wait()
+
+    turn = [Await(both_extracting), *answer('{"facts":["One durable fact"]}')]
+    async with offline_vector_memory(ScriptedModel([turn, turn])), asyncio.timeout(5):
+        first, second = await asyncio.gather(
+            add_agent_memory("First note", "one", config, paths),
+            add_agent_memory("Second note", "one", config, paths),
+        )
+    assert first is not None
+    assert second is not None
+    assert {first.status, second.status} == {"created", "duplicate"}
+    assert [row["memory"] for row in await _agent_facts(config)] == ["One durable fact"]
+
+
+@pytest.mark.asyncio
+async def test_recall_keeps_three_hits_but_explicit_search_respects_five(config: Config) -> None:
+    """Automatic prompt recall stays smaller than an explicit memory search."""
+    paths = runtime_paths_for(config)
+    async with offline_vector_memory():
+        for i in range(6):
+            await add_agent_memory(f"Launch fact {i}", "one", config, paths)
+        prompt = await build_memory_prompt_parts("Launch", "one", config, paths)
+        explicit = await search_agent_memories("Launch", "one", config, paths, limit=5)
+    assert prompt.transient_turn_context.count("Launch fact ") == 3
+    assert len(explicit.results) == 5

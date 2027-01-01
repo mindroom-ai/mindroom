@@ -260,6 +260,10 @@ async def test_cancelled_cold_stream_still_publishes_the_client(
         try:
             await asyncio.wait_for(started.wait(), 10)
             first.cancel()
+            if isinstance(adapter, ollama_adapter.OllamaProvider):
+                # A short-lived memory route must own the client before it closes on cancellation.
+                assert not (await asyncio.wait({first}, timeout=0.01))[0]
+                release.set()
             with pytest.raises(asyncio.CancelledError):
                 await first
         finally:

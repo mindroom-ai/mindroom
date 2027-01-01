@@ -1,0 +1,174 @@
+"""Startup convergence of release-era Chroma fact collections."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Never
+
+import chromadb
+import pytest
+
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.main import Config
+from mindroom.constants import resolve_runtime_paths
+from mindroom.headless import _prepare_persistent_storage
+from mindroom.legacy_chroma import open_legacy_chroma
+from mindroom.memory import legacy_vector_memory
+from mindroom.memory.functions import delete_agent_memory, get_agent_memory, list_all_agent_memories
+from mindroom.memory.vector_store import VectorStore, encode_vector, vector_memory_path
+from mindroom.orchestration.storage_preparation import prepare_configured_storage
+from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
+from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.storage_format import StorageFormatError
+from mindroom.tool_system.worker_routing import build_requester_execution_identity, resolve_worker_key
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _released_collection(model: str = "text-embedding-3-small") -> str:
+    # Known answers from the released collection naming rule (OpenAI's default width is 1536 for small).
+    return {
+        "text-embedding-3-small": "mindroom_memories_8f334045",
+        "text-embedding-3-large": "mindroom_memories_0dc997ec",
+    }[model]
+
+
+def _seed(
+    root: Path,
+    collection: str,
+    user_id: str,
+    memory_id: str,
+    *,
+    data: str = "Kept fact.",
+    dimensions: int = 2,
+) -> None:
+    client = chromadb.PersistentClient(
+        path=str(root / "chroma"),
+        settings=chromadb.Settings(anonymized_telemetry=False),
+    )
+    try:
+        rows = client.get_or_create_collection(collection, embedding_function=None)
+        rows.add(
+            ids=[memory_id],
+            embeddings=[[2.0, -0.25] + [0.0] * (dimensions - 2)],
+            metadatas=[{"user_id": user_id, "data": data, "created_at": "2026-09-18T15:42:00Z", "source": "voice"}],
+        )
+    finally:
+        client.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_adopts_chroma_facts_with_null_documents_and_original_ids(tmp_path: Path) -> None:
+    """Use the legacy metadata text, preserving the same IDs, dates and visibility."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config(
+        agents={"one": AgentConfig(display_name="One"), "two": AgentConfig(display_name="Two")},
+        teams={"pair": TeamConfig(display_name="Pair", role="Help", agents=["one", "two"])},
+    )
+    root = tmp_path / "agent_state" / "agents" / "one"
+    _seed(root, _released_collection(), "agent_one", "own")
+    _seed(tmp_path / "team_memory", _released_collection(), "team_one+two", "team")
+    assert not await prepare_configured_storage(paths, config)
+    rows = await list_all_agent_memories("one", config, paths)
+    assert [(row["id"], row["memory"], row["created_at"]) for row in rows] == [
+        ("own", "Kept fact.", "2026-09-18T15:42:00Z"),
+    ]
+    assert (team := await get_agent_memory("team", "two", config, paths)) is not None
+    assert team["metadata"] == {"source": "voice"}
+    assert await get_agent_memory("own", "two", config, paths) is None
+    assert (root / "chroma" / "chroma.sqlite3").is_file()
+
+
+@pytest.mark.asyncio
+async def test_partial_config_keeps_inactive_collections_and_verified_private_sources(tmp_path: Path) -> None:
+    """A headless-sized config must not seal a volume without the other agents' released facts."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config(agents={"mine": AgentConfig(display_name="Mine", private=AgentPrivateConfig(per="user"))})
+    alice = build_requester_execution_identity(agent_name="mine", runtime_paths=paths, requester_id="@alice:test.local")
+    bob = build_requester_execution_identity(agent_name="mine", runtime_paths=paths, requester_id="@bob:test.local")
+    worker_key = resolve_worker_key("user", alice)
+    assert worker_key is not None
+    ensure_private_instance_identity(tmp_path, worker_key=worker_key, requester_id=alice.requester_id)
+    for identity, memory_id in ((alice, "verified"), (bob, "unverified")):
+        root = resolve_agent_storage("mine", config, paths, identity).state_root
+        _seed(root, _released_collection("text-embedding-3-large"), "agent_mine", memory_id)
+        _seed(root, _released_collection("text-embedding-3-large"), "agent_other", "planted")
+    root = tmp_path / "agent_state" / "agents" / "archive"
+    _seed(root, _released_collection(), "agent_archive", "first")
+    _seed(root, _released_collection(), "agent_archive", "same-text")
+    _seed(root, _released_collection() + "_entities", "agent_archive", "index-only")
+
+    await prepare_configured_storage(paths, Config())
+
+    config.agents["archive"] = AgentConfig(display_name="Archive")
+    assert {row["id"] for row in await list_all_agent_memories("archive", config, paths)} == {"first", "same-text"}
+    assert await list_all_agent_memories("mine", config, paths, execution_identity=alice) == []
+    config.memory.embedder.config.model = "text-embedding-3-large"
+    rows = await list_all_agent_memories("mine", config, paths, execution_identity=alice)
+    assert [row["id"] for row in rows] == ["verified"]
+    assert await list_all_agent_memories("mine", config, paths, execution_identity=bob) == []
+
+
+@pytest.mark.asyncio
+async def test_malformed_root_holds_startup_and_resume_never_replays_committed_facts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Withhold readiness until repair and never replay a root that already committed."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("aaa", "zzz")})
+    first, last = (tmp_path / "agent_state" / "agents" / name for name in config.agents)
+    _seed(first, _released_collection(), "agent_aaa", "edited")
+    _seed(first, _released_collection(), "agent_aaa", "deleted")
+    _seed(last, _released_collection(), "agent_zzz", "valid")
+    _seed(last, _released_collection(), "agent_zzz", "invalid", data=" ")
+
+    with pytest.raises(StorageFormatError, match="the source was retained"):
+        await prepare_configured_storage(paths, config)
+    receipt = tmp_path / "tracking" / "vector_memory_imported.json"
+    assert not receipt.exists()
+    assert await list_all_agent_memories("zzz", config, paths) == []
+
+    # Repairs happen before restart; the interrupted native root must be adopted atomically.
+    with open_legacy_chroma(last / "chroma") as client:
+        client.get_collection(_released_collection(), embedding_function=None).delete(ids=["invalid"])
+    await prepare_configured_storage(paths, config)
+    assert [row["id"] for row in await list_all_agent_memories("zzz", config, paths)] == ["valid"]
+    store = VectorStore(vector_memory_path(first), _released_collection(), ("agent_aaa",))
+    assert store.update("edited", "Corrected fact.", encode_vector([2.0, -0.25]))
+    await delete_agent_memory("deleted", "aaa", config, paths)
+
+    def rescan(_paths: object) -> Never:
+        pytest.fail("A converged startup rescanned its source")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(legacy_vector_memory, "_roots", rescan)
+        await prepare_configured_storage(paths, config)
+    receipt.unlink()  # A missing global receipt must also not replay the source.
+    await prepare_configured_storage(paths, config)
+    rows = await list_all_agent_memories("aaa", config, paths)
+    assert [(row["id"], row["memory"]) for row in rows] == [("edited", "Corrected fact.")]
+
+
+@pytest.mark.asyncio
+async def test_ad_hoc_headless_start_cannot_seal_a_servers_unmerged_copies(tmp_path: Path) -> None:
+    """Configured startup finishes the earlier team merge, then a headless restart reads the adopted scope."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config(
+        agents={name: AgentConfig(display_name=name) for name in ("general", "helper")},
+        teams={"pair": TeamConfig(display_name="Pair", role="Help", agents=["general", "helper"])},
+    )
+    root = tmp_path / "agent_state" / "agents" / "general"
+    _seed(root, _released_collection(), "team_general+helper", "old-copy", dimensions=1536)
+    with pytest.raises(StorageFormatError, match="configured MindRoom startup"):
+        await _prepare_persistent_storage(paths, Config())
+    assert not (tmp_path / "tracking" / "team_memory_merged.json").exists()
+    assert not (tmp_path / "tracking" / "vector_memory_imported.json").exists()
+    await prepare_configured_storage(paths, config)
+    await _prepare_persistent_storage(paths, config)
+    outcome = VectorStore(
+        vector_memory_path(tmp_path / "team_memory"),
+        _released_collection(),
+        ("team_general+helper",),
+    )
+    assert [row["memory"] for row in outcome.list_all(5)] == ["Kept fact."]

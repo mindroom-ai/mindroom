@@ -102,6 +102,7 @@ entities_count  # unused variable (src/mindroom/api/homeassistant_integration.py
 has_custom_client_config  # unused variable (src/mindroom/api/oauth.py)
 stream_options  # unused variable (src/mindroom/api/openai_request_parsing.py)
 owned_by  # unused variable (src/mindroom/api/openai_compat.py)
+completion_tokens  # OpenAI-compatible response usage field serialized by Pydantic (src/mindroom/api/openai_compat.py)
 system_fingerprint  # OpenAI chat completion response field (src/mindroom/api/openai_compat.py, src/mindroom/api/openai_streaming_protocol.py)
 template_exists  # dashboard response field (src/mindroom/api/main.py)
 drop_retired_sweep_fields  # Pydantic model validator (src/mindroom/config/models.py)
@@ -443,7 +444,6 @@ _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/ho
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)
-_Mem0NoLLM  # Loaded by string path (src/mindroom/memory/config.py)
 _.window_parent  # Called by evals/code_mode/runners.py (src/mindroom/agent_cli/turn.py)
 
 _.voice_available  # Pydantic API response field (src/mindroom/voice_calls.py)

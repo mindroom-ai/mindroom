@@ -18,7 +18,14 @@ from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
 from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
-__all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
+__all__ = [
+    "AgentMemorySearchConfig",
+    "MemoryAutoFlushConfig",
+    "MemoryBackend",
+    "MemoryConfig",
+    "MemorySearchConfig",
+    "canonical_memory_backend",
+]
 
 
 def _validate_plugin_selector(selector: str) -> str:
@@ -28,8 +35,13 @@ def _validate_plugin_selector(selector: str) -> str:
     return selector
 
 
+def canonical_memory_backend(selector: str) -> str:
+    """Treat the old embedded selector as input for the same native provider."""
+    return "vector" if selector == "mem0" else selector
+
+
 MemoryBackend = (
-    Literal["mem0", "file", "none"]
+    Annotated[Literal["vector", "file", "none", "mem0"], AfterValidator(canonical_memory_backend)]
     | Annotated[
         str,
         Field(
@@ -184,13 +196,13 @@ class _MemoryLLMConfig(BaseModel):
 
     @property
     def uses_shared_provider_key(self) -> bool:
-        """Whether MindRoom supplies the provider's shared credential to Mem0."""
+        """Whether MindRoom supplies the provider's shared credential to the extraction model."""
         return self.provider in {"openai", "openrouter", "anthropic"}
 
     @field_validator("provider")
     @classmethod
     def _canonical_provider(cls, value: str) -> str:
-        """Spell the provider as Mem0 and every memory LLM consumer compare it, so `OpenRouter` selects openrouter."""
+        """Spell the provider as the memory LLM consumers compare it, so `OpenRouter` selects openrouter."""
         return normalized_provider_name(value)
 
     @field_validator("config")
@@ -330,9 +342,9 @@ class MemoryConfig(BaseModel):
         return drop_retired_fields(data, RETIRED_MEMORY_FIELDS)
 
     backend: MemoryBackend = Field(
-        default="mem0",
+        default="vector",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
+            "Memory backend: 'vector' (legacy alias 'mem0'), 'file' (markdown), 'none' (disabled), "
             "or 'plugin:<name>' (enabled memory plugin)"
         ),
     )

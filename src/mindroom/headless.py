@@ -98,6 +98,7 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.memory.legacy_vector_memory import prepare_vector_memory, vector_memory_converged
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.orchestration.agent_state_migration import (
     agent_state_prerequisites_error,
@@ -859,9 +860,15 @@ async def _persist_keyed_result(
     await detached_run.with_agent_store(opened.identity, control.config, opened.authority.runtime_paths, write)
 
 
-async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
+async def _prepare_persistent_storage(paths: RuntimePaths, config: Config) -> None:
     root = paths.storage_root
-    while await run_blocking_until_complete(needs_agent_state_migration, paths):
+    while await run_blocking_until_complete(
+        needs_agent_state_migration,
+        paths,
+    ) or not await run_blocking_until_complete(
+        vector_memory_converged,
+        paths,
+    ):
         # Concurrent invocations in this process wait for the first one to seal the store. The file lock
         # still fails fast if a different process owns the runtime.
         owned: Future[None] = Future()
@@ -871,7 +878,7 @@ async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
             await asyncio.shield(asyncio.wrap_future(pending))
             continue
         try:
-            await _migrate_persistent_storage(paths)
+            await _migrate_persistent_storage(paths, config)
         finally:
             with _STORAGE_MIGRATIONS_LOCK:
                 del _STORAGE_MIGRATIONS[root]
@@ -879,21 +886,21 @@ async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
         return
 
 
-async def _migrate_persistent_storage(paths: RuntimePaths) -> None:
+async def _migrate_persistent_storage(paths: RuntimePaths, config: Config) -> None:
     lock_path = tracking_dir(paths) / "runtime.lock"
     lock = try_exclusive_file_lock(lock_path)
     if lock is None:
-        msg = f"Agent state v2 migration requires exclusive access; another MindRoom process holds {lock_path}"
+        msg = f"Headless storage migration requires exclusive access; another MindRoom process holds {lock_path}"
         raise StorageFormatError(msg)
     try:
-        if not await run_blocking_until_complete(needs_agent_state_migration, paths):
-            return
-        await migrate_private_storage(paths)
-        blockers: list[str] = []
-        await migrate_state_root_records(paths, blockers=blockers)
-        if blockers:
-            raise agent_state_prerequisites_error(blockers)
-        await run_blocking_until_complete(migrate_agent_state, paths.storage_root)
+        if await run_blocking_until_complete(needs_agent_state_migration, paths):
+            await migrate_private_storage(paths)
+            blockers: list[str] = []
+            await migrate_state_root_records(paths, blockers=blockers)
+            if blockers:
+                raise agent_state_prerequisites_error(blockers)
+            await run_blocking_until_complete(migrate_agent_state, paths.storage_root)
+        await prepare_vector_memory(paths, config, headless=True)
     finally:
         release_file_lock(lock)
 
@@ -918,7 +925,7 @@ async def _open_session(
                 raise RuntimeError(msg)
             stack.callback(release_file_lock, lock)
         if storage is not None:
-            await _prepare_persistent_storage(paths)
+            await _prepare_persistent_storage(paths, config)
         elif "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
             # Closing the invocation can delete its SQLite files, not rows in a shared database.
             config = config.model_copy(
@@ -1969,7 +1976,7 @@ async def run_workflow(
             minimal=False,
             workflow=True,
         )
-        await _prepare_persistent_storage(paths)
+        await _prepare_persistent_storage(paths, validated)
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
         async with AsyncExitStack() as stack:

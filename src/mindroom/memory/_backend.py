@@ -6,9 +6,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from mindroom.memory.config import create_memory_instance
-
-from ._mem0_backend import Mem0MemoryBackend
+from ._vector_backend import VectorMemoryBackend
 from .contracts import MemoryBackendUnavailableError
 from .file_backend import FileMemoryBackend
 
@@ -48,8 +46,8 @@ class _ProviderBehavior:
     defers_solo_completed_conversation: bool = False
     uses_host_similar_lookup: bool = False
     uses_core_embedder_degradation: bool = False
-    enforces_mem0_extraction_policy: bool = False
-    enforces_mem0_add_policy: bool = False
+    enforces_vector_extraction_policy: bool = False
+    enforces_vector_add_policy: bool = False
 
 
 _DEFAULT_BEHAVIOR = _ProviderBehavior()
@@ -61,12 +59,12 @@ _BUILTIN_BEHAVIOR = {
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
     ),
-    "mem0": _ProviderBehavior(
+    "vector": _ProviderBehavior(
         prompt_overlap=PromptMemoryOverlap.PARALLEL,
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
-        enforces_mem0_extraction_policy=True,
-        enforces_mem0_add_policy=True,
+        enforces_vector_extraction_policy=True,
+        enforces_vector_add_policy=True,
     ),
 }
 
@@ -87,8 +85,8 @@ def resolve_memory_backend(
         return None
     if backend == "file":
         return FileMemoryBackend()
-    if backend == "mem0":
-        return Mem0MemoryBackend(create_memory=create_memory_instance)
+    if backend == "vector":
+        return VectorMemoryBackend()
     if backend.startswith("plugin:"):
         if plugins is None or plugins.runtime_paths != runtime_paths or (owner := plugins.generation.memory) is None:
             raise MemoryBackendUnavailableError

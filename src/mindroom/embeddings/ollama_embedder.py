@@ -8,14 +8,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ollama import AsyncClient, Client
+from ollama import AsyncClient, Client, ResponseError
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, EmbedderRequestError, embedder_request_error
 from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import ollama_client_options
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ollama import EmbedResponse
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = ["OllamaEmbedder"]
 
 _PROVIDER = "ollama"
+_NOT_FOUND = 404
 
 
 def _vector(response: EmbedResponse) -> list[float]:
@@ -42,6 +44,7 @@ class OllamaEmbedder:
     api_key: str | None = field(default=None, repr=False)
     client: Client | None = field(default=None, repr=False)
     async_client: AsyncClient | None = field(default=None, repr=False)
+    before_memory_request: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def sends_batches(self) -> bool:
@@ -58,6 +61,11 @@ class OllamaEmbedder:
             self.async_client = AsyncClient(**ollama_client_options(self.host, self.api_key))
         return self.async_client
 
+    async def aclose(self) -> None:
+        """Release the transport of a short-lived async embedder."""
+        if self.async_client is not None:
+            await self.async_client._client.aclose()
+
     def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text; raise a classified error on failure."""
         del purpose
@@ -70,13 +78,31 @@ class OllamaEmbedder:
             vectors.append(_vector(response))
         return vectors
 
+    async def _embed_async(self, text: str) -> EmbedResponse:
+        client = self._async_client()
+        check = self.before_memory_request
+        if check is not None:
+            check()
+        try:
+            return await client.embed(model=self.model, input=text)
+        except ResponseError as exc:
+            # Preserve the embedded backend's first-use model download, not a retry on service or auth errors.
+            if check is None or exc.status_code != _NOT_FOUND or "model" not in str(exc.error).lower():
+                raise
+        check()
+        await client.pull(self.model)
+        check()
+        return await client.embed(model=self.model, input=text)
+
     async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure."""
         del purpose
         vectors: list[list[float]] = []
         for text in texts:
             try:
-                response = await self._async_client().embed(model=self.model, input=text)
+                response = await self._embed_async(text)
+            except AIPolicyError:
+                raise
             except Exception as exc:
                 raise embedder_request_error(exc, provider_error(exc, provider=_PROVIDER)) from exc
             vectors.append(_vector(response))

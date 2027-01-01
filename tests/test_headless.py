@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock
 
 import httpx
 import nio
@@ -24,6 +24,7 @@ from httpx2 import _utils as model_proxy
 
 from mindroom import headless, logging_config
 from mindroom.budgets.run_budget import current_run_cost_budget, current_wall_time_budget
+from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import (
     HeadlessConfigError,
@@ -41,6 +42,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, ModelRequest, TurnCompleted, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.memory.functions import add_agent_memory
 from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
@@ -50,6 +52,7 @@ from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import persist_entity_accounts
+from tests.memory_test_support import offline_vector_memory
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
 from tests.providers.family_support import FAMILIES, gemini_chunk
@@ -369,14 +372,15 @@ async def test_run_turn_refuses_what_needs_a_running_mindroom(
 
 @pytest.mark.asyncio
 async def test_mem0_memory_runs_headless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mem0 memories are recalled into the turn as they are in Matrix."""
-    memory = AsyncMock()
-    memory.search.return_value = {"results": [{"id": "m1", "memory": "The user likes PINEAPPLE", "score": 0.9}]}
+    """Stored vector facts are recalled into a headless turn as they are in Matrix."""
     provider = _install(monkeypatch, "noted")
     config = _config()
     config.pop("memory")
-    with patch("mindroom.memory._backend.create_memory_instance", return_value=memory):
-        result = await run_turn(config, agent="coder", prompt="what do I like?", storage=tmp_path / "storage")
+    root = tmp_path / "storage"
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root, process_env={})
+    async with offline_vector_memory():
+        await add_agent_memory("I like PINEAPPLE", "coder", Config.model_validate(config), paths)
+        result = await run_turn(config, agent="coder", prompt="What do I like?", storage=root)
 
     assert result.completed
     assert "PINEAPPLE" in _sent(provider.requests[0])

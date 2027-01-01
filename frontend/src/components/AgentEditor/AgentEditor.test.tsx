@@ -92,7 +92,7 @@ describe("AgentEditor", () => {
       custom: { provider: "custom", id: "custom-model" },
     },
     memory: {
-      backend: "mem0",
+      backend: "vector",
       embedder: {
         provider: "openai",
         config: { model: "text-embedding-3-small" },

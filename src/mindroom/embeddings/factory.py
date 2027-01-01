@@ -18,6 +18,8 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.google_adc import load_google_application_credentials
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
@@ -125,6 +127,8 @@ def create_configured_embedder(
     *,
     health_recorder: EmbedderHealthRecorder | None = None,
     caller_retries: bool = False,
+    vector_memory: bool = False,
+    before_memory_request: Callable[[], None] | None = None,
 ) -> Embedder:
     """Create the configured embedding provider used for semantic indexes.
 
@@ -147,7 +151,12 @@ def create_configured_embedder(
 
         # The resolver always resolves an Ollama host, as it does an OpenAI endpoint.
         assert settings.host is not None
-        return OllamaEmbedder(model=settings.model, host=settings.host, api_key=settings.api_key)
+        return OllamaEmbedder(
+            model=settings.model,
+            host=settings.host,
+            api_key=settings.api_key,
+            before_memory_request=before_memory_request,
+        )
 
     if settings.provider == "vertex_ai":
         from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder  # noqa: PLC0415
@@ -171,6 +180,8 @@ def create_configured_embedder(
             document_prefix=settings.document_prefix,
         )
 
+    if vector_memory and settings.provider in {"sentence_transformers", "huggingface"}:
+        return create_sentence_transformers_embedder(runtime_paths, settings.model, unprompted=True)
     if settings.provider == "sentence_transformers":
         return create_sentence_transformers_embedder(runtime_paths, settings.model)
 

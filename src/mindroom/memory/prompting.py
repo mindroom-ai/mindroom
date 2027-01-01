@@ -55,6 +55,8 @@ def build_memory_messages(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     user_id: str | None,
+    *,
+    include_speakers: bool = False,
 ) -> list[dict[str, str]]:
     """Redact automatic writes, keeping the current prompt as the final user message."""
     messages: list[dict[str, str]] = []
@@ -63,6 +65,12 @@ def build_memory_messages(
             role = "user" if message.sender == user_id else "assistant"
             body = redact_memory_text(body_without_tool_markers(message.body, message.content)).strip()
             if body:
-                messages.append({"role": role, "content": body})
-    messages.append({"role": "user", "content": redact_memory_text(prompt)})
+                item = {"role": role, "content": body}
+                if include_speakers:
+                    item["speaker"] = message.sender
+                messages.append(item)
+    current = {"role": "user", "content": redact_memory_text(prompt)}
+    if include_speakers and user_id:
+        current["speaker"] = user_id
+    messages.append(current)
     return messages

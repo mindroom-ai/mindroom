@@ -40,7 +40,7 @@ class MemoryCapabilities:
 class MemoryAddResult:
     """A write outcome, with safe editable matches if the provider declined a similar write."""
 
-    status: Literal["created", "updated", "duplicate", "similar"]
+    status: Literal["created", "updated", "duplicate", "similar", "unchanged"]
     similar: tuple[MemoryResult, ...] = ()
 
 

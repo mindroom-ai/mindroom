@@ -241,6 +241,15 @@ In runtime chart values, enable the [egress broker](https://github.com/mindroom-
 A `helm upgrade` of a release that ran the chart-managed Agent Vault server deletes that server, its Jobs, and its data claim, so first back up the volume and its bootstrap Secret if you still need the stored secrets.
 Helm leaves behind the CA ConfigMap (`workers.kubernetes.agentVault.workerCaConfigMapName`) and the admin token Secret (default `agent-vault-access-admin`) that the bootstrap Job created, so delete them yourself, and remove the archived `agent-vault-bridge` plugin from `plugins:` if you use it.
 
+## Upgrading to built-in vector memory
+
+MindRoom replaces the embedded Mem0 backend with `vector`, and treats existing `mem0` selectors as aliases.
+On startup, after the older team-memory merge, it imports compatible facts with their original IDs and vectors, without paid re-embedding or extraction.
+Install `mindroom[chromadb]` before upgrading a volume with legacy memory if automatic dependency installation is disabled.
+If a legacy source cannot be read, repair or restore the source and restart; MindRoom does not run with a partially imported store.
+The old Chroma files are retained for recovery but are not updated, so an older release cannot see later edits, additions, or deletions.
+The standalone `mem0` toolkit is unchanged.
+
 ## Upgrading to shared team memory
 
 Earlier releases kept a copy of each team's memory in every member's storage directory; the first start after this upgrade merges those copies into team memory under `team_memory/` before any agent comes online, and removes each copy it merged from its member; the exceptions below stay where they are.

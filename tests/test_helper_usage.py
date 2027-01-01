@@ -11,10 +11,8 @@ from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import pytest
-from openai.types import CompletionUsage
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.session import TurnToolRegistry
@@ -28,6 +26,7 @@ from mindroom.helper_usage import (
     HelperUsageOwner,
     get_helper_usage_owner,
     helper_usage_context,
+    helper_usage_owner_context,
     record_helper_usage,
 )
 from mindroom.history.session_context import (
@@ -40,10 +39,11 @@ from mindroom.llm import usage as llm_usage
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, TokenCounts
-from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.memory.auto_flush import _extract_memory_summary
+from mindroom.memory.functions import add_agent_memory
 from mindroom.response_turn import (
     CompletedApprovalRun,
     PausedAnswer,
@@ -74,6 +74,7 @@ from tests.history_helpers import (
     _session,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.memory_test_support import offline_vector_memory
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401
 from tests.response_runner_helpers import _bot
 from tests.support.sessions import seed_session_state
@@ -351,8 +352,8 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
 
 
 @pytest.mark.asyncio
-async def test_mem0_extraction_calls_are_complete_request_rows(tmp_path: Path) -> None:
-    """Each Mem0 extraction call is one request row, so the conversation's request detail stays complete."""
+async def test_vector_extraction_calls_are_complete_request_rows(tmp_path: Path) -> None:
+    """Each vector extraction call is one request row, so the conversation's request detail stays complete."""
     run = _completed_run("ordinary")
     run.user_id = "@user:localhost"
     run.model = "reply-model"
@@ -378,27 +379,18 @@ async def test_mem0_extraction_calls_are_complete_request_rows(tmp_path: Path) -
             message.meta = MessageMeta(model=ModelProvenance("reply-model", "test-provider"))
     session = _session("session", runs=[run])
     config, paths, _storage, _scope, _context = _forced_compaction_context(tmp_path, session=session)
-    usage = CompletionUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
-    create = MagicMock(return_value=SimpleNamespace(usage=usage))
-    llm = SimpleNamespace(
-        config=SimpleNamespace(model="gpt-6-luna"),
-        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
+    model = ScriptedModel(
+        [answer('{"facts":["One fact"]}', owned_usage(120, 30)), answer('{"facts":[]}', owned_usage(120, 30))],
+        identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
     )
-    install_mem0_usage_capture(llm, "openai")
-    with counted_mem0_usage() as calls:
-        llm.client.chat.completions.create()
-        llm.client.chat.completions.create()
-    extraction = mem0_usage(calls)
-    assert extraction is not None
-    await record_helper_usage(
-        extraction,
-        owner=HelperUsageOwner(
-            storage_factory=partial(create_session_storage, "test_agent", config, paths, execution_identity=None),
-            session_id="session",
-        ),
-        kind="memory_extraction",
-        requester_id="@user:localhost",
+    owner = HelperUsageOwner(
+        storage_factory=partial(create_session_storage, "test_agent", config, paths, execution_identity=None),
+        session_id="session",
     )
+    with helper_usage_owner_context(owner):
+        async with offline_vector_memory(model):
+            await add_agent_memory("One fact", "test_agent", config, paths)
+            await add_agent_memory("No further facts", "test_agent", config, paths)
 
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
     assert report.totals.total_tokens == 310

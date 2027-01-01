@@ -11,7 +11,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.matrix_rtc import transcript as transcript_module
-from mindroom.memory.config import _get_memory_config
+from mindroom.memory.vector_store import open_vector_memory, vector_memory_path
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import TableNames
@@ -37,7 +37,8 @@ def test_primary_state_written_beside_a_private_workspace_is_reserved(tmp_path: 
     # mount either.
     (state_root / "learning").mkdir()
     (state_root / "memory_files").mkdir()
-    _get_memory_config(state_root, config, runtime_paths)
+    with open_vector_memory(vector_memory_path(state_root), write=True):
+        pass
     KnowledgeManager("notes", config=config, runtime_paths=runtime_paths, storage_path=state_root)
     browser = BrowserTools(runtime_paths, agent_state_root=state_root)
     _profile_dir(browser._profiles_root, "mindroom")
