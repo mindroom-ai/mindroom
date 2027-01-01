@@ -3785,8 +3785,8 @@ class TestMultiAgentOrchestrator:
             ),
             patch("mindroom.orchestrator.create_bot_for_entity", side_effect=create_bot) as create_managed_bot,
             patch(
-                "mindroom.matrix_rtc.call_manager.matrix_calls_dependencies_available",
-                return_value=dependencies_available,
+                "mindroom.matrix_rtc.call_manager.ensure_optional_deps",
+                side_effect=None if dependencies_available else ImportError,
             ),
             patch("builtins.__import__", new=record_import),
             patch("mindroom.orchestrator.freeze_startup_heap", side_effect=lambda: freezes.append(None)),

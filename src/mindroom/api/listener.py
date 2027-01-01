@@ -45,7 +45,7 @@ class _ListenerServer(uvicorn.Server):
     async def on_tick(self, counter: int) -> bool:
         """End the main loop once the owner leaves, always through Uvicorn's shutdown.
 
-        Uvicorn skips its shutdown, leaving the listener serving, when `should_exit` is already set as startup ends.
+        Older supported Uvicorn versions skip shutdown if `should_exit` is already set as startup ends.
         """
         return (
             self.stop_requested

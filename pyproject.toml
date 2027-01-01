@@ -16,7 +16,8 @@ classifiers = [
 dynamic = [ "version" ]
 dependencies = [
   "aiohttp>=3.13.3",
-  "anthropic>=2.11",
+  # 2.19 shortens the default streaming read timeout (the 2.18 replay fixtures also match byte-for-byte).
+  "anthropic>=2.11,<2.19",
   "anyio>=4.10",
   # Authlib 1.8 moved its HTTPX client to httpx2, which oauth/providers.py now uses.
   "authlib>=1.9.9",
@@ -33,7 +34,7 @@ dependencies = [
   # Tool descriptions and parameter descriptions come from docstrings (tool_system/tool_schema.py).
   "docstring-parser>=0.18",
   # Matrix HTTP uses the public iter_route_contexts() helper to inspect included routers.
-  "fastapi>=0.165.2",
+  "fastapi>=0.170.0",
   "google-auth>=2.40.3",
   # 3.x sends through httpx2 and defaults the Gemini Developer API to v1; our clients keep v1beta (providers/gemini).
   "google-genai>=3.6",
@@ -47,7 +48,7 @@ dependencies = [
   "json5>=0.13",
   "jsonschema>=4.26",
   "markdown-it-py>=4",
-  "mcp[cli]>=2.3",
+  "mcp[cli]>=2.4.1",
   "mdit-py-plugins>=0.5",
   # Owned to-device transport requires the durable NIO API.
   "mindroom-nio[e2e]==1.5.2",
@@ -87,7 +88,7 @@ name = "mindroom team"
 agent_manager = []
 agentql = [
   "agentql",
-  "playwright",
+  "playwright<1.66",
 ]
 airflow = []
 apify = [
@@ -126,11 +127,12 @@ brightdata = [
 ]
 browser_mcp = []
 browser = [
-  "playwright",
+  # 1.66 enables focus emulation despite no_defaults=True, so background CDP tabs appear visible.
+  "playwright<1.66",
 ]
 browserbase = [
   "browserbase",
-  "playwright",
+  "playwright<1.66",
 ]
 cal_com = [
   "pytz",
@@ -215,7 +217,7 @@ file = []
 file_generation = [
   "python-docx>=1.2",
   # 5.1.1 requires Pillow 13, incompatible with the legacy Composio and MoviePy extras.
-  "reportlab>=5.1,<5.1.1",
+  "reportlab<5.1.1",
 ]
 filesystem = []
 financial_datasets_api = [
@@ -572,10 +574,10 @@ desktop-helper = [
   "aiohttp>=3.13.3",
   "certifi",
   "httpx>=0.27",
-  "mcp[cli]>=2.3",
+  "mcp[cli]>=2.4.1",
   "mindroom-nio[e2e]",
   "pillow>=10.2",
-  "playwright",
+  "playwright<1.66",
   "pyinstaller==6.22.3",
   "pyobjc-framework-applicationservices>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-cocoa>=12.2.1; sys_platform=='darwin'",

@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import ipaddress
 import json
 import re
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import httpx2
-import mcp.client.sse as mcp_sse_client
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
@@ -23,7 +20,7 @@ from mindroom.outbound_http.httpx2_transport import ServerFetchAsyncHTTPX2Transp
 from mindroom.outbound_http.server_fetch import validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping
     from contextlib import AbstractAsyncContextManager
     from typing import Any
 
@@ -37,8 +34,6 @@ if TYPE_CHECKING:
 __all__ = ["build_transport_handle"]
 
 _ENV_REFERENCE_PATTERN = re.compile(r"\$\{([^}]+)\}")
-_UNBOUNDED_SSE_EVENTS: ContextVar[bool] = ContextVar("mindroom_unbounded_sse_events", default=False)
-_installed_sse_opener: Callable[..., AbstractAsyncContextManager[httpx2.EventSource]] | None = None
 
 # The private networks a server with `allow_private_network` may reach: RFC 1918 and IPv6 unique-local addresses.
 # Server-fetch validation never opens loopback, link-local or cloud metadata addresses through them.
@@ -212,34 +207,6 @@ async def _streamable_http_client(
             http_client.timeout = httpx2.Timeout(min(startup_timeout_seconds, budget), read=budget)
 
 
-@contextmanager
-def _unbounded_sse_events() -> Iterator[None]:
-    """Allow larger MindRoom results without changing any other client's SSE limit."""
-    global _installed_sse_opener
-    original = mcp_sse_client.sse_within_origin
-    if original is not _installed_sse_opener:
-        # sse_client doesn't expose the limit. Install this adapter only when MindRoom opens an SSE connection.
-        @asynccontextmanager
-        async def scoped(
-            client: httpx2.AsyncClient,
-            url: httpx2.URL | str,
-            **kwargs: Any,  # noqa: ANN401 - Forward the SDK's keyword arguments without narrowing them.
-        ) -> AsyncIterator[httpx2.EventSource]:
-            if _UNBOUNDED_SSE_EVENTS.get():
-                # The SDK passes its default cap explicitly.
-                kwargs["max_event_size"] = None
-            async with original(client, url, **kwargs) as source:
-                yield source
-
-        functools.update_wrapper(scoped, original)
-        mcp_sse_client.sse_within_origin = _installed_sse_opener = scoped
-    token = _UNBOUNDED_SSE_EVENTS.set(True)
-    try:
-        yield
-    finally:
-        _UNBOUNDED_SSE_EVENTS.reset(token)
-
-
 @asynccontextmanager
 async def _open_remote_transport(
     server_config: MCPServerConfig,
@@ -282,16 +249,15 @@ async def _open_remote_transport(
                     auth=auth,
                 )
 
-            # Limit the override to the SDK's open, not code that runs in the caller while the transport is in use.
-            with _unbounded_sse_events():
-                streams = await sessions.enter_async_context(
-                    sse_client(
-                        url,
-                        headers=headers,
-                        timeout=startup_timeout_seconds,
-                        httpx_client_factory=sse_httpx_client_factory,
-                    ),
-                )
+            streams = await sessions.enter_async_context(
+                sse_client(
+                    url,
+                    headers=headers,
+                    timeout=startup_timeout_seconds,
+                    httpx_client_factory=sse_httpx_client_factory,
+                    max_sse_event_size=None,
+                ),
+            )
         else:
             streams = await sessions.enter_async_context(
                 _streamable_http_client(

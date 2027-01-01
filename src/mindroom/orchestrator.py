@@ -354,7 +354,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
     async def on_tick(self, counter: int) -> bool:
         """End the main loop once the runtime requests shutdown, always through Uvicorn's shutdown.
 
-        Uvicorn skips its shutdown, and so the app's, when `should_exit` is already set as startup ends.
+        Older supported Uvicorn versions skip lifespan shutdown if `should_exit` is already set as startup ends.
         """
         return self._shutdown_requested.is_set() or await super().on_tick(counter)
 
@@ -1336,7 +1336,7 @@ class _MultiAgentOrchestrator:
         logger.info("Initializing multi-agent system...")
 
         config = self.config
-        await preload_matrix_call_dependencies(config)
+        await preload_matrix_call_dependencies(config, self.runtime_paths)
         freeze_startup_heap()
         staged = await self._prepare_startup_plugins(config)
         async with self._plugin_publication(staged):
@@ -2340,7 +2340,7 @@ async def _run_api_server(  # noqa: C901, PLR0915
         script_runtime.bind_api(gateway_url)
         orchestrator.matrix_http_target = target
         if borrowed is not None:
-            # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
+            # Watch the holder only after binding; stop requests go through on_tick.
             holder_watcher = asyncio.create_task(
                 server.watch_api_socket_holder(borrowed.lease),
                 name="api_socket_holder_watch",

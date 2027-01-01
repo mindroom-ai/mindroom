@@ -21,7 +21,6 @@ from uuid import uuid4
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.dependencies import check_deps_installed
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -61,7 +60,6 @@ __all__ = [
     "SpeechServiceOptions",
     "VoiceAgentOptions",
     "VoiceSession",
-    "matrix_calls_dependencies_available",
 ]
 
 logger = get_logger(__name__)
@@ -390,11 +388,6 @@ class _AuthorizedParticipantAudioInput:
 
 #: Base call modules; native video adds a separate optional extra.
 MATRIX_CALLS_MODULES = ["livekit.rtc", "livekit.agents", "livekit.plugins.openai"]
-
-
-def matrix_calls_dependencies_available() -> bool:
-    """Whether the base call SDKs are available for preload."""
-    return check_deps_installed(MATRIX_CALLS_MODULES)
 
 
 @dataclass(frozen=True)

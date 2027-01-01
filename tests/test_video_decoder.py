@@ -202,7 +202,7 @@ async def test_video_metadata_reports_display_rotation_and_audio() -> None:
     with av.open(io.BytesIO(source)) as container:
         assert container.duration is not None
         duration = container.duration / av.time_base
-    assert duration > 2
+    assert 2 < duration <= 2 + 2 * 1024 / 24000  # At most two AAC frames of padding.
     result = await _read_video(source, None)
     assert result == {
         "duration_seconds": duration,

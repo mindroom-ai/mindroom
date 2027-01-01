@@ -193,6 +193,7 @@ async def test_open_sse_interpolates_headers_and_passes_timeouts(
         "url": "https://mcp.example/sse",
         "headers": {"Authorization": "Bearer secret-token"},
         "timeout": 1.5,
+        "max_sse_event_size": None,
     }
 
 
