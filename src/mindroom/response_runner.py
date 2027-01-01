@@ -33,7 +33,7 @@ from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
-from mindroom.dispatch_source import is_automation_source_kind
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
@@ -655,11 +655,15 @@ class ResponseRunner:
             config_provider=lambda: self.deps.runtime.config,
         )
 
-    def _scheduled_steering_requester(self, request: ResponseRequest) -> str | None:
+    def _steering_only_requester(self, request: ResponseRequest) -> str | None:
         """Use the managed fire's stamped human for steering only, not for judgment or execution."""
         origin = request.response_envelope.origin
+        # Reactive watches share EXTERNAL_TRIGGER intent with standalone callbacks, which do not bind here.
+        eligible_fire = origin.intent is TurnIntent.SCHEDULED_FIRE or (
+            origin.intent is TurnIntent.EXTERNAL_TRIGGER and origin.source_kind == REACTIVE_TRIGGER_SOURCE_KIND
+        )
         if (
-            origin.intent is not TurnIntent.SCHEDULED_FIRE
+            not eligible_fire
             or origin.trust is not TurnTrust.TRUSTED_INTERNAL
             or origin.sender_kind is not SenderKind.MANAGED_ENTITY
             or origin.requester_kind is not SenderKind.USER
@@ -726,7 +730,7 @@ class ResponseRunner:
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
-                            scheduled_steering_requester=self._scheduled_steering_requester(request),
+                            steering_only_requester=self._steering_only_requester(request),
                             mid_turn_gate=(
                                 self._mid_turn_gate(request)
                                 if install_mid_turn_judge
