@@ -45,13 +45,17 @@ def _seed(
     *,
     data: str = "Kept fact.",
     dimensions: int = 2,
+    text_lemmatized: str | None = None,
 ) -> None:
+    metadata = {"user_id": user_id, "data": data, "created_at": "2026-09-18T15:42:00Z", "source": "voice"}
+    if text_lemmatized is not None:
+        metadata["text_lemmatized"] = text_lemmatized
     with open_legacy_chroma(root / "chroma") as client:
         rows = client.get_or_create_collection(collection, embedding_function=None)
         rows.add(
             ids=[memory_id],
             embeddings=[[2.0, -0.25] + [0.0] * (dimensions - 2)],
-            metadatas=[{"user_id": user_id, "data": data, "created_at": "2026-09-18T15:42:00Z", "source": "voice"}],
+            metadatas=[metadata],
         )
 
 
@@ -64,7 +68,7 @@ async def test_startup_adopts_chroma_facts_with_null_documents_and_original_ids(
         teams={"pair": TeamConfig(display_name="Pair", role="Help", agents=["one", "two"])},
     )
     root = tmp_path / "agent_state" / "agents" / "one"
-    _seed(root, _RELEASED_SMALL, "agent_one", "own")
+    _seed(root, _RELEASED_SMALL, "agent_one", "own", text_lemmatized="Kept fact.")
     _seed(tmp_path / "team_memory", _RELEASED_SMALL, "team_one+two", "team")
     assert not await prepare_configured_storage(paths, config)
     rows = await list_all_agent_memories("one", config, paths)
@@ -75,6 +79,11 @@ async def test_startup_adopts_chroma_facts_with_null_documents_and_original_ids(
     assert team["metadata"] == {"source": "voice"}
     assert await get_agent_memory("own", "two", config, paths) is None
     assert (root / "chroma" / "chroma.sqlite3").is_file()
+
+    store = VectorStore(vector_memory_path(root), _RELEASED_SMALL, ("agent_one",))
+    assert store.update("own", "Replacement fact.", encode_vector([2.0, -0.25]))
+    assert (edited := await get_agent_memory("own", "one", config, paths)) is not None
+    assert (edited["id"], edited["memory"], edited["metadata"]) == ("own", "Replacement fact.", {"source": "voice"})
 
 
 @pytest.mark.asyncio

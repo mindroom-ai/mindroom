@@ -54,7 +54,7 @@ __all__ = ["prepare_vector_memory", "vector_memory_converged"]
 
 _RECEIPT = "vector_memory_imported.json"
 _COLLECTION = re.compile(rf"{MEM0_COLLECTION_PREFIX}_[0-9a-f]{{8}}")
-_ROW_FIELDS = frozenset({"data", "hash", "created_at", "updated_at", "user_id"})
+_ROW_FIELDS = frozenset({"data", "hash", "created_at", "updated_at", "user_id", "text_lemmatized"})
 
 
 # LEGACY_COMPAT: Embedded Mem0 Chroma facts and the mem0 selector.
