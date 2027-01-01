@@ -128,7 +128,7 @@ class ThreadResolutionTools(Toolkit):
             context.client,
             context.room_id,
             thread_id,
-            context.config,
+            context.current_config,
             context.runtime_paths,
         )
         notice = {"note": "Resolving does not cancel these automations.", **automations}

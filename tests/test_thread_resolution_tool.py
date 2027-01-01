@@ -242,7 +242,10 @@ def _resolution_schedule_state() -> RoomGetStateResponse:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["healthy", "schedule_unreadable", "reactive_corrupt", "triggers_off"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["healthy", "schedule_unreadable", "reactive_corrupt", "triggers_off", "triggers_reloaded_off"],
+)
 async def test_resolve_reports_only_room_safe_configured_automations(tmp_path: Path, scenario: str) -> None:
     """The shared receipt reports only aggregate configuration for the canonical target, even for the owner."""
     reply_id = "$automation-reply:localhost"
@@ -256,6 +259,11 @@ async def test_resolve_reports_only_room_safe_configured_automations(tmp_path: P
     _store_resolution_watches(context, corrupt_reactive=scenario == "reactive_corrupt")
     if scenario == "triggers_off":
         context.config.triggers.enabled = False
+    elif scenario == "triggers_reloaded_off":
+        current_config = context.config.model_copy(
+            update={"triggers": context.config.triggers.model_copy(update={"enabled": False})},
+        )
+        context = replace(context, config_provider=lambda: current_config)
     context.client.room_get_state = AsyncMock(
         return_value=RoomGetStateError("read failed")
         if scenario == "schedule_unreadable"
@@ -269,7 +277,7 @@ async def test_resolve_reports_only_room_safe_configured_automations(tmp_path: P
         payload = json.loads(await ThreadResolutionTools().thread_resolution("resolve", thread_id=reply_id))
 
     expected: dict[str, object] = {"note": "Resolving does not cancel these automations."}
-    if scenario not in {"triggers_off", "reactive_corrupt"}:
+    if scenario not in {"triggers_off", "triggers_reloaded_off", "reactive_corrupt"}:
         expected["triggers"] = {"github_pr": {"reopen_on_fire": 1}, "other": {"ordinary": 1, "silent": 1}}
     elif scenario == "reactive_corrupt":
         expected["triggers"] = {"other": {"silent": 1}}
