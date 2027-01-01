@@ -1492,35 +1492,8 @@ class ReactiveTriggerStore:
         """Read-only check of whether a pending firing currently passes claim guards."""
         current_time = time.time() if now is None else now
         with self._read_connection() as conn:
-            firing = conn.execute(
-                "SELECT id, trigger_id, rule_uid, status FROM trigger_firings WHERE id = ?",
-                (firing_id,),
-            ).fetchone()
-            if firing is None or str(firing["status"]) != "pending":
-                return "missing"
-
-            trigger_id = str(firing["trigger_id"])
-            trigger = conn.execute(
-                """
-                SELECT rule_uid, enabled, once, expires_at, max_fires_per_hour, cooldown_seconds, last_fired_at
-                FROM reactive_triggers
-                WHERE trigger_id = ?
-                """,
-                (trigger_id,),
-            ).fetchone()
-            if trigger is None:
-                return "missing"
-            if str(trigger["rule_uid"]) != str(firing["rule_uid"]):
-                return "rule_replaced"
-
-            blocked_reason = _evaluate_claim_guards(
-                conn,
-                trigger_id,
-                trigger,
-                current_time=current_time,
-                policy_max_fires_per_hour=policy_max_fires_per_hour,
-            )
-            return blocked_reason if blocked_reason is not None else "ok"
+            status, _ = _check_pending_claim(conn, firing_id, current_time, policy_max_fires_per_hour)
+            return status
 
     def claim_firing(
         self,
@@ -1533,41 +1506,10 @@ class ReactiveTriggerStore:
         """Atomically verify trigger guards and claim a pending firing for delivery."""
         current_time = time.time() if now is None else now
         with self._write_transaction() as conn:
-            firing = conn.execute(
-                "SELECT id, trigger_id, rule_uid, status FROM trigger_firings WHERE id = ?",
-                (firing_id,),
-            ).fetchone()
-            if firing is None or str(firing["status"]) != "pending":
-                return "missing"
-
-            trigger_id = str(firing["trigger_id"])
-            trigger = conn.execute("SELECT * FROM reactive_triggers WHERE trigger_id = ?", (trigger_id,)).fetchone()
-            if trigger is None:
-                return "missing"
-
-            if str(trigger["rule_uid"]) != str(firing["rule_uid"]):
-                conn.execute(
-                    """
-                    UPDATE trigger_firings
-                    SET status = 'skipped',
-                        triage_reason = COALESCE(?, triage_reason),
-                        error_message = 'rule_replaced',
-                        next_retry_at = NULL,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (triage_reason, current_time, firing_id),
-                )
-                return "rule_replaced"
-
-            blocked_reason = _evaluate_claim_guards(
-                conn,
-                trigger_id,
-                trigger,
-                current_time=current_time,
-                policy_max_fires_per_hour=policy_max_fires_per_hour,
-            )
-            if blocked_reason is not None:
+            status, trigger = _check_pending_claim(conn, firing_id, current_time, policy_max_fires_per_hour)
+            if status == "missing":
+                return status
+            if status != "ok":
                 conn.execute(
                     """
                     UPDATE trigger_firings
@@ -1578,11 +1520,13 @@ class ReactiveTriggerStore:
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (triage_reason, blocked_reason, current_time, firing_id),
+                    (triage_reason, status, current_time, firing_id),
                 )
-                _disable_rule_if_pr_closed(conn, firing_id=firing_id, now=current_time)
-                return blocked_reason
+                if status != "rule_replaced":
+                    _disable_rule_if_pr_closed(conn, firing_id=firing_id, now=current_time)
+                return status
 
+            assert trigger is not None
             conn.execute(
                 """
                 UPDATE trigger_firings
@@ -1613,7 +1557,7 @@ class ReactiveTriggerStore:
                     updated_at = ?
                 WHERE trigger_id = ?
                 """,
-                (current_time, new_enabled, new_disabled_reason, current_time, trigger_id),
+                (current_time, new_enabled, new_disabled_reason, current_time, str(trigger["trigger_id"])),
             )
             if not bool(trigger["once"]) and str(trigger["source_type"]) == "github_pr":
                 _disable_rule_if_pr_closed(conn, firing_id=firing_id, now=current_time)
@@ -2278,25 +2222,39 @@ def _insert_pending_firing(
     return cursor.rowcount > 0
 
 
-def _evaluate_claim_guards(
+def _check_pending_claim(
     conn: sqlite3.Connection,
-    trigger_id: str,
-    trigger: sqlite3.Row,
-    *,
+    firing_id: int,
     current_time: float,
-    policy_max_fires_per_hour: int | None = None,
-) -> Literal["disabled", "expired", "cooldown", "rate_limited"] | None:
+    policy_max_fires_per_hour: int | None,
+) -> tuple[ClaimCheckResult, sqlite3.Row | None]:
+    """Check a pending firing with the caller's connection, returning the rule row only on success."""
+    trigger = conn.execute(
+        """
+        SELECT f.trigger_id, f.rule_uid AS firing_rule_uid, rt.rule_uid, rt.source_type, rt.once,
+               rt.enabled, rt.disabled_reason, rt.expires_at, rt.cooldown_seconds, rt.last_fired_at, rt.max_fires_per_hour
+        FROM trigger_firings f
+        JOIN reactive_triggers rt ON rt.trigger_id = f.trigger_id
+        WHERE f.id = ? AND f.status = 'pending'
+        """,
+        (firing_id,),
+    ).fetchone()
+    if trigger is None:
+        return "missing", None
+    if str(trigger["rule_uid"]) != str(trigger["firing_rule_uid"]):
+        return "rule_replaced", None
+
     if not bool(trigger["enabled"]):
-        return "disabled"
+        return "disabled", None
 
     expires_at = trigger["expires_at"]
     if expires_at is not None and current_time >= float(expires_at):
-        return "expired"
+        return "expired", None
 
     cooldown_seconds = int(trigger["cooldown_seconds"])
     last_fired_at = trigger["last_fired_at"]
     if cooldown_seconds > 0 and last_fired_at is not None and current_time - float(last_fired_at) < cooldown_seconds:
-        return "cooldown"
+        return "cooldown", None
 
     window_start = current_time - _ONE_HOUR_SECONDS
     hourly_count = int(
@@ -2307,16 +2265,13 @@ def _evaluate_claim_guards(
               AND status IN ('claimed', 'delivered')
               AND COALESCE(claimed_at, updated_at) > ?
             """,
-            (trigger_id, window_start),
+            (str(trigger["trigger_id"]), window_start),
         ).fetchone()[0],
     )
     effective_cap = int(trigger["max_fires_per_hour"])
     if policy_max_fires_per_hour is not None:
         effective_cap = min(effective_cap, policy_max_fires_per_hour)
-    if hourly_count >= effective_cap:
-        return "rate_limited"
-
-    return None
+    return ("rate_limited", None) if hourly_count >= effective_cap else ("ok", trigger)
 
 
 def _authorized_record_from_row(
