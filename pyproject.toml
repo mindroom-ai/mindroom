@@ -29,7 +29,8 @@ dependencies = [
   # Click 8.5 drops `typer.Argument(help=...)` text from Typer 0.25's `--help`.
   "click<8.5",
   "cron-descriptor>=1.4.5",
-  "croniter>=7",
+  # 8 changes the next run of saved schedules combining a day of month and a special weekday (e.g. L5).
+  "croniter>=7,<8",
   "cryptography>=47",
   # Tool descriptions and parameter descriptions come from docstrings (tool_system/tool_schema.py).
   "docstring-parser>=0.18",

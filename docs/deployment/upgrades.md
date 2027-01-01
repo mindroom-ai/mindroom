@@ -8,11 +8,6 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
-## Recurring cron schedules with a calendar day and `#` or `W`
-
-Check saved schedules that constrain both the day-of-month and day-of-week fields and use `#` or `W` in either field, since the new cron parser requires both conditions instead of ignoring one.
-For example, `0 0 13 * fri#2` now runs only when the 13th is the second Friday, so use `0 0 * * fri#2` if the schedule should run every second Friday.
-
 ## OpenAI audio model retirements in early 2027
 
 Update explicit OpenAI pins in the speech settings below before the shutdown dates in the [OpenAI deprecation calendar](https://developers.openai.com/api/docs/deprecations); upgrading MindRoom does not replace those pins.
