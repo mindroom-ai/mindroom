@@ -54,6 +54,7 @@ import contextlib
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from itertools import batched
 from typing import TYPE_CHECKING
 
 import nio
@@ -155,6 +156,7 @@ _MAX_FETCHED_EVENTS = 20_000
 # that follow the walk instead, each of which is at least one request. See
 # `_fetch_missed_edits`.
 _MAX_MESSAGES_REQUESTS = 400
+_MAX_CONCURRENT_EDIT_LOOKUPS = 6
 
 # Membership can move while a walk is in flight, refusing its install. Retrying
 # under the fresh epoch is almost always enough; a room whose membership keeps
@@ -332,11 +334,21 @@ class _UnreadableHistory:
             self.invalid_events += 1
             return
         self.encrypted_events += 1
-        session = (event.sender_key, event.session_id)
+        self._record_session((event.sender_key, event.session_id))
+
+    def _record_session(self, session: tuple[str, str]) -> None:
         if len(self.sessions) < 100:
             self.sessions.add(session)
         elif session not in self.sessions:
             self.sessions_limited = True
+
+    def merge_edit_lookup(self, lookup: _UnreadableHistory) -> None:
+        """Merge a reply lookup's diagnostics; only the capped session count is exposed."""
+        self.encrypted_events += lookup.encrypted_events
+        self.invalid_events += lookup.invalid_events
+        for session in lookup.sessions:
+            self._record_session(session)
+        self.sessions_limited |= lookup.sessions_limited
 
     def describe(self) -> str:
         """Explain unreadability without claiming every crypto failure is a missing key."""
@@ -1127,11 +1139,12 @@ class ConversationHydrator:
         Messages a caller names in ``edits_of`` are looked up on any server,
         right after the unfinished replies.
 
-        Lookups run unfinished replies first, then in walk order, newest first,
-        and stop at ``max_requests``, because each is at least one request and
-        a missing reply costs a prompt more than an older one. Each walks one
-        message's direct edits only and is held to the event ceiling, like the
-        root's. On a server whose walk is whole, the only messages that qualify
+        Batches take unfinished replies first, then named replies, then the
+        remaining replies in walk order, newest first, up to ``max_requests``.
+        Each lookup is at least one request and a missing reply costs a prompt
+        more than an older one. Results are merged in selection order. Each
+        lookup walks one message's direct edits only and is held to the event
+        ceiling, like the root's. On a server whose walk is whole, the only messages that qualify
         are replies still running, waiting for an approval, or cut off for good,
         and a lookup that finds no ending leaves them as the server holds them.
         Stopping at the ceiling, or meeting an edit nobody can read, leaves the
@@ -1166,20 +1179,15 @@ class ConversationHydrator:
         found: list[ProjectedEvent] = []
         complete = True
         stopped_early = len(lookups) > self.max_requests
-        for message in lookups[: self.max_requests]:
-            message_edits = await self._fetch_relations(
-                room_id,
-                message.event_id,
-                window_messages=None,
-                unreadable=unreadable,
-                edits_only=True,
-            )
-            complete = complete and message_edits.complete
-            stopped_early = stopped_early or message_edits.stopped_early
-            for edit in message_edits.events:
-                if edit.event_id not in seen:
-                    seen.add(edit.event_id)
-                    found.append(edit)
+        for batch in batched(lookups[: self.max_requests], _MAX_CONCURRENT_EDIT_LOOKUPS, strict=False):
+            for message_edits in await self._fetch_edit_batch(room_id, batch):
+                unreadable.merge_edit_lookup(message_edits.unreadable)
+                complete = complete and message_edits.complete
+                stopped_early = stopped_early or message_edits.stopped_early
+                for edit in message_edits.events:
+                    if edit.event_id not in seen:
+                        seen.add(edit.event_id)
+                        found.append(edit)
         if lookups:
             log = logger.info
             if len(lookups) > self.max_requests:
@@ -1195,6 +1203,39 @@ class ConversationHydrator:
                 edits_found=len(found),
             )
         return _Walk(events=tuple(found), complete=complete, unreadable=unreadable, stopped_early=stopped_early)
+
+    async def _fetch_edit_batch(self, room_id: str, batch: Sequence[ProjectedEvent]) -> list[_Walk]:
+        """Read direct edits together, but observe results and failures in lookup order."""
+
+        async def lookup(message: ProjectedEvent) -> _Walk | Exception:
+            try:
+                return await self._fetch_relations(
+                    room_id,
+                    message.event_id,
+                    window_messages=None,
+                    unreadable=_UnreadableHistory(),
+                    edits_only=True,
+                )
+            except Exception as error:
+                # A later lookup must not mask an earlier one's failure.
+                return error
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(lookup(message)) for message in batch]
+                results = []
+                for task in tasks:
+                    # The group, not this individual await, owns cancellation.
+                    result = await asyncio.shield(task)
+                    if isinstance(result, Exception):
+                        raise result
+                    results.append(result)
+        except ExceptionGroup as errors:
+            # Only the lookup observed above can raise; preserve its type and cause.
+            (failure,) = errors.exceptions
+        else:
+            return results
+        raise failure
 
     async def _walk_reached_reply_edits(
         self,
