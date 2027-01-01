@@ -49,7 +49,6 @@ include = [
 ]
 
 [tool.uv]
-prerelease = "disallow"
 # Exact version pins for everything uv installs into isolated build environments, so the platform image
 # builds this project with only the build package versions this revision names.
 # uv checks no file hashes here, so a file later added to a pinned release on PyPI can still be installed.

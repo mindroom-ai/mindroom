@@ -7,9 +7,6 @@ resolution-markers = [
     "platform_python_implementation == 'PyPy'",
 ]
 
-[options]
-prerelease-mode = "disallow"
-
 [manifest]
 build-constraints = [
     { name = "editables", specifier = "==0.6" },
