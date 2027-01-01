@@ -3272,6 +3272,7 @@ async def test_voice_readiness_delay_combines_backlog_in_receipt_order() -> None
     assert batches == []
 
     voice_ready.set()
+    await _wait_for(lambda: bool(batches))
     await gate.drain_all()
 
     [batch] = batches

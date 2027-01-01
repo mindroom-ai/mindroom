@@ -10804,21 +10804,28 @@ async def test_old_router_relay_event_still_answers_from_relay_context(
         },
     )
 
+    harness.runtime.orchestrator.journal_store = harness.journal_store
     if command_claimed:
         assert await harness.journal_store.claim_room_event(room.room_id, event.event_id, "command", "general")
+    assert await harness.policy.has_command_claim(room.room_id, event.event_id) is command_claimed
+    claim_lookup = AsyncMock(wraps=harness.policy.has_command_claim)
+    monkeypatch.setattr(harness.policy, "has_command_claim", claim_lookup)
     dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
     await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
     await dispatcher.drain_once()
     await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
-    assert harness.gateway.sent == []
-
-    assert len(harness.runner.requests) == 1
-    request = harness.runner.requests[0]
+    if command_claimed:
+        claim_lookup.assert_any_await(room.room_id, event.event_id)
+    assert not harness.gateway.sent
+    [request] = harness.runner.requests
+    assert request.prompt == body
     assert request.user_id == original_sender
+    assert request.response_envelope.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    assert request.response_envelope.origin.transport_sender_id == event.sender
     # The relay is a visible message, so the answer replies to it as before.
-    assert request.response_envelope.target.reply_to_event_id == "$router-relay:localhost"
+    assert request.response_envelope.target.reply_to_event_id == event.event_id
     assert trusted_context.await_count == (1 if relay_context else 0)
 
 

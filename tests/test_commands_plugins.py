@@ -443,28 +443,31 @@ async def record(ctx: CommandContext) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
-async def test_unclaimed_slash_is_conversation(config: Config, tmp_path: Path, *, replay: bool) -> None:
+@pytest.mark.parametrize("park_before_release", [False, True], ids=["already-released", "parked-before-release"])
+async def test_unclaimed_slash_is_conversation(config: Config, tmp_path: Path, *, park_before_release: bool) -> None:
     """An unknown plugin spelling is not a recovered command without its room/event claim."""
     harness = _build_harness(config, tmp_path)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
     room = _room_with_members(config, "general")
     event = _text_event("/log-it this", thread_id=_THREAD_ROOT)
     dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    if not park_before_release:
+        dispatcher.release_turn_replay()
     await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
-    if replay:
+    assert not await harness.policy.has_command_claim(room.room_id, event.event_id)
+    if park_before_release:
         queued = await harness.journal_principal.load_event(event.event_id)
         assert queued is not None
         assert not await dispatcher._run_event(queued)
+        assert await harness.journal_principal.is_pending(event.event_id)
         assert not harness.gate_batches
-    else:
-        dispatcher.release_turn_replay()
     await dispatcher.drain_once()
     await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
     assert [request.prompt for request in harness.runner.requests] == [event.body]
     assert not harness.gateway.sent
-    assert await harness.journal_store.room_event_owner(room.room_id, event.event_id, "command") is None
+    assert not await harness.policy.has_command_claim(room.room_id, event.event_id)
     assert await harness.turn_store.is_handled(room.room_id, event.event_id)
 
 
