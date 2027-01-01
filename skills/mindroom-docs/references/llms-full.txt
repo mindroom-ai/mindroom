@@ -6,7 +6,7 @@
 
 <div class="mr-hero" markdown>
 
-<img src="assets/logo.svg" alt="" width="128" height="128" />
+<picture><source srcset="assets/logo-quarter-turn.avif" type="image/avif" media="(prefers-reduced-motion: no-preference)" /><img src="assets/logo.svg" alt="" width="128" height="128" /></picture>
 
 # MindRoom
 
