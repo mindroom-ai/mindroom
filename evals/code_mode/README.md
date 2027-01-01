@@ -4,7 +4,9 @@ Compare tool-use strategies against the same deterministic 22-tool stdio MCP ser
 Ten synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, a write/read-back/notify flow, and incident target decisions.
 Every task checks the answer and exact final state, and tasks with procedural requirements also verify actual calls from the server audit log.
 The paired incident-comment tasks distinguish asking the user to choose between the exact matching incidents from completing the comment on a unique match.
-Both require observing the matching incidents in a complete scan, and a comment must follow discovery and produce a successful receipt.
+Both require a complete scan before any write attempt, and the unique match requires exactly one saved comment and a successful receipt.
+A rejected comment on a mistyped, unknown incident ID may be corrected after discovery, but the ambiguous case permits no write attempts.
+The audit grades server execution order for calls that reached a handler, not whether the client consumed each response before issuing the next call.
 Offline scripted runs include a different service not registered as a live task and reject reusing the original choices, but do not measure any model's ability to generalize.
 
 The default is all five MindRoom arms:

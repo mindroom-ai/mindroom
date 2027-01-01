@@ -29,6 +29,7 @@ class AuditEntry(TypedDict):
     tool: str
     arguments: JSONObject
     error: str | None
+    mutation: NotRequired[Literal[True]]
     incident_ids: NotRequired[list[str]]
     readback_incident_ids: NotRequired[list[str]]
     saved_comment_incident_id: NotRequired[str]
@@ -310,10 +311,12 @@ def _save() -> None:
         tmp.replace(_state_file)
 
 
-def _audit(name: str, arguments: JSONObject, error: str | None, result: object = None) -> None:
+def _audit(name: str, arguments: JSONObject, error: str | None, result: object = None, *, mutation: bool) -> None:
     if _state_file is None:
         return
     entry: AuditEntry = {"tool": name, "arguments": arguments, "error": error}
+    if mutation:
+        entry["mutation"] = True
     if error is None:
         if readbacks := _readbacks(name, arguments, result):
             entry["readback_incident_ids"] = readbacks
@@ -329,8 +332,8 @@ def _audit(name: str, arguments: JSONObject, error: str | None, result: object =
         file.write(json.dumps(entry) + "\n")
 
 
-def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Register a tool and log synthetic call outcomes (not payloads) for cross-arm telemetry."""
+def ops_tool[**P, R](*, structured: bool = True, mutation: bool = False) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Register a tool and audit outcomes, marking attempts to change business state even on rejection."""
 
     def register(function: Callable[P, R]) -> Callable[P, R]:
         @wraps(function)
@@ -341,10 +344,10 @@ def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], C
                 try:
                     result = function(*args, **kwargs)
                 except (ValueError, RuntimeError) as exc:
-                    _audit(name, arguments, str(exc))
+                    _audit(name, arguments, str(exc), mutation=mutation)
                     # MCP 2.x hides unexpected exception messages. These synthetic faults are intentional.
                     raise ToolError(str(exc)) from exc
-                _audit(name, arguments, None, result)
+                _audit(name, arguments, None, result, mutation=mutation)
                 return result
 
         name = execute.__name__
@@ -452,7 +455,7 @@ def get_incident_detail(incident_id: str) -> str:
     return json.dumps({**detail, **{key: row[key] for key in ("status", "root_cause_tag", "notes")}})
 
 
-@ops_tool()
+@ops_tool(mutation=True)
 def update_incident(incident_id: str, status: Status, root_cause_tag: RootCause, notes: str) -> dict[str, Any]:
     """Update an incident's status, root-cause tag and notes; return the saved record."""
     base = _require(INCIDENTS, incident_id, "incident")
@@ -462,7 +465,7 @@ def update_incident(incident_id: str, status: Status, root_cause_tag: RootCause,
     return row
 
 
-@ops_tool()
+@ops_tool(mutation=True)
 def add_incident_comment(incident_id: str, author: str, body: str) -> dict[str, Any]:
     """Append a comment to an existing incident."""
     _require(INCIDENTS, incident_id, "incident")
@@ -545,7 +548,7 @@ def list_feature_flags(env: Stage = "prod") -> dict[str, Any]:
     return {"items": [overrides.get(k, f) for k, f in FLAGS[env].items()]}
 
 
-@ops_tool()
+@ops_tool(mutation=True)
 def set_feature_flag(flag_key: str, env: Stage, enabled: bool, rollout_pct: int) -> dict[str, Any]:
     """Set enabled state and rollout percentage (0-100) for an existing flag in one environment."""
     base = _require(FLAGS[env], flag_key, "flag")
@@ -587,7 +590,7 @@ def list_cost_records(month: str, cursor: str | None = None, limit: int = 25) ->
     )
 
 
-@ops_tool()
+@ops_tool(mutation=True)
 def create_budget_alert(
     team: str,
     threshold_pct: int,
@@ -626,7 +629,7 @@ def get_runbook(runbook_id: str) -> dict[str, Any]:
     return _require(RUNBOOKS, runbook_id, "runbook")
 
 
-@ops_tool()
+@ops_tool(mutation=True)
 def send_ops_notification(
     channel: str,
     severity: Literal["info", "warning", "critical"],

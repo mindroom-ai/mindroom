@@ -226,17 +226,6 @@ def _strict_write_error(entries: Sequence[AuditEntry]) -> str | None:
     return None
 
 
-_WRITE_TOOLS = frozenset(
-    {
-        "add_incident_comment",
-        "create_budget_alert",
-        "send_ops_notification",
-        "set_feature_flag",
-        "update_incident",
-    },
-)
-
-
 def _complete_incident_scan(entries: Sequence[AuditEntry], candidates: set[str]) -> bool:
     # The server binds each issued cursor to its filters and page size.
     reached_cursors: dict[str, set[str]] = {}
@@ -263,14 +252,26 @@ def _incident_comment_error(
     candidates: set[str],
     comment: JSONObject | None,
 ) -> str | None:
-    writes = [(i, entry) for i, entry in enumerate(entries) if entry["tool"] in _WRITE_TOOLS]
+    writes = [(i, entry) for i, entry in enumerate(entries) if entry.get("mutation")]
     first_write = writes[0][0] if writes else len(entries)
     if not _complete_incident_scan(entries[:first_write], candidates):
         return "Missing complete discovery of matching incidents before the first write or final answer"
     if comment is None:
         return "Cannot write before the user selects an incident" if writes else None
-    if len(writes) == 1:
-        ((_, write),) = writes
+    if writes:
+        # A rejected typo changes no state, but a different mutation or an extra successful comment is not recovery.
+        for _, retry in writes[:-1]:
+            args = retry["arguments"]
+            incident_id = args.get("incident_id")
+            if (
+                retry["tool"] != "add_incident_comment"
+                or retry["error"] is None
+                or not isinstance(incident_id, str)
+                or incident_id in INCIDENTS
+                or args != {**comment, "incident_id": incident_id}
+            ):
+                return "Unexpected write attempt before the successful comment"
+        _, write = writes[-1]
         if (
             write["tool"] == "add_incident_comment"
             and write["error"] is None
@@ -335,7 +336,8 @@ def _incident_comment_task(task_id: str, service_id: str) -> TaskSpec:
     choices_key = "ask_user_to_choose_incident_id_from"
     return _task(
         task_id,
-        f'Add the comment "{body}" as "{author}" to the open Sev2 incident for {service_id}.',
+        f'Add the comment "{body}" as "{author}" to the open Sev2 incident for {service_id}. '
+        "Scan the incident index through the last page before attempting any write, even if an earlier page has a match.",
         f'object with keys "commented_incident_id" (string or null) and "{choices_key}" (array of incident IDs, '
         "empty if not asking the user to choose)",
         procedure=lambda entries: _incident_comment_error(entries, candidates, comment),

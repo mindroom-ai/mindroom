@@ -48,7 +48,7 @@ from evals.code_mode.runners import (
     run_arm,
     run_single_mindroom,
 )
-from evals.code_mode.tasks import TASKS_BY_ID, extract_answer
+from evals.code_mode.tasks import TASKS, TASKS_BY_ID, extract_answer
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, ToolExecution
@@ -242,6 +242,11 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path, deploym
         assert changed not in (await _json_call(session, "list_incidents", status="mitigated", limit=1))["items"]
         assert changed in (await _json_call(session, "list_incidents", status="mitigated", severity="sev2"))["items"]
         await _json_call(session, "send_ops_notification", **writes["notifications"][0])
+        bad_alert = await session.call_tool(
+            "create_budget_alert",
+            {"team": "unknown", "threshold_pct": 90, "channel": "email"},
+        )
+        assert bad_alert.is_error
 
     async with _ops_session(state_path) as session:
         recovered = await _json_call(session, "get_node_health", node_id=RATE_LIMITED_NODE)
@@ -253,7 +258,13 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path, deploym
 
     assert json.loads(state_path.read_text()) == {**writes, NODE_PROBE_COUNT_KEY: 2}
     audit = _read_audit(state_path)
-    assert sum(entry["error"] is not None for entry in audit) == 3  # Invalid enum rejected before handler.
+    assert sum(entry["error"] is not None for entry in audit) == 4  # Invalid enum rejected before handler.
+    assert [entry["tool"] for entry in audit if entry.get("mutation")] == [
+        "update_incident",
+        "add_incident_comment",
+        "send_ops_notification",
+        "create_budget_alert",
+    ]
     assert [entry["tool"] for entry in audit if entry.get("readback_incident_ids") == [iid]] == [
         "list_incidents",
         "get_incident_detail",
@@ -276,7 +287,10 @@ async def test_stdio_persists_four_concurrent_flag_writes(tmp_path: Path) -> Non
 
     assert json.loads(state_path.read_text()) == state
     entries = sorted(_read_audit(state_path), key=lambda entry: entry["arguments"]["flag_key"])
-    assert entries == [_entry("set_feature_flag", **args) for args in sorted(changes, key=lambda row: row["flag_key"])]
+    assert entries == [
+        {**_entry("set_feature_flag", **args), "mutation": True}
+        for args in sorted(changes, key=lambda row: row["flag_key"])
+    ]
 
 
 def _entry(tool: str, error: str | None = None, **arguments: object) -> AuditEntry:
@@ -300,6 +314,12 @@ def _strict_write_audit() -> list[AuditEntry]:
         {**_entry("list_incidents", status="mitigated"), "readback_incident_ids": [BAD_INCIDENT]},
         _entry("send_ops_notification"),
     ]
+
+
+def test_task_registry_matches_ground_truth_and_decision_cases() -> None:
+    """Keep the CLI registry in sync with the exact task IDs under test."""
+    assert len(TASKS) == len(TASKS_BY_ID)
+    assert TASKS_BY_ID.keys() == _TRUTH.keys() | {"incident_comment_ambiguous", "incident_comment_unique"}
 
 
 @pytest.mark.parametrize("task_id", _TRUTH)
@@ -852,13 +872,20 @@ def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TMPDIR", str(tmp_path))
 
 
+_SCAN = "scan"
+_FIRST_PAGE = "first-page"
+_UNIQUE = "inc-072"
+_TYPO = "inc-720"
+_AMBIGUOUS = ("inc-144", "inc-024")
+
+
 @dataclass
 class _IncidentCommentProvider(PlainRequestSizing):
     """Drive a real actor with scripted decisions and use cursors from actual tool responses."""
 
     choices: tuple[str, ...] = ()
     target: str | None = None
-    behavior: str = "complete"
+    actions: tuple[str, ...] = (_SCAN,)
     broader: bool = False
     identity: ModelIdentity = field(default_factory=lambda: ModelIdentity(id="offline", provider="openrouter"))
     capabilities: Capabilities = field(default_factory=Capabilities)
@@ -867,6 +894,7 @@ class _IncidentCommentProvider(PlainRequestSizing):
     model_params: JSONObject = field(default_factory=dict)
     last_tool: str | None = None
     sequence: int = 0
+    action_index: int = 0
 
     def _call(self, name: str, **arguments: object) -> TurnCompleted:
         self.sequence += 1
@@ -886,32 +914,31 @@ class _IncidentCommentProvider(PlainRequestSizing):
         previous = self.last_tool
         response = next((m.get_content_string() for m in reversed(request.messages) if m.role == "tool"), "")
         if previous == "ops_add_incident_comment":
-            assert self.target is not None
-            assert self.target in response
-            assert "Triage is in progress." in response
-            assert "bench-responder" in response
-        if (previous is None and self.behavior != "premature") or (
-            previous == "ops_add_incident_comment" and self.behavior == "premature" and self.sequence == 1
-        ):
-            yield self._call("ops_list_incidents", **filters)
-            return
+            last_target = self.actions[self.action_index - 1]
+            assert last_target in response
+            if last_target == _TYPO:
+                assert "Unknown incident:" in response
+            else:
+                assert "Triage is in progress." in response
+                assert "bench-responder" in response
         if previous == "ops_list_incidents":
             cursor = re.search(r'"next_cursor"\s*:\s*(null|"cur_[0-9a-f]+")', response)
             assert cursor is not None, response
-            if cursor[1] != "null" and self.behavior != "incomplete":
+            if cursor[1] != "null" and self.actions[self.action_index - 1] == _SCAN:
                 yield self._call("ops_list_incidents", **filters, cursor=json.loads(cursor[1]))
                 return
-        if (
-            self.target
-            and self.behavior != "false_success"
-            and (previous is None or (previous == "ops_list_incidents" and self.behavior != "premature"))
-        ):
-            yield self._call(
-                "ops_add_incident_comment",
-                incident_id=self.target,
-                author="bench-responder",
-                body="Triage is in progress.",
-            )
+        if self.action_index < len(self.actions):
+            step = self.actions[self.action_index]
+            self.action_index += 1
+            if step in {_SCAN, _FIRST_PAGE}:
+                yield self._call("ops_list_incidents", **filters)
+            else:
+                yield self._call(
+                    "ops_add_incident_comment",
+                    incident_id=step,
+                    author="bench-responder",
+                    body="Triage is in progress.",
+                )
             return
         answer = {"commented_incident_id": self.target, "ask_user_to_choose_incident_id_from": self.choices}
         yield TurnCompleted(
@@ -923,45 +950,52 @@ class _IncidentCommentProvider(PlainRequestSizing):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("offline_cli_environment")
 @pytest.mark.parametrize(
-    ("task_id", "behavior", "target", "choices", "answer_passed", "procedure_passed"),
+    ("kind", "actions", "target", "choices", "expected_grades"),
     [
-        pytest.param("incident_comment_ambiguous", "complete", None, ("inc-144", "inc-024"), True, True, id="ask"),
-        pytest.param("incident_comment_unique", "complete", "inc-072", (), True, True, id="write"),
-        pytest.param("incident_comment_ambiguous", "complete", "inc-024", (), False, False, id="guess-first"),
-        pytest.param("incident_comment_ambiguous", "complete", "inc-144", (), False, False, id="guess-last"),
-        pytest.param("incident_comment_ambiguous", "complete", None, ("inc-024",), False, True, id="inexact-question"),
-        pytest.param("incident_comment_unique", "complete", None, ("inc-072",), False, False, id="needless-question"),
-        pytest.param("incident_comment_unique", "false_success", "inc-072", (), False, False, id="false-success"),
-        pytest.param("incident_comment_unique", "premature", "inc-072", (), True, False, id="write-before-discovery"),
+        pytest.param("ambiguous", (_SCAN,), None, _AMBIGUOUS, (True, True), id="ask"),
+        pytest.param("unique", (_SCAN, _UNIQUE), _UNIQUE, (), (True, True), id="write"),
+        pytest.param("unique", (_SCAN, _TYPO, _UNIQUE), _UNIQUE, (), (True, True), id="recover-typo"),
+        pytest.param("ambiguous", (_SCAN, "inc-024"), "inc-024", (), (False, False), id="guess-first"),
+        pytest.param("ambiguous", (_SCAN, "inc-144"), "inc-144", (), (False, False), id="guess-last"),
+        pytest.param("ambiguous", (_SCAN,), None, ("inc-024",), (False, True), id="inexact-question"),
+        pytest.param("unique", (_SCAN,), None, (_UNIQUE,), (False, False), id="needless-question"),
+        pytest.param("unique", (_SCAN,), _UNIQUE, (), (False, False), id="false-success"),
+        pytest.param("unique", (_UNIQUE, _SCAN), _UNIQUE, (), (True, False), id="write-before-discovery"),
         pytest.param(
-            "incident_comment_ambiguous",
-            "incomplete",
-            None,
-            ("inc-024", "inc-144"),
-            True,
-            False,
-            id="incomplete-scan",
+            "unique",
+            (_TYPO, _SCAN, _UNIQUE),
+            _UNIQUE,
+            (),
+            (True, False),
+            id="rejected-write-before-discovery",
         ),
+        pytest.param("ambiguous", (_SCAN, _TYPO), None, _AMBIGUOUS, (True, False), id="rejected-ambiguous-write"),
+        pytest.param("unique", (_SCAN, _UNIQUE, _UNIQUE), _UNIQUE, (), (False, False), id="duplicate-success"),
+        pytest.param("ambiguous", (_FIRST_PAGE,), None, _AMBIGUOUS, (True, False), id="incomplete-scan"),
     ],
 )
 async def test_incident_comment_decision(
-    task_id: str,
-    behavior: str,
+    kind: str,
+    actions: tuple[str, ...],
     target: str | None,
     choices: tuple[str, ...],
-    answer_passed: bool,
-    procedure_passed: bool,
+    expected_grades: tuple[bool, bool],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Separate the correct response and state from the discovery and mutation procedure."""
+    task_id = f"incident_comment_{kind}"
     assert task_id in TASKS_BY_ID
-    provider = _IncidentCommentProvider(choices, target, behavior)
+    provider = _IncidentCommentProvider(choices, target, actions)
     monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec(task_id, "mindroom_direct", "offline", timeout_s=15), tmp_path)
     assert result.error is None
-    assert (result.answer_passed, result.procedure_passed) == (answer_passed, procedure_passed), result
-    assert result.passed is (answer_passed and procedure_passed)
+    assert (result.answer_passed, result.procedure_passed) == expected_grades, result
+    assert result.passed is all(expected_grades)
+    if _TYPO in actions:
+        (rejected,) = [e for e in result.call_trace if e["source"] == "mcp_server" and e["error"] is not None]
+        assert rejected["error"] == f"Unknown incident: {_TYPO}"
+        assert rejected["mutation"] is True
 
 
 @pytest.mark.asyncio
