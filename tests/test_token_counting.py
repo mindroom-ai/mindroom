@@ -22,6 +22,7 @@ from mindroom.token_counting import families
 from mindroom.token_counting.counts import count, fit_text
 from mindroom.token_counting.families import counter_for_model, load_o200k
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, _file_tokens, file_tokens_within_budget
+from tests.cpu_budget_helpers import cpu_budget
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import blank_pdf
 
@@ -166,10 +167,9 @@ def test_long_runs_without_whitespace_count_in_linear_time() -> None:
     """Tiktoken's cost grows with the square of a run without whitespace, so the encoder counts in pieces."""
     load_o200k()
     counter = counter_for_model(ModelIdentity(id="gpt-4o", provider="openai"), local_encoder=True)
-    started = time.perf_counter()
-    count(counter, "x" * 200_000)
-    # About 0.1 s in pieces on an idle host, and 18 s in one piece.
-    assert time.perf_counter() - started < 5.0
+    # About 0.1 s of CPU in pieces on an idle host, and 18 s in one piece.
+    with cpu_budget(5.0):
+        count(counter, "x" * 200_000)
     prose = "The agent reads the file, then answers the question in a few short sentences.\n" * 2_000
     assert count(counter, prose) == _o200k(prose)
 
