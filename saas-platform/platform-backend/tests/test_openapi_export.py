@@ -9,11 +9,7 @@ BACKEND_DIR = Path(__file__).parent.parent
 
 
 def test_committed_openapi_schema_is_current(tmp_path: Path) -> None:
-    """Exporting the schema in a clean interpreter must reproduce the committed openapi.json.
-
-    A subprocess is required: conftest mocks the slowapi limiter in-process, while the
-    committed schema is produced under the real limiter.
-    """
+    """Exporting the schema in a clean interpreter must reproduce the committed openapi.json."""
     exported_path = tmp_path / "openapi.json"
     subprocess.run(
         [sys.executable, str(BACKEND_DIR / "scripts" / "export_openapi.py"), str(exported_path)],

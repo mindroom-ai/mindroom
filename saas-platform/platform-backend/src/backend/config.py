@@ -74,7 +74,8 @@ TRUSTED_PROXY_NETWORKS = tuple(
     ipaddress.ip_network(cidr.strip()) for cidr in os.getenv("TRUSTED_PROXY_CIDRS", "").split(",") if cidr.strip()
 )
 
-# Stripe configuration
+# Keep the API version used by the billing and webhook projections independent of the SDK version.
+stripe.api_version = "2025-08-27.basil"
 stripe.api_key = _get_secret("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = _get_secret("STRIPE_WEBHOOK_SECRET", "").strip()
 if stripe.api_key and not STRIPE_WEBHOOK_SECRET:
