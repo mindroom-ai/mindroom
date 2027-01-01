@@ -2112,7 +2112,10 @@ class ConcurrentDirectRelations(DirectRelationsOnly):
                 self.finished.append(event_id)
 
 
-def concurrent_reply_edits(count: int, before_lookup: Callable[[str], Awaitable[None]]) -> ConcurrentDirectRelations:
+def concurrent_reply_edits(
+    count: int,
+    before_lookup: Callable[[str], Awaitable[None]] | None = None,
+) -> ConcurrentDirectRelations:
     """Serve reply edits only from the direct fallback lookups."""
     return ConcurrentDirectRelations(
         before_lookup=before_lookup,
@@ -2179,6 +2182,23 @@ class TestConcurrentReplyEditFallback:
         ]
         assert complete is (max_requests == 9 and not unreadable)
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root") is complete
+
+    async def test_strict_export_counts_unreadable_edits_across_batches(self, alice: PrincipalStore) -> None:
+        """Export refuses unreadable edits and counts each session only once across batches."""
+        client = concurrent_reply_edits(8)
+        for index, session in ((7, "shared"), (6, "other"), (1, "shared")):
+            reply = f"$reply{index}"
+            edit = encrypted(f"$hidden{index}", relates_to={"rel_type": "m.replace", "event_id": reply})
+            edit["content"]["session_id"] = f"private-session-{session}"
+            client.relations[reply] = [edit]
+
+        with pytest.raises(ConversationReadError, match="unreadable events remain") as failure:
+            await hydrator(alice, client, **EXPORT_CALLER).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        diagnostic = str(failure.value)
+        assert "encrypted_events=3, encrypted_sessions=2, invalid_events=0" in diagnostic
+        assert "private-session-" not in diagnostic
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
 
     @pytest.mark.parametrize("cancel", [False, True], ids=["transport-failure", "parent-cancellation"])
     async def test_aborted_lookup_drains_siblings_and_installs_nothing(

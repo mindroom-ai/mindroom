@@ -334,21 +334,11 @@ class _UnreadableHistory:
             self.invalid_events += 1
             return
         self.encrypted_events += 1
-        self._record_session((event.sender_key, event.session_id))
-
-    def _record_session(self, session: tuple[str, str]) -> None:
+        session = (event.sender_key, event.session_id)
         if len(self.sessions) < 100:
             self.sessions.add(session)
         elif session not in self.sessions:
             self.sessions_limited = True
-
-    def merge_edit_lookup(self, lookup: _UnreadableHistory) -> None:
-        """Merge a reply lookup's diagnostics; only the capped session count is exposed."""
-        self.encrypted_events += lookup.encrypted_events
-        self.invalid_events += lookup.invalid_events
-        for session in lookup.sessions:
-            self._record_session(session)
-        self.sessions_limited |= lookup.sessions_limited
 
     def describe(self) -> str:
         """Explain unreadability without claiming every crypto failure is a missing key."""
@@ -1142,11 +1132,13 @@ class ConversationHydrator:
         Batches take unfinished replies first, then named replies, then the
         remaining replies in walk order, newest first, up to ``max_requests``.
         Each lookup is at least one request and a missing reply costs a prompt
-        more than an older one. Results are merged in selection order. Each
-        lookup walks one message's direct edits only and is held to the event
-        ceiling, like the root's. On a server whose walk is whole, the only messages that qualify
-        are replies still running, waiting for an approval, or cut off for good,
-        and a lookup that finds no ending leaves them as the server holds them.
+        more than an older one. At most six lookups are in flight per walk,
+        and results are merged in selection order. Each lookup walks one
+        message's direct edits only and is held to the event ceiling, like the
+        root's. On a server whose walk is whole, the only messages that
+        qualify are replies still running, waiting for an approval, or cut off
+        for good, and a lookup that finds no ending leaves them as the server
+        holds them.
         Stopping at the ceiling, or meeting an edit nobody can read, leaves the
         thread incomplete, because it still holds messages nothing vouched for.
         """
@@ -1180,8 +1172,7 @@ class ConversationHydrator:
         complete = True
         stopped_early = len(lookups) > self.max_requests
         for batch in batched(lookups[: self.max_requests], _MAX_CONCURRENT_EDIT_LOOKUPS, strict=False):
-            for message_edits in await self._fetch_edit_batch(room_id, batch):
-                unreadable.merge_edit_lookup(message_edits.unreadable)
+            for message_edits in await self._fetch_edit_batch(room_id, batch, unreadable=unreadable):
                 complete = complete and message_edits.complete
                 stopped_early = stopped_early or message_edits.stopped_early
                 for edit in message_edits.events:
@@ -1204,16 +1195,23 @@ class ConversationHydrator:
             )
         return _Walk(events=tuple(found), complete=complete, unreadable=unreadable, stopped_early=stopped_early)
 
-    async def _fetch_edit_batch(self, room_id: str, batch: Sequence[ProjectedEvent]) -> list[_Walk]:
+    async def _fetch_edit_batch(
+        self,
+        room_id: str,
+        batch: Sequence[ProjectedEvent],
+        *,
+        unreadable: _UnreadableHistory,
+    ) -> list[_Walk]:
         """Read direct edits together, but observe results and failures in lookup order."""
 
+        # Unreadable counts update synchronously on this loop and are discarded with a failed walk.
         async def lookup(message: ProjectedEvent) -> _Walk | Exception:
             try:
                 return await self._fetch_relations(
                     room_id,
                     message.event_id,
                     window_messages=None,
-                    unreadable=_UnreadableHistory(),
+                    unreadable=unreadable,
                     edits_only=True,
                 )
             except Exception as error:
