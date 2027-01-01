@@ -62,16 +62,6 @@ def vector_collection_name(config: Config) -> str:
     return f"{MEM0_COLLECTION_PREFIX}_{digest}"
 
 
-def _memory_ollama_host(config: Config, runtime_paths: RuntimePaths) -> str:
-    """Keep the explicit legacy endpoint, else the saved-first Ollama host resolution."""
-    settings = config.memory.llm.config if config.memory.llm is not None else {}
-    return settings.get("ollama_base_url") or get_ollama_host(
-        runtime_paths=runtime_paths,
-        configured_host=settings.get("host"),
-        saved_first=True,
-    )
-
-
 class LegacyMemoryLLMBindingError(ValueError):
     """A released memory credential or destination needs an explicit binding."""
 
@@ -102,7 +92,6 @@ def resolve_memory_llm_binding(llm: _MemoryLLMConfig, runtime_paths: RuntimePath
     endpoint, override = _memory_llm_endpoint(llm, runtime_paths, exported=bool(exported))
 
     if provider == "openrouter" and exported:
-        # ModelConfig would otherwise normalize the export or treat it as a reference to a different key.
         if exported != exported.strip() or ENV_PLACEHOLDER_PATTERN.fullmatch(exported):
             msg = "Set OPENROUTER_API_KEY to a non-blank literal key without surrounding whitespace."
             raise LegacyMemoryLLMBindingError(msg)
@@ -178,8 +167,9 @@ def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelCon
         return ModelConfig(
             provider=provider,
             id=settings.get("model") or (MEMORY_OLLAMA_LLM if llm is None else "llama3.1:70b"),
-            api_key=settings.get("api_key"),
-            host=_memory_ollama_host(config, runtime_paths),
+            # The released SDK client took only the host; only its process export supplies auth.
+            host=settings.get("ollama_base_url")
+            or get_ollama_host(runtime_paths=runtime_paths, configured_host=settings.get("host"), saved_first=True),
             extra_kwargs={"options": options},
         )
     if provider not in {"openai", "openrouter", "anthropic"}:
@@ -188,24 +178,18 @@ def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelCon
     assert llm is not None
     binding = resolve_memory_llm_binding(llm, runtime_paths)
     model = settings.get("model") or ("claude-sonnet-4-6" if provider == "anthropic" else "gpt-5-mini")
-    if provider == "anthropic":
-        return ModelConfig(
-            provider=provider,
-            id=model,
-            api_key=binding.api_key,
-            extra_kwargs={
-                "base_url": binding.endpoint,
-                "cache_system_prompt": False,
-                "max_tokens": settings.get("max_tokens", 2000),
-            },
-        )
+    anthropic = provider == "anthropic"
+    wire = (
+        {"cache_system_prompt": False, "max_tokens": settings.get("max_tokens", 2000)}
+        if anthropic
+        else _chat_extraction_parameters(model, settings)
+    )
     return ModelConfig(
         provider=provider,
         id=model,
-        api="chat_completions",
-        api_key=binding.api_key,
-        extra_kwargs={"base_url": binding.endpoint, **_chat_extraction_parameters(model, settings)},
-    )
+        api=None if anthropic else "chat_completions",
+        extra_kwargs={"base_url": binding.endpoint, **wire},
+    ).model_copy(update={"api_key": binding.api_key})
 
 
 def _chat_extraction_parameters(model: str, settings: dict[str, Any]) -> dict[str, Any]:

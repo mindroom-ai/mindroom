@@ -5,21 +5,29 @@ from __future__ import annotations
 import json
 import re
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+from mindroom.memory import vector_store
 from mindroom.memory._policy import caller_memory_backend
 from mindroom.memory.contracts import MemoryCallContext
+from mindroom.providers import registry as provider_registry
+from mindroom.providers.openai import build as openai_build
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
+    from threading import Event
+
+    import pytest
 
     from mindroom.config.main import Config
     from mindroom.embeddings.base import EmbeddingPurpose
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.memory.contracts import MemoryOperation
+    from tests.providers.golden_support import Wire
 
 
 def memory_context(
@@ -103,3 +111,25 @@ async def offline_vector_memory(
         patch("mindroom.memory.config.create_configured_embedder", return_value=embedder or TestMemoryEmbedder()),
     ):
         yield model
+
+
+def wire_openai_extraction(monkeypatch: pytest.MonkeyPatch, wire: Wire) -> None:
+    """Use the real extraction adapter without making a network request."""
+    build = openai_build.build_provider
+    monkeypatch.setattr(
+        provider_registry,
+        "build_openai_provider",
+        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
+    )
+
+
+def pause_insert_facts(monkeypatch: pytest.MonkeyPatch, entered: Event, release: Event) -> None:
+    """Pause after inserting facts within the caller's open transaction."""
+    original = vector_store.insert_facts
+
+    def paused(*args: object) -> None:
+        original(*args)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(vector_store, "insert_facts", paused)

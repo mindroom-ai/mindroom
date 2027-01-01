@@ -22,8 +22,8 @@ from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
     is_vector_extraction_allowed,
-    require_embedder_allowed,
     require_memory_llm_allowed,
+    require_vector_embedder_allowed,
     retained_destination,
 )
 from mindroom.config.resolution import memory_backend as agent_memory_backend
@@ -56,18 +56,9 @@ _TRANSCRIPT_DIRNAME = "calls"
 
 def _report_vector_extraction_denial(config: Config, effective_config: Config) -> None:
     """Report the first refused destination as vector memory would, using live trust for the call's pinned endpoints."""
-    if effective_config is not config:
-        llm = config.memory.llm
-        memory = config.memory.model_copy(
-            update={
-                "embedder": retained_destination(config.memory.embedder, effective_config.memory.embedder),
-                "llm": retained_destination(llm, effective_config.memory.llm) if llm is not None else None,
-            },
-        )
-        effective_config = effective_config.model_copy(update={"memory": memory})
     with suppress(AIPolicyError):
-        require_embedder_allowed(effective_config)
-        require_memory_llm_allowed(effective_config)
+        require_vector_embedder_allowed(config, effective_config)
+        require_memory_llm_allowed(config, live=effective_config)
 
 
 def _new_call_transcript_path(base: Path, *, room_id: str, started_at: datetime) -> Path:

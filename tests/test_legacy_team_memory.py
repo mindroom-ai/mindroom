@@ -726,20 +726,19 @@ async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path
     backend = VectorMemoryBackend()
     standup = _recorded("general", "The team standup is at 9am")
 
-    with patch("mindroom.memory.config.create_configured_embedder", return_value=_RecordedEmbedder()):
-        for member in ("general", "calculator"):
-            outcome = await backend.search(
-                memory_context(config, member, "search"),
-                "The team standup is at 9am",
-                limit=1,
-            )
-            assert [(result["id"], result["user_id"]) for result in outcome.results] == [(standup["id"], _TEAM)]
-        await backend.update(
-            memory_context(config, "calculator", "update"),
-            standup["id"],
-            "The team standup is at 10am",
+    for member in ("general", "calculator"):
+        outcome = await backend.search(
+            memory_context(config, member, "search"),
+            "The team standup is at 9am",
+            limit=1,
         )
-        found = await backend.get(memory_context(config, "general", "get"), standup["id"])
+        assert [(result["id"], result["user_id"]) for result in outcome.results] == [(standup["id"], _TEAM)]
+    await backend.update(
+        memory_context(config, "calculator", "update"),
+        standup["id"],
+        "The team standup is at 10am",
+    )
+    found = await backend.get(memory_context(config, "general", "get"), standup["id"])
 
     assert found is not None
     assert found["memory"] == "The team standup is at 10am"
@@ -856,8 +855,7 @@ async def test_two_scopes_sharing_a_directory_each_keep_a_fact_they_share(tmp_pa
     _plant(tmp_path, "general", [("g1", "t1", "Fact A")])
     _plant(tmp_path, "general", [("g2", "t2", "Fact A")], team="team_calculator+general_")
 
-    config = _config(tmp_path, "mem0", "general_")
-    await legacy_team_memory.migrate_team_memory(runtime_paths_for(config), config)
+    await _migrate(tmp_path, "general_")
 
     merged = _stored(tmp_path / "team_memory" / "chroma")
     assert sorted(record["metadata"]["user_id"] for record in merged.values()) == [_TEAM, "team_calculator+general_"]

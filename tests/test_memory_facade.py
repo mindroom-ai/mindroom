@@ -18,14 +18,6 @@ from mindroom.embeddings.health_state import capture_embedder_health_recorder, g
 from mindroom.memory import functions as memory
 from mindroom.memory.contracts import MemoryCapabilities
 from mindroom.memory.functions import MemoryPromptParts
-from mindroom.memory.functions import add_agent_memory as public_add_agent_memory
-from mindroom.memory.functions import build_memory_prompt_parts as public_build_memory_prompt_parts
-from mindroom.memory.functions import delete_agent_memory as public_delete_agent_memory
-from mindroom.memory.functions import get_agent_memory as public_get_agent_memory
-from mindroom.memory.functions import list_all_agent_memories as public_list_all_agent_memories
-from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
-from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
-from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
 from mindroom.memory.prompting import format_memories_as_context
 from mindroom.prompts import MEMORY_CONTEXT_PROMPT_TEMPLATE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_scope_root_path, agent_workspace_root_path
@@ -39,120 +31,10 @@ if TYPE_CHECKING:
     from mindroom.memory.shared import MemoryResult
 
 
-async def add_agent_memory(
-    content: str,
-    agent_name: str,
-    config: Config,
-    metadata: dict | None = None,
-) -> None:
-    await public_add_agent_memory(
-        content,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-        metadata,
-    )
-
-
-async def search_agent_memories(
-    query: str,
-    agent_name: str,
-    config: Config,
-    limit: int = 3,
-) -> list[MemoryResult]:
-    outcome = await public_search_agent_memories(
-        query,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-        limit,
-    )
+async def _search(query: str, agent_name: str, config: Config) -> list[MemoryResult]:
+    outcome = await memory.search_agent_memories(query, agent_name, config, runtime_paths_for(config))
     assert outcome.degraded_reason is None
     return outcome.results
-
-
-async def list_all_agent_memories(
-    agent_name: str,
-    config: Config,
-    limit: int = 100,
-) -> list[MemoryResult]:
-    return await public_list_all_agent_memories(
-        agent_name,
-        config,
-        runtime_paths_for(config),
-        limit,
-    )
-
-
-async def get_agent_memory(
-    memory_id: str,
-    agent_name: str,
-    config: Config,
-) -> MemoryResult | None:
-    return await public_get_agent_memory(
-        memory_id,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-    )
-
-
-async def update_agent_memory(
-    memory_id: str,
-    content: str,
-    agent_name: str,
-    config: Config,
-) -> None:
-    await public_update_agent_memory(
-        memory_id,
-        content,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-    )
-
-
-async def delete_agent_memory(
-    memory_id: str,
-    agent_name: str,
-    config: Config,
-) -> None:
-    await public_delete_agent_memory(
-        memory_id,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-    )
-
-
-async def build_memory_prompt_parts(
-    prompt: str,
-    agent_name: str,
-    config: Config,
-) -> MemoryPromptParts:
-    return await public_build_memory_prompt_parts(
-        prompt,
-        agent_name,
-        config,
-        runtime_paths_for(config),
-    )
-
-
-async def store_conversation_memory(
-    prompt: str,
-    caller: str | list[str],
-    session_id: str,
-    config: Config,
-    **kwargs: object,
-) -> None:
-    await public_store_conversation_memory(
-        prompt,
-        caller,
-        session_id,
-        config,
-        runtime_paths_for(config),
-        **kwargs,
-    )
 
 
 def _test_config(storage_path: Path) -> Config:
@@ -169,11 +51,8 @@ def _test_config(storage_path: Path) -> Config:
             agents={
                 "agent": AgentConfig(display_name="Agent"),
                 "calculator": AgentConfig(display_name="Calculator"),
-                "data_analyst": AgentConfig(display_name="Data Analyst"),
                 "finance": AgentConfig(display_name="Finance"),
                 "general": AgentConfig(display_name="General"),
-                "helper": AgentConfig(display_name="Helper"),
-                "test_agent": AgentConfig(display_name="Test Agent"),
             },
         ),
         runtime_paths,
@@ -193,12 +72,8 @@ def _embedder_auth_error() -> EmbedderRequestError:
 
 class TestMemoryFacade:
     @pytest.fixture
-    def storage_path(self, tmp_path: Path) -> Path:
-        return tmp_path
-
-    @pytest.fixture
-    def config(self, storage_path: Path) -> Config:
-        return _test_config(storage_path)
+    def config(self, tmp_path: Path) -> Config:
+        return _test_config(tmp_path)
 
     def test_format_memories_as_context(self) -> None:
         memories: list[MemoryResult] = [
@@ -230,21 +105,23 @@ class TestMemoryFacade:
         )
         history = [make_visible_message(sender="@bot:example.org", body="Previous answer")]
         with patch("mindroom.memory._vector_backend.VectorMemoryBackend.store_conversation", autospec=True) as store:
-            await store_conversation_memory(
+            await memory.store_conversation_memory(
                 "Team turn",
                 ["finance", "calculator"],
                 "handoff",
                 config,
+                runtime_paths_for(config),
                 execution_identity=identity,
                 team_name="pair",
                 user_id="@alice:example.org",
                 thread_history=history,
             )
-            await store_conversation_memory(
+            await memory.store_conversation_memory(
                 "Solo turn",
                 "calculator",
                 "solo",
                 config,
+                runtime_paths_for(config),
                 execution_identity=identity,
                 team_name="pair",
                 thread_history=history,
@@ -273,12 +150,12 @@ class TestMemoryFacade:
     async def test_unbound_plugin_memory_fails_instead_of_saving_to_vector(self, config: Config) -> None:
         config.memory.backend = "plugin:notes"
         with pytest.raises(RuntimeError, match="Memory backend unavailable"):
-            await add_agent_memory("Remember this", "general", config)
+            await memory.add_agent_memory("Remember this", "general", config, runtime_paths_for(config))
 
     @pytest.mark.asyncio
     async def test_disabled_backend_crud_facade_does_not_fall_through_to_vector(
         self,
-        storage_path: Path,
+        tmp_path: Path,
         config: Config,
     ) -> None:
         config.memory.backend = "none"
@@ -287,33 +164,45 @@ class TestMemoryFacade:
             "mindroom.memory.config.create_configured_embedder",
             side_effect=AssertionError("disabled memory must not construct a vector embedder"),
         ) as mock_create:
-            await add_agent_memory("Remember this", "general", config)
-            search_results = await search_agent_memories("Remember", "general", config)
-            list_results = await list_all_agent_memories("general", config)
-            get_result = await get_agent_memory("memory-1", "general", config)
-            await update_agent_memory("memory-1", "Updated", "general", config)
-            await delete_agent_memory("memory-1", "general", config)
+            await memory.add_agent_memory("Remember this", "general", config, runtime_paths_for(config))
+            search_results = await _search("Remember", "general", config)
+            list_results = await memory.list_all_agent_memories("general", config, runtime_paths_for(config))
+            get_result = await memory.get_agent_memory("memory-1", "general", config, runtime_paths_for(config))
+            await memory.update_agent_memory("memory-1", "Updated", "general", config, runtime_paths_for(config))
+            await memory.delete_agent_memory("memory-1", "general", config, runtime_paths_for(config))
 
         assert search_results == []
         assert list_results == []
         assert get_result is None
         mock_create.assert_not_called()
-        assert not any(storage_path.rglob("MEMORY.md"))
+        assert not any(tmp_path.rglob("MEMORY.md"))
 
     @pytest.mark.asyncio
     async def test_legacy_agent_override_and_mixed_team_use_only_vector_storage(
         self,
         config: Config,
-        storage_path: Path,
+        tmp_path: Path,
     ) -> None:
         config.memory.backend = "file"
         config.agents["calculator"].memory_backend = "mem0"
         config.teams = {"pair": MockTeamConfig(agents=["calculator", "general"])}
         async with offline_vector_memory():
-            await store_conversation_memory("Friday is the release", "calculator", "solo", config)
-            await store_conversation_memory("Thursday is the rehearsal", ["calculator", "general"], "team", config)
-            [own] = await list_all_agent_memories("calculator", config)
-            [team] = await search_agent_memories("rehearsal", "calculator", config)
+            await memory.store_conversation_memory(
+                "Friday is the release",
+                "calculator",
+                "solo",
+                config,
+                runtime_paths_for(config),
+            )
+            await memory.store_conversation_memory(
+                "Thursday is the rehearsal",
+                ["calculator", "general"],
+                "team",
+                config,
+                runtime_paths_for(config),
+            )
+            [own] = await memory.list_all_agent_memories("calculator", config, runtime_paths_for(config))
+            [team] = await _search("rehearsal", "calculator", config)
         assert own["metadata"] == {"agent": "calculator", "type": "conversation", "session_id": "solo"}
         assert team["metadata"] == {
             "is_team": True,
@@ -322,24 +211,37 @@ class TestMemoryFacade:
             "session_id": "team",
         }
         assert (
-            agent_scope_root_path(storage_path / "agent_state", "calculator") / "vector_memory" / "facts.sqlite3"
+            agent_scope_root_path(tmp_path / "agent_state", "calculator") / "vector_memory" / "facts.sqlite3"
         ).is_file()
-        assert (storage_path / "team_memory" / "vector_memory" / "facts.sqlite3").is_file()
+        assert (tmp_path / "team_memory" / "vector_memory" / "facts.sqlite3").is_file()
         assert not _team_file_dir(config, "team_calculator+general").exists()
-        assert not agent_workspace_root_path(storage_path, "calculator").joinpath("MEMORY.md").is_file()
+        assert not agent_workspace_root_path(tmp_path, "calculator").joinpath("MEMORY.md").is_file()
 
     @pytest.mark.asyncio
     async def test_recall_reports_classified_embedder_failure_and_recovers(self, config: Config) -> None:
         recorder = capture_embedder_health_recorder(config)
         try:
             with patch("mindroom.memory.config.create_configured_embedder", side_effect=_embedder_auth_error()):
-                parts = await build_memory_prompt_parts("Original prompt", "agent", config)
+                parts = await memory.build_memory_prompt_parts(
+                    "Original prompt",
+                    "agent",
+                    config,
+                    runtime_paths_for(config),
+                )
             assert "Semantic memory search is unavailable this turn" in parts.transient_turn_context
             assert "embedder authentication failed (HTTP 401)" in parts.transient_turn_context
             assert "Do not claim to have checked stored memories." in parts.transient_turn_context
             assert get_embedder_failure() == "embedder authentication failed (HTTP 401)"
             async with offline_vector_memory():
-                assert await build_memory_prompt_parts("Original prompt", "agent", config) == MemoryPromptParts()
+                assert (
+                    await memory.build_memory_prompt_parts(
+                        "Original prompt",
+                        "agent",
+                        config,
+                        runtime_paths_for(config),
+                    )
+                    == MemoryPromptParts()
+                )
             assert get_embedder_failure() is None
         finally:
             recorder.record(None)
@@ -350,7 +252,7 @@ class TestMemoryFacade:
             patch("mindroom.memory.config.create_configured_embedder", side_effect=OSError("storage unavailable")),
             pytest.raises(OSError, match="storage unavailable"),
         ):
-            await search_agent_memories("Original prompt", "agent", config)
+            await _search("Original prompt", "agent", config)
 
     @pytest.mark.asyncio
     async def test_team_turn_resolves_file_backend_from_agent_overrides(
@@ -367,14 +269,20 @@ class TestMemoryFacade:
             "mindroom.memory.config.create_configured_embedder",
             side_effect=AssertionError("Vector memory should not be used for a file-backed team"),
         ):
-            await store_conversation_memory(
+            await memory.store_conversation_memory(
                 "Quarterly numbers are due Friday",
                 ["general", "calculator"],
                 "session-team",
                 config,
+                runtime_paths_for(config),
             )
-            [team_memory] = await search_agent_memories("Quarterly", "calculator", config)
-            from_general = await get_agent_memory(team_memory["id"], "general", config)
+            [team_memory] = await _search("Quarterly", "calculator", config)
+            from_general = await memory.get_agent_memory(
+                team_memory["id"],
+                "general",
+                config,
+                runtime_paths_for(config),
+            )
 
         team_file = _team_file_dir(config, "team_calculator+general") / "MEMORY.md"
         assert "Quarterly numbers are due Friday" in team_file.read_text(encoding="utf-8")
@@ -397,6 +305,6 @@ async def test_builtin_capabilities_and_scope_rejection_need_no_store_or_view(tm
             supports_entrypoint_context=selector == "file",
         )
         with pytest.raises(ValueError, match="scope"):
-            await public_search_agent_memories("question", "general", config, paths, scope="notes")
+            await memory.search_agent_memories("question", "general", config, paths, scope="notes")
         store.assert_not_called()
         view.assert_not_called()

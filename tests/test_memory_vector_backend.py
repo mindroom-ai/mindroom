@@ -6,7 +6,6 @@ import asyncio
 import json
 import threading
 from contextlib import suppress
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +18,7 @@ from mindroom.config.memory import _MemoryLLMConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.errors import EmbedderRequestError
+from mindroom.embeddings.health_state import get_embedder_failure, reset_embedder_health_generation
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.llm.provider import ModelIdentity
 from mindroom.memory import vector_store
@@ -33,8 +33,6 @@ from mindroom.memory.functions import (
     update_agent_memory,
 )
 from mindroom.memory.shared import MemoryNotFoundError
-from mindroom.providers import registry as provider_registry
-from mindroom.providers.openai import build as openai_build
 from mindroom.redaction import REDACTED
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -43,7 +41,12 @@ from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.history_helpers import _completed_run
-from tests.memory_test_support import TestMemoryEmbedder, offline_vector_memory
+from tests.memory_test_support import (
+    TestMemoryEmbedder,
+    offline_vector_memory,
+    pause_insert_facts,
+    wire_openai_extraction,
+)
 from tests.providers.family_support import chat_chunk
 from tests.providers.golden_support import Wire, sse_response
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -297,12 +300,7 @@ async def test_malformed_chat_extraction_records_usage_but_writes_no_context(
             [chat_chunk({"content": content}), chat_chunk({}, finish_reason="stop"), chat_chunk(None), "[DONE]"],
         ),
     )
-    build = openai_build.build_provider
-    monkeypatch.setattr(
-        provider_registry,
-        "build_openai_provider",
-        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
-    )
+    wire_openai_extraction(monkeypatch, wire)
     embedder = TestMemoryEmbedder()
     monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_args, **_kwargs: embedder)
     async with wire.client:
@@ -348,14 +346,7 @@ async def test_cancelled_admitted_sqlite_write_drains_before_return(
     """A writer already admitted to SQLite closes before cancellation completes."""
     paths = runtime_paths_for(config)
     entered, release = threading.Event(), threading.Event()
-    original = vector_store.insert_facts
-
-    def paused(*args: object) -> None:
-        original(*args)
-        entered.set()
-        assert release.wait(5)
-
-    monkeypatch.setattr(vector_store, "insert_facts", paused)
+    pause_insert_facts(monkeypatch, entered, release)
     async with offline_vector_memory():
         task = asyncio.create_task(add_agent_memory("Durable fact", "one", config, paths))
         try:
@@ -401,3 +392,28 @@ async def test_recall_keeps_three_hits_but_explicit_search_respects_five(config:
         explicit = await search_agent_memories("Launch", "one", config, paths, limit=5)
     assert prompt.transient_turn_context.count("Launch fact ") == 3
     assert len(explicit.results) == 5
+
+
+@pytest.mark.asyncio
+async def test_vector_update_does_not_publish_a_stale_width_failure(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store write already in flight cannot publish failure after a credential rotation."""
+    paths = runtime_paths_for(config)
+    async with offline_vector_memory():
+        await add_agent_memory("Existing fact", "one", config, paths)
+        [row] = await _agent_facts(config)
+
+        def rotate_then_fail(*_args: object) -> bool:
+            assert reset_embedder_health_generation().record("refreshed credential failure")
+            msg = "old vector width does not match"
+            raise EmbedderRequestError(msg)
+
+        monkeypatch.setattr(vector_store.VectorStore, "update", rotate_then_fail)
+        try:
+            with pytest.raises(EmbedderRequestError, match="old vector width"):
+                await update_agent_memory(row["id"], "Updated fact", "one", config, paths)
+            assert get_embedder_failure() == "refreshed credential failure"
+        finally:
+            reset_embedder_health_generation()

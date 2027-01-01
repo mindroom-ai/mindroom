@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import ollama
+import openai
 import pytest
 from pydantic import ValidationError
 
@@ -37,9 +37,9 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.ollama import adapter as ollama_adapter
-from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.tool_system.runtime_context import live_config_context
+from tests.memory_test_support import wire_openai_extraction
 from tests.providers.family_support import chat_chunk
 from tests.providers.golden_support import SentRequest, Wire, ndjson_response, sse_response
 from tests.support.config_reload import orchestrator_runtime_paths
@@ -51,10 +51,7 @@ if TYPE_CHECKING:
 
 _SAVED_OLLAMA = "http://saved-ollama:11434"
 _DOTENV_URL = "http://dotenv.local/v1"
-_DOTENV_BASE_URL = f"OPENAI_BASE_URL={_DOTENV_URL}\n"
 _CONFIGURED_OLLAMA = "http://config-ollama:11434"
-_GATEWAY_URL = "http://claude-gateway.local"
-_DOTENV_ANTHROPIC_BASE_URL = f"ANTHROPIC_BASE_URL={_GATEWAY_URL}\n"
 
 
 def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) -> RuntimePaths:
@@ -623,6 +620,7 @@ _OTHER_ENDPOINT = "https://other.example.test/v1"
     [
         ("openai", {}, {"model": "gpt-6-luna", "openai_base_url": _CUSTOM_ENDPOINT}, _CUSTOM_ENDPOINT, "inline", None),
         ("openai", {}, {"model": "o3-mini"}, _DOTENV_URL, "inline", None),
+        ("openai", {"OTHER_KEY": "do-not-send"}, {"api_key": None}, _DOTENV_URL, "${OTHER_KEY}", "max_tokens"),
         ("openai", {}, {"model": "o1-preview", "reasoning_effort": "low"}, _DOTENV_URL, "inline", None),
         ("openai", {}, {"model": "o3-mini", "is_reasoning_model": False}, _DOTENV_URL, "inline", "max_tokens"),
         (
@@ -680,7 +678,10 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
 ) -> None:
     """The adapters send the released endpoint, credential and sampling controls with JSON object mode."""
     paths = _runtime_paths(tmp_path, {"OPENAI_BASE_URL": _DOTENV_URL, **exported})
-    get_runtime_shared_credentials_manager(paths).save_credentials(provider, {"api_key": "shared"})
+    get_runtime_shared_credentials_manager(paths).save_credentials(
+        provider,
+        {"api_key": "${OTHER_KEY}" if "OTHER_KEY" in exported else "shared", "_source": "ui"},
+    )
     llm_config = {
         "model": "gateway/model",
         "api_key": "inline",
@@ -700,12 +701,7 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
             ],
         ),
     )
-    build = openai_build.build_provider
-    monkeypatch.setattr(
-        provider_registry,
-        "build_openai_provider",
-        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
-    )
+    wire_openai_extraction(monkeypatch, wire)
     async with (
         wire.client,
         provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
@@ -736,12 +732,7 @@ async def test_extraction_policy_revoked_while_chat_prepares_never_reaches_wire(
     config = Config(memory=MemoryConfig(llm=llm))
     live = config
     wire = Wire(sse_response(["[DONE]"]))
-    build = openai_build.build_provider
-    monkeypatch.setattr(
-        provider_registry,
-        "build_openai_provider",
-        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
-    )
+    wire_openai_extraction(monkeypatch, wire)
     prepare = ChatAdapter._request_kwargs
     preparing, release = threading.Event(), threading.Event()
 
@@ -830,14 +821,32 @@ def test_extraction_defaults_and_ollama_endpoint_precedence(tmp_path: Path) -> N
     assert memory_model_config(config, paths).id == "claude-sonnet-4-6"
 
 
+@pytest.mark.parametrize("exported", [False, True])
 @pytest.mark.asyncio
 async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    exported: bool,
 ) -> None:
     """Exercise the default provider's real SDK request rather than a chat-shaped mock."""
-    paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA, "OLLAMA_API_KEY": "test-ollama-key"})
-    config = Config()
+    (tmp_path / ".env").write_text("OLLAMA_API_KEY=dotenv-key\n")
+    if exported:
+        monkeypatch.setenv("OLLAMA_API_KEY", "test-ollama-key")
+    else:
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA})
+    config = Config(
+        memory={
+            "llm": {
+                "provider": "ollama",
+                "config": {
+                    "model": MEMORY_OLLAMA_LLM,
+                    "api_key": "${IGNORED_OLLAMA_KEY}",
+                    "top_p": 1.0,
+                },
+            },
+        },
+    )
     wire = Wire(
         ndjson_response(
             [
@@ -869,7 +878,7 @@ async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_clien
     assert extracted.usage.metrics.tokens.total_tokens == 22
     [request] = wire.requests
     assert str(request.url) == f"{_SAVED_OLLAMA}/api/chat"
-    assert request.headers["Authorization"] == "Bearer test-ollama-key"
+    assert request.headers.get("Authorization") == ("Bearer test-ollama-key" if exported else None)
     assert wire.body()["format"] == _ExtractedFacts.model_json_schema()
     assert wire.body()["model"] == MEMORY_OLLAMA_LLM
     assert wire.body()["options"] == {"temperature": 0.1, "top_p": 1, "num_predict": 2000}
@@ -885,7 +894,9 @@ async def test_ollama_vector_embedder_only_pulls_a_missing_model_and_closes_tran
     status: int,
 ) -> None:
     """A first-use model download must not turn an auth rejection into another request."""
-    paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA, "OLLAMA_API_KEY": "test-ollama-key"})
+    (tmp_path / ".env").write_text("OLLAMA_API_KEY=dotenv-key\n")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA})
     config = Config(memory={"embedder": {"provider": "ollama", "config": {"model": "embed-model"}}})
     wire = Wire(
         httpx.Response(status, json={"error": "model not found" if status == 404 else "test-ollama-key"}),
@@ -915,7 +926,7 @@ async def test_ollama_vector_embedder_only_pulls_a_missing_model_and_closes_tran
             "/api/embed",
         ]
     )
-    assert all(request.headers["Authorization"] == "Bearer test-ollama-key" for request in wire.requests)
+    assert all("Authorization" not in request.headers for request in wire.requests)
     [opened] = clients
     assert opened._client.is_closed
 
@@ -945,3 +956,32 @@ async def test_openai_vector_embedder_rechecks_policy_before_the_next_batch(
             await embedder.aembed(["first", "must not send"], purpose="document")
     assert len(wire.requests) == 1
     assert wire.body()["input"] == "first"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_embedder_clients")
+async def test_openai_vector_embedder_does_not_retry_after_rate_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 cannot start a second attempt below the memory admission check."""
+    config = Config(memory={"embedder": {"provider": "openai", "config": {"model": "test", "api_key": "fake"}}})
+    paths = _runtime_paths(tmp_path, {})
+
+    async def revoke(*_args: object, **_kwargs: object) -> None:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+
+    wire = Wire(httpx.Response(429), httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]}))
+    monkeypatch.setattr(openai_embedder, "MODEL_HTTP_CLIENT", wire.client)
+    monkeypatch.setattr(openai.AsyncOpenAI, "_sleep_for_retry", revoke)
+    async with (
+        wire.client,
+        open_memory_embedder(
+            config,
+            paths,
+            before_request=lambda: require_vector_embedder_allowed(config, config),
+        ) as embedder,
+    ):
+        with pytest.raises(EmbedderRequestError, match="429"):
+            await embedder.aembed(["synthetic memory"], purpose="query")
+    assert len(wire.requests) == 1

@@ -70,6 +70,7 @@ def resolve_embedder_settings(
     runtime_paths: RuntimePaths,
     *,
     explicit_destination: bool = False,
+    vector_memory: bool = False,
 ) -> _ResolvedEmbedderSettings:
     """Resolve provider settings and credentials through one runtime boundary."""
     provider = config.memory.embedder.provider
@@ -102,7 +103,7 @@ def resolve_embedder_settings(
             model=embedder_config.model,
             host=get_ollama_host(runtime_paths=runtime_paths, configured_host=embedder_config.host, saved_first=True),
             dimensions=None,
-            api_key=get_ollama_api_key(runtime_paths),
+            api_key=None if vector_memory else get_ollama_api_key(runtime_paths),
         )
     if provider == "vertex_ai":
         return _ResolvedEmbedderSettings(
@@ -134,19 +135,19 @@ def create_configured_embedder(
 
     ``caller_retries`` turns off the OpenAI embedder's own retries for a caller that retries failed requests itself, as
     a knowledge refresh does, so its classified failures alone decide what is sent again. Other callers keep those
-    retries, since nothing retries their requests in place: the knowledge graph retries only a whole episode minutes
+    retries unless vector memory must check its live policy for each dispatch. The knowledge graph retries only a whole episode minutes
     later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
     health_recorder = health_recorder or capture_embedder_health_recorder(config)
-    settings = resolve_embedder_settings(config, runtime_paths)
+    settings = resolve_embedder_settings(config, runtime_paths, vector_memory=vector_memory)
 
     if settings.provider == "openai":
         return _create_openai_embedder(
             settings,
             health_recorder=health_recorder,
-            caller_retries=caller_retries,
+            caller_retries=caller_retries or vector_memory,
             before_memory_request=before_memory_request,
         )
 
@@ -185,10 +186,8 @@ def create_configured_embedder(
             document_prefix=settings.document_prefix,
         )
 
-    if vector_memory and settings.provider in {"sentence_transformers", "huggingface"}:
-        return create_sentence_transformers_embedder(runtime_paths, settings.model, unprompted=True)
-    if settings.provider == "sentence_transformers":
-        return create_sentence_transformers_embedder(runtime_paths, settings.model)
+    if settings.provider == "sentence_transformers" or (vector_memory and settings.provider == "huggingface"):
+        return create_sentence_transformers_embedder(runtime_paths, settings.model, unprompted=vector_memory)
 
     msg = (
         f"Unsupported semantic-search embedder provider: {settings.provider}. "

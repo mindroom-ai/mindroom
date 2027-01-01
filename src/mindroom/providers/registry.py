@@ -166,6 +166,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     *,
     execution_identity: ToolExecutionIdentity | None,
     codex_requester_id: str | None,
+    credentials_resolved: bool = False,
 ) -> ModelProvider:
     """Return the bare adapter of the family that serves ``model_config.provider``."""
     provider = provider_route(model_config.provider)
@@ -176,6 +177,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
             media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
             codex_requester_id=codex_requester_id,
+            credentials_resolved=credentials_resolved,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -183,7 +185,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             build_provider as build_claude_provider,
         )
 
-        return build_claude_provider(model_config, runtime_paths)
+        return build_claude_provider(model_config, runtime_paths, credentials_resolved=credentials_resolved)
     if provider == "google":
         from mindroom.providers.gemini.adapter import (  # noqa: PLC0415 - keep the google-genai SDK out of import time
             build_provider as build_gemini_provider,
@@ -195,7 +197,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             build_provider as build_ollama_provider,
         )
 
-        return build_ollama_provider(model_config, runtime_paths)
+        return build_ollama_provider(model_config, runtime_paths, credentials_resolved=credentials_resolved)
     if provider == "claude_code":
         from mindroom.providers.claude_code.builder import (  # noqa: PLC0415 - loads only for a model that uses it
             build_provider as build_claude_code_provider,
@@ -232,32 +234,33 @@ async def open_extraction_provider(
             check_policy()
 
         check_policy()
-        return inner.stream(replace(request, on_send=on_send))
+        return logged_stream(inner, replace(request, on_send=on_send), log=log)
 
+    log = RequestLog(
+        model_name="memory.llm",
+        configured_provider=model.provider,
+        debug_config=lambda: None,
+        storage_root=runtime_paths.storage_root,
+    )
     check_policy()
-    resolved = resolve_api_key_reference(model, runtime_paths)
-    if variable := api_key_env_reference(resolved):
-        msg = f"API key variable {variable} is not set"
-        raise AuthenticationFailed(msg, provider=model.provider)
     # Headless request headers belong to the agent's chat route, not this separately configured destination.
     with bind_request_headers(None):
         adapter = await run_blocking_until_complete(
-            partial(_build_adapter, resolved, config, runtime_paths, execution_identity=None, codex_requester_id=None),
+            partial(
+                _build_adapter,
+                model,
+                config,
+                runtime_paths,
+                execution_identity=None,
+                codex_requester_id=None,
+                credentials_resolved=True,
+            ),
         )
         try:
             if isinstance(adapter, ChatAdapter):
                 # Existing compatible memory endpoints need JSON object mode, not necessarily JSON Schema mode.
                 adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
-            log = RequestLog(
-                model_name="memory.llm",
-                configured_provider=model.provider,
-                debug_config=lambda: None,
-                storage_root=runtime_paths.storage_root,
-            )
-            yield WrappedProvider(
-                WrappedProvider(adapter, partial(logged_stream, log=log)),
-                guard,
-            )
+            yield WrappedProvider(adapter, guard)
         finally:
             if (close := getattr(adapter, "aclose", None)) is not None:
                 await run_coroutine_until_complete(close())

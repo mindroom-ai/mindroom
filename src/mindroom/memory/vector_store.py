@@ -292,35 +292,28 @@ class VectorStore:
             return len(new)
 
     def get(self, memory_id: str) -> MemoryResult | None:
-        """Look up an ID only inside this collection and view."""
+        """Read one fact if its ID is visible in this scope."""
         with open_vector_memory(self.path, write=False) as db:
-            if (
-                db is not None
-                and (
-                    row := db.execute(
-                        f"SELECT {_COLUMNS} FROM facts WHERE {self._where} AND id = ?",  # noqa: S608
-                        (*self._params, memory_id),
-                    ).fetchone()
-                )
-                is not None
-            ):
-                return _result(row)
-        return None
+            if db is None:
+                return None
+            row = db.execute(
+                f"SELECT {_COLUMNS} FROM facts WHERE {self._where} AND id = ?",  # noqa: S608
+                (*self._params, memory_id),
+            ).fetchone()
+            return _result(row) if row is not None else None
 
     def list_all(self, limit: int) -> list[MemoryResult]:
-        """List one scope without creating a database or making model requests."""
+        """Read at most limit facts from this scope."""
         with open_vector_memory(self.path, write=False) as db:
-            return (
-                []
-                if db is None
-                else [
-                    _result(row)
-                    for row in db.execute(
-                        f"SELECT {_COLUMNS} FROM facts WHERE {self._where} ORDER BY id LIMIT ?",  # noqa: S608
-                        (*self._params, limit),
-                    )
-                ]
-            )
+            if db is None:
+                return []
+            return [
+                _result(row)
+                for row in db.execute(
+                    f"SELECT {_COLUMNS} FROM facts WHERE {self._where} ORDER BY id LIMIT ?",  # noqa: S608
+                    (*self._params, limit),
+                )
+            ]
 
     def update(self, memory_id: str, text: str, vector: bytes) -> bool:
         """Replace one visible record, keeping its ID, scope, creation date and metadata."""

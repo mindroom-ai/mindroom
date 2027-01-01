@@ -16,17 +16,17 @@ if TYPE_CHECKING:
     from chromadb.api.models.Collection import Collection
     from chromadb.api.types import GetResult, Include
 
-__all__ = ["legacy_chroma_pages", "legacy_chroma_store_exists", "open_legacy_chroma"]
+__all__ = ["CHROMA_FILE", "legacy_chroma_pages", "legacy_chroma_store_exists", "open_legacy_chroma"]
 
-_CHROMA_FILE = "chroma.sqlite3"
+CHROMA_FILE = "chroma.sqlite3"
 _COPY_PAGE_ROWS = 500
 
 
 def legacy_chroma_store_exists(storage: Path) -> bool:
     """Return whether a legacy directory holds a Chroma database."""
     try:
-        return stat.S_ISREG((storage / _CHROMA_FILE).stat().st_mode)
-    except FileNotFoundError:
+        return stat.S_ISREG((storage / CHROMA_FILE).stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 

@@ -124,7 +124,7 @@ def completed_conversation_destination(
 
 def allows_completed_conversation_write(selector: MemoryBackend, pinned_config: Config, live_config: Config) -> bool:
     """Recheck host extraction policy without changing the turn's pinned destination or config."""
-    if memory_provider_behavior(selector).enforces_vector_extraction_policy:
+    if memory_provider_behavior(selector).enforces_vector_policy:
         return is_vector_extraction_allowed(pinned_config, live_config)
     return True
 
@@ -132,7 +132,7 @@ def allows_completed_conversation_write(selector: MemoryBackend, pinned_config: 
 def prepare_tool_memory_add(config: Config, agent_name: str) -> bool:
     """Enforce host pre-add policy and report whether to run a host similarity search."""
     behavior = memory_provider_behavior(caller_memory_backend(config, agent_name))
-    if behavior.enforces_vector_add_policy:
+    if behavior.enforces_vector_policy:
         # A rejected add must not send its content in the similar-memory lookup either.
         require_embedder_allowed(config)
         require_memory_llm_allowed(config)
@@ -589,14 +589,10 @@ async def build_memory_prompt_parts(
                 "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
             )
 
-    memory_context = (
-        format_memories_as_context(
-            agent_memories,
-            label,
-            prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
-        )
-        if agent_memories
-        else ""
+    memory_context = format_memories_as_context(
+        agent_memories,
+        label,
+        prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
     )
     transient_turn_context = "\n\n".join(part for part in (degradation_notice, memory_context) if part)
     return MemoryPromptParts(

@@ -500,7 +500,9 @@ Smaller changes that need operator action:
   The proxy must allow `CONNECT` to ports 80 and 443, and for the primary also to IP addresses; the chart-managed approved egress proxy needs the [minimum proxy image version](approved-egress.md#enable-with-the-runtime-chart).
   In a sandbox runner, set every proxy variable, or only `all_proxy`, to the same HTTP(S) proxy, or the browser does not start.
   See [Egress Proxy for Browsers](../tools/web-scraping-and-browser.md#egress-proxy-for-browsers) for the full rules.
-- **Mem0 history file**: Mem0 memory keeps its history in `mem0/` in each agent's state root, and stored memories carry over; MindRoom does not read the `history.db` in Mem0's own directory (`~/.mem0/`, or `MEM0_DIR` when set), which can hold the text of deleted memories, so delete that file unless an agent uses the [`mem0` tool](../tools/memory-and-storage.md#mem0) without an API key, which keeps its history there.
+- **Legacy Mem0 history**: Built-in vector memory stores facts in `vector_memory/`; it does not read the retained per-agent `mem0/` history.
+  MindRoom does not read `history.db` from Mem0's own directory (`~/.mem0/`, or `MEM0_DIR` when set) either, unless an agent uses the optional [`mem0` tool](../tools/memory-and-storage.md#mem0) without an API key.
+  That history can hold deleted memories.
   `mem0` is now a reserved name, so an agent whose `private.root` starts with `mem0` fails config load until you rename it.
 - **Boolean tool settings**: stored tool config values for boolean fields, including credential seeds read from environment variables or files, must be JSON booleans, JSON `null`, or exactly `true` or `false`; any other value makes the tool fail to load with an error naming the field.
 - **Retired Agno settings and unsupported model keys**: when you upgrade, delete `learning` and `learning_mode`, `compress_tool_results`, and the `website` tool's `knowledge` option from `config.yaml`, since each fails config load.

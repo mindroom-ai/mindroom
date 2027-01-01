@@ -31,9 +31,10 @@ from .shared import MemoryEntrypointContext, MemoryNotFoundError, MemorySearchOu
 from .vector_store import VectorStore, encode_vector, ensure_vector_dependencies, vector_memory_path
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.embeddings.base import EmbeddingPurpose
+    from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.llm.usage import HelperUsage
 
     from .contracts import MemoryCallContext
@@ -42,6 +43,20 @@ if TYPE_CHECKING:
 __all__ = ["VectorMemoryBackend"]
 
 logger = get_logger(__name__)
+_RESERVED_METADATA_KEYS = frozenset(
+    {
+        "id",
+        "user_id",
+        "agent_id",
+        "run_id",
+        "actor_id",
+        "scope",
+        "data",
+        "hash",
+        "created_at",
+        "updated_at",
+    },
+)
 
 _EXTRACTION_INSTRUCTIONS = """Extract new, durable facts worth recalling in a future conversation.
 Use only the new messages as evidence. The earlier messages and stored facts are context for attribution, references,
@@ -88,14 +103,25 @@ def _visible_stores(ctx: MemoryCallContext) -> list[VectorStore]:
     return stores
 
 
+async def _find(ctx: MemoryCallContext, memory_id: str) -> tuple[VectorStore, MemoryResult] | None:
+    require_vector_embedder_allowed(ctx.config, live_runtime_config())
+    for store in _visible_stores(ctx):
+        if (result := await run_blocking_until_complete(store.get, memory_id)) is not None:
+            return store, result
+    return None
+
+
 def _check_cancellation() -> None:
     if (task := asyncio.current_task()) is not None and task.cancelling():
         raise asyncio.CancelledError
 
 
-async def _embeddings(ctx: MemoryCallContext, texts: Sequence[str], purpose: EmbeddingPurpose) -> list[bytes]:
-    health = capture_embedder_health_recorder(ctx.config)
-
+async def _embeddings(
+    ctx: MemoryCallContext,
+    texts: Sequence[str],
+    purpose: EmbeddingPurpose,
+    health: EmbedderHealthRecorder,
+) -> list[bytes]:
     def check_policy() -> None:
         _check_cancellation()
         require_vector_embedder_allowed(ctx.config, live_runtime_config())
@@ -117,6 +143,19 @@ async def _embeddings(ctx: MemoryCallContext, texts: Sequence[str], purpose: Emb
         raise exc from None
     health.record(None)
     return encoded
+
+
+async def _store_call[T, *Ts](
+    health: EmbedderHealthRecorder,
+    call: Callable[[*Ts], T],
+    /,
+    *args: *Ts,
+) -> T:
+    try:
+        return await run_blocking_until_complete(call, *args)
+    except EmbedderRequestError as exc:
+        health.record(str(exc))
+        raise exc from None
 
 
 async def _record_usage(ctx: MemoryCallContext, usage: HelperUsage, owner: HelperUsageOwner | None) -> None:
@@ -141,7 +180,6 @@ async def _extract(
     metadata: dict[str, Any],
     owner: HelperUsageOwner | None,
 ) -> MemoryAddResult | None:
-    # Retain roles and speaker names from transcript and turn handoffs, not tool metadata supplied by a caller.
     from mindroom.providers.registry import open_extraction_provider  # noqa: PLC0415 - only writes need a model
 
     require_memory_llm_allowed(ctx.config, live=live_runtime_config())
@@ -151,8 +189,8 @@ async def _extract(
     health = capture_embedder_health_recorder(ctx.config)
     usage: list[HelperUsage] = []
     try:
-        (query,) = await _embeddings(ctx, [lookup], "query")
-        existing, recent = await run_blocking_until_complete(store.extraction_context, query)
+        (query,) = await _embeddings(ctx, [lookup], "query", health)
+        existing, recent = await _store_call(health, store.extraction_context, query)
         prompt = json.dumps(
             {
                 "observation_date": datetime.now(UTC).date().isoformat(),
@@ -178,12 +216,9 @@ async def _extract(
             raise ValueError(msg)
         _check_cancellation()
         facts = list(dict.fromkeys(result.content.facts))
-        vectors = await _embeddings(ctx, facts, "document") if facts else []
+        vectors = await _embeddings(ctx, facts, "document", health) if facts else []
         _check_cancellation()
-        count = await run_blocking_until_complete(store.add, dict(zip(facts, vectors, strict=True)), metadata, messages)
-    except EmbedderRequestError as exc:
-        health.record(str(exc))
-        raise exc from None
+        count = await _store_call(health, store.add, dict(zip(facts, vectors, strict=True)), metadata, messages)
     finally:
         for spent in usage:
             await run_coroutine_until_complete(_record_usage(ctx, spent, owner))
@@ -198,14 +233,6 @@ class VectorMemoryBackend:
     context_label: ClassVar[str] = "agent"
     capabilities: ClassVar[MemoryCapabilities] = MemoryCapabilities(stores_conversations=True)
 
-    @staticmethod
-    async def _find(ctx: MemoryCallContext, memory_id: str) -> tuple[VectorStore, MemoryResult] | None:
-        require_vector_embedder_allowed(ctx.config, live_runtime_config())
-        for store in _visible_stores(ctx):
-            if (result := await run_blocking_until_complete(store.get, memory_id)) is not None:
-                return store, result
-        return None
-
     async def add(
         self,
         ctx: MemoryCallContext,
@@ -214,23 +241,7 @@ class VectorMemoryBackend:
         metadata: dict[str, Any] | None = None,
     ) -> MemoryAddResult | None:
         """Extract one or more new facts into the agent's own scope."""
-        safe = {
-            key: value
-            for key, value in (metadata or {}).items()
-            if key
-            not in {
-                "id",
-                "user_id",
-                "agent_id",
-                "run_id",
-                "actor_id",
-                "scope",
-                "data",
-                "hash",
-                "created_at",
-                "updated_at",
-            }
-        }
+        safe = {key: value for key, value in (metadata or {}).items() if key not in _RESERVED_METADATA_KEYS}
         safe["agent"] = ctx.agent_name
         return await _extract(
             ctx,
@@ -253,16 +264,17 @@ class VectorMemoryBackend:
         """Embed once, then rank the agent's and its teams' hits on the same score scale."""
         health = capture_embedder_health_recorder(ctx.config)
         results: list[MemoryResult] = []
+        degraded_reason = None
         try:
-            (vector,) = await _embeddings(ctx, [query], "query")
+            (vector,) = await _embeddings(ctx, [query], "query", health)
             for store in _visible_stores(ctx):
-                results.extend(await run_blocking_until_complete(store.search, vector, limit))
+                results.extend(await _store_call(health, store.search, vector, limit))
         except AIPolicyError as exc:
             return MemorySearchOutcome([], str(exc))
         except EmbedderRequestError as exc:
-            health.record(str(exc))
-            return MemorySearchOutcome(_top(results, limit), str(exc))
-        return MemorySearchOutcome(_top(results, limit))
+            degraded_reason = str(exc)
+        hits = sorted(results, key=lambda row: (-row["score"], row["id"]))[:limit]
+        return MemorySearchOutcome(hits, degraded_reason)
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List only the agent's own scope."""
@@ -271,26 +283,22 @@ class VectorMemoryBackend:
 
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Return one visible fact by ID."""
-        found = await self._find(ctx, memory_id)
+        found = await _find(ctx, memory_id)
         return found[1] if found is not None else None
 
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
         """Embed and replace just one visible fact, without extraction."""
-        if (found := await self._find(ctx, memory_id)) is None:
+        health = capture_embedder_health_recorder(ctx.config)
+        if (found := await _find(ctx, memory_id)) is None:
             raise MemoryNotFoundError(memory_id)
-        (vector,) = await _embeddings(ctx, [content], "document")
+        (vector,) = await _embeddings(ctx, [content], "document", health)
         _check_cancellation()
-        try:
-            updated = await run_blocking_until_complete(found[0].update, memory_id, content, vector)
-        except EmbedderRequestError as exc:
-            capture_embedder_health_recorder(ctx.config).record(str(exc))
-            raise
-        if not updated:
+        if not await _store_call(health, found[0].update, memory_id, content, vector):
             raise MemoryNotFoundError(memory_id)
 
     async def delete(self, ctx: MemoryCallContext, memory_id: str) -> None:
         """Delete only the selected visible fact."""
-        if (found := await self._find(ctx, memory_id)) is None:
+        if (found := await _find(ctx, memory_id)) is None:
             raise MemoryNotFoundError(memory_id)
         require_vector_embedder_allowed(ctx.config, live_runtime_config())
         _check_cancellation()
@@ -335,7 +343,3 @@ class VectorMemoryBackend:
 
     async def aclose(self) -> None:
         """Every operation closes its own resources before returning."""
-
-
-def _top(results: list[MemoryResult], limit: int) -> list[MemoryResult]:
-    return sorted(results, key=lambda row: (-row["score"], row["id"]))[:limit]

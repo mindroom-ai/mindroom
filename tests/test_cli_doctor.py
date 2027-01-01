@@ -531,28 +531,47 @@ def test_doctor_fails_an_ollama_server_that_rejects_the_request(
     assert [request.extensions["timeout"]["read"] for request in sent] == [5]
 
 
+@pytest.mark.parametrize("exported", [False, True])
 def test_doctor_checks_the_ollama_servers_memory_reaches_as_the_runtime_resolves_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    exported: bool,
 ) -> None:
-    """The saved Ollama host wins over the memory LLM's and embedder's own and both routes send the shared key."""
+    """Vector probes use the runtime's distinct hosts and only the SDK's process export for auth."""
+    probed = _ollama_servers(monkeypatch)
+    if exported:
+        monkeypatch.setenv("OLLAMA_API_KEY", "exported-key")
+    else:
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     runtime_paths = _runtime_with_env(
         tmp_path,
         {"OLLAMA_HOST": "http://saved.example:11434", "OLLAMA_API_KEY": "embed-key"},
     )
-    probed = _ollama_servers(monkeypatch)
     config = Config(
         memory={
             "backend": "mem0",
-            "llm": {"provider": "ollama", "config": {"model": "qwen3.8:27b", "host": "http://llm.example:11434"}},
+            "llm": {
+                "provider": "ollama",
+                "config": {
+                    "model": "qwen3.8:27b",
+                    "ollama_base_url": "http://llm.example:11434",
+                    "api_key": "${IGNORED}",
+                },
+            },
             "embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text", "host": "http://embed.example"}},
         },
         router=RouterConfig(model="default"),
     )
 
     assert _check_memory_llm(config, runtime_paths) == (1, 0, 0)
+    assert _check_memory_embedder(config, runtime_paths, vector_memory=True) == (1, 0, 0)
     assert _check_memory_embedder(config, runtime_paths) == (1, 0, 0)
-    assert _servers_and_keys(probed) == [("http://saved.example:11434/api/tags", "Bearer embed-key")] * 2
+    key = "Bearer exported-key" if exported else None
+    assert _servers_and_keys(probed) == [
+        ("http://llm.example:11434/api/tags", key),
+        ("http://saved.example:11434/api/tags", key),
+        ("http://saved.example:11434/api/tags", "Bearer embed-key"),
+    ]
 
 
 def test_doctor_checks_the_saved_ollama_host_for_a_memory_llm_without_one(
@@ -1921,8 +1940,14 @@ def test_memory_config_probes_embedder_for_knowledge_only_config(
     """Semantic knowledge bases without mem0 still get the embedder preflight."""
     embedder_checks: list[Config] = []
 
-    def fake_embedder_check(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+    def fake_embedder_check(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        *,
+        vector_memory: bool,
+    ) -> tuple[int, int, int]:
         del runtime_paths
+        assert not vector_memory
         embedder_checks.append(config)
         return 1, 0, 0
 
@@ -2132,3 +2157,59 @@ def test_doctor_reports_invalid_memory_factory_and_keeps_loaded_config(
     output = capsys.readouterr().out
     assert "Config invalid:" in output
     assert "plugin:notes" in output
+
+
+def test_doctor_reports_unreadable_memory_credentials_without_probing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Do not probe a fallback key the extraction runtime cannot resolve."""
+    paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "fake-key"})
+    sent = _record_key_checks(monkeypatch)
+
+    def unreadable(*_args: object) -> None:
+        msg = "synthetic credentials read failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr("mindroom.memory.config.provider_key_with_source", unreadable)
+    config = Config(memory={"backend": "vector", "llm": {"provider": "openai"}})
+    assert _check_memory_llm(config, paths) == (0, 0, 1)
+    assert "could not resolve" in capsys.readouterr().out
+    assert not sent
+
+
+@pytest.mark.parametrize(
+    ("provider", "vector", "knowledge", "expected"),
+    [
+        ("huggingface", False, True, []),
+        ("huggingface", True, True, []),
+        ("huggingface", True, False, [True]),
+        ("sentence_transformers", True, False, [True]),
+        ("sentence_transformers", False, True, [False]),
+    ],
+)
+def test_doctor_probes_only_supported_local_embedder_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    vector: bool,
+    knowledge: bool,
+    expected: list[bool],
+) -> None:
+    """Match the backend's local embedder support and prompted versus unprompted mode."""
+    calls = []
+
+    def probe(_paths: RuntimePaths, _model: str, *, unprompted: bool) -> tuple[bool, str]:
+        calls.append(unprompted)
+        return True, ""
+
+    monkeypatch.setattr("mindroom.cli.doctor._validate_sentence_transformers_embedder", probe)
+    config = Config(
+        memory={"backend": "vector" if vector else "none", "embedder": {"provider": provider}},
+        knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}} if knowledge else {},
+    )
+    assert _check_memory_embedder(config, _doctor_runtime_paths(tmp_path), vector_memory=vector) == (
+        (1, 0, 0) if expected else (0, 1, 0)
+    )
+    assert calls == expected

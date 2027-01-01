@@ -109,7 +109,7 @@ from mindroom.providers.assistant_turn import (
     turn_end,
 )
 from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, TOOL_SEARCH_RESULT_BLOCK_TYPE, as_dict
-from mindroom.providers.credentials import model_api_key
+from mindroom.providers.credentials import model_api_key, own_api_key
 from mindroom.providers.errors import (
     classify_provider_error,
     media_ids,
@@ -901,7 +901,7 @@ def _sends_thinking_binding(params: dict[str, Any]) -> bool:
 
 
 def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
-    """Build a direct client that sends its key in ``X-Api-Key`` (``_send_key_as_x_api_key``), else as SDK 1 would.
+    """Build a direct client that sends its key in ``X-Api-Key``, as SDK 1 did.
 
     The SDK takes one credential. A resolved key alone becomes an empty one, which keeps the SDK off the process env; an
     ``auth_token`` beside a ``credentials``, ``config``, or ``profile`` provider goes on the client after it, so the
@@ -922,26 +922,19 @@ def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
     elif key is None and token is None and client.api_key and client.auth_token is None:
         # SDK 2 keeps only ANTHROPIC_API_KEY when both env credentials are set; SDK 1 sent the token beside it.
         client.auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
-    return _send_key_as_x_api_key(client, client.api_key if key is None else key)
+    # SDK 2 sends the key as a bearer; retain SDK 1's X-Api-Key and let authored headers override it.
+    # Never call with_options() on this client: the copy would rediscover a credential from the SDK environment.
+    effective_key = client.api_key if key is None else key
+    client.api_key = None
+    if effective_key:
+        client._custom_headers = {"X-Api-Key": effective_key, **client._custom_headers}
+    return client
 
 
 @functools.cache
 def _warn_token_shadows_provider() -> None:
     """Warn once, as SDK 1 did, that an ``auth_token`` disables the client's credentials provider."""
     logger.warning("claude_auth_token_shadows_credentials_provider")
-
-
-def _send_key_as_x_api_key(client: AsyncAnthropic, key: str | None) -> AsyncAnthropic:
-    """Make a direct client send ``key`` in ``X-Api-Key``, as SDK 1 did, where SDK 2 sends its ``api_key`` as a bearer.
-
-    An ``X-Api-Key`` from the config, ``ANTHROPIC_CUSTOM_HEADERS``, or the request then replaces the key, and an
-    ``auth_token`` still goes out as ``Authorization`` beside it. Never copy the result with ``with_options()``: the
-    copy would keep the key header and rediscover the SDK's own credential.
-    """
-    client.api_key = None
-    if key:
-        client._custom_headers = {"X-Api-Key": key, **client._custom_headers}
-    return client
 
 
 def _sampling_in_extra_body(params: dict[str, Any], *, keep: bool) -> dict[str, Any]:
@@ -1168,7 +1161,12 @@ def _bedrock_kwargs(authored: dict[str, Any], runtime_paths: RuntimePaths) -> di
     return kwargs
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> ClaudeProvider:
+def build_provider(
+    model_config: ModelConfig,
+    runtime_paths: RuntimePaths,
+    *,
+    credentials_resolved: bool = False,
+) -> ClaudeProvider:
     """Build the adapter for one ``anthropic``, ``vertexai_claude``, or ``bedrock_claude`` model config.
 
     The direct route takes the model's own key, else the shared Anthropic key, unless the model authenticates
@@ -1178,7 +1176,8 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     route = cast("ClaudeRouteKind", provider_route(model_config.provider))
     authored = dict(model_config.extra_kwargs or {})
     if route == "anthropic":
-        authored = _anthropic_kwargs(authored, model_api_key(model_config, runtime_paths), runtime_paths)
+        key = own_api_key(model_config) if credentials_resolved else model_api_key(model_config, runtime_paths)
+        authored = _anthropic_kwargs(authored, key, runtime_paths)
     elif route == "vertexai_claude":
         authored = _vertex_kwargs(authored, runtime_paths)
     else:

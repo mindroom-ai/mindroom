@@ -49,13 +49,11 @@ class _ProviderBehavior:
     defers_solo_completed_conversation: bool = False
     uses_host_similar_lookup: bool = False
     uses_core_embedder_degradation: bool = False
-    enforces_vector_extraction_policy: bool = False
-    enforces_vector_add_policy: bool = False
+    enforces_vector_policy: bool = False
 
 
 _DEFAULT_BEHAVIOR = _ProviderBehavior()
 _BUILTIN_BEHAVIOR = {
-    "none": _DEFAULT_BEHAVIOR,
     "file": _ProviderBehavior(
         prompt_overlap=PromptMemoryOverlap.WHEN_WORKSPACE_READY,
         defers_solo_completed_conversation=True,
@@ -66,8 +64,7 @@ _BUILTIN_BEHAVIOR = {
         prompt_overlap=PromptMemoryOverlap.PARALLEL,
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
-        enforces_vector_extraction_policy=True,
-        enforces_vector_add_policy=True,
+        enforces_vector_policy=True,
     ),
 }
 

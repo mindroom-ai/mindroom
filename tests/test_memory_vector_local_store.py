@@ -35,6 +35,7 @@ from mindroom.orchestration.storage_preparation import prepare_configured_storag
 from mindroom.providers.anthropic import messages as anthropic_adapter
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.memory_test_support import pause_insert_facts
 from tests.providers.anthropic_family_support import claude_message
 from tests.providers.golden_support import Wire, claude_stream_events, sse_response
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
@@ -87,12 +88,9 @@ class _TableEmbedder:
     def __init__(self) -> None:
         self.calls: list[tuple[EmbeddingPurpose, list[str]]] = []
 
-    def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         self.calls.append((purpose, list(texts)))
         return [list(_VECTORS.get(text, _OTHER_TEXT_VECTOR)) for text in texts]
-
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        return self.embed(texts, purpose=purpose)
 
 
 def _claude_reply(*, facts: list[str], thinking_first: bool) -> httpx.Response:
@@ -163,7 +161,7 @@ async def extraction_wire(
     monkeypatch.setattr(
         anthropic_adapter,
         "build_provider",
-        lambda *args: replace(build(*args), http_client=wire.client),
+        lambda *args, **kwargs: replace(build(*args, **kwargs), http_client=wire.client),
     )
     async with wire.client:
         yield wire
@@ -351,15 +349,8 @@ async def test_search_racing_first_save_never_sees_partial_facts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A reader racing the first writer sees none of its uncommitted facts."""
-    original = vector_store.insert_facts
     entered, commit = threading.Event(), threading.Event()
-
-    def paused(*args: object) -> None:
-        original(*args)
-        entered.set()
-        assert commit.wait(5)
-
-    monkeypatch.setattr(vector_store, "insert_facts", paused)
+    pause_insert_facts(monkeypatch, entered, commit)
     saving = asyncio.create_task(_remember(config, claude_reply, ["PR review"]))
     try:
         assert await asyncio.to_thread(entered.wait, 5)

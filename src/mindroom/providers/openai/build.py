@@ -226,6 +226,7 @@ class ProviderRuntime:
     media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
     http_client: httpx2.AsyncClient = MODEL_HTTP_CLIENT
     codex_requester_id: str | None = None
+    credentials_resolved: bool = False
 
 
 _VIDEO_BODY_OVERRIDES = (
@@ -242,7 +243,7 @@ _VIDEO_BODY_OVERRIDES = (
 
 def _configured_key(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> str | None:
     """Return the configured key, else the provider's shared key; routes in ``_NO_SHARED_KEY`` take no shared key."""
-    if route_key in _NO_SHARED_KEY:
+    if runtime.credentials_resolved or route_key in _NO_SHARED_KEY:
         return own_api_key(model_config)
     key = model_api_key(model_config, runtime.runtime_paths)
     # Azure and Z.ai keys may also come straight from their variables, including the ``_FILE`` forms.

@@ -49,11 +49,13 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from chromadb.api.client import Client
+    from chromadb.api.models.Collection import Collection
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "confined_subdirectories",
     "legacy_chroma_tree_is_safe",
     "legacy_team_members",
     "legacy_team_memory_converged",
@@ -74,46 +76,29 @@ def legacy_team_memory_converged(runtime_paths: RuntimePaths) -> bool:
     return (tracking_dir(runtime_paths) / _RECEIPT).exists()
 
 
-async def migrate_team_memory(
-    runtime_paths: RuntimePaths,
-    config: Config,
-    *,
-    blockers: list[str] | None = None,
-) -> None:
-    """Finish the one-time merge before any reply reads or writes team memory.
-
-    ``config`` names the agents whose Mem0 stores hold copies anyone read and the embedder that wrote them.
-    """
-    pending: list[str] = []
-    await _migrate_team_memory(runtime_paths, config, pending)
-    if blockers is not None:
-        blockers.extend(pending)
-
-
-async def _migrate_team_memory(runtime_paths: RuntimePaths, config: Config, pending: list[str]) -> None:
-    receipt = tracking_dir(runtime_paths) / _RECEIPT
+async def migrate_team_memory(runtime_paths: RuntimePaths, config: Config) -> list[str]:
+    """Merge release-era team copies before serving and return any blockers."""
     if legacy_team_memory_converged(runtime_paths):
-        return
+        return []
+    pending: list[str] = []
     await run_blocking_until_complete(_merge_file_copies, runtime_paths, pending)
     file_blockers = len(pending)
     owned = ExitStack()
     try:
         copies = await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config, pending, owned)
-        if copies is None:
-            pending.append("legacy_team_memory: Chroma not installed")
-            return
         # Do not choose which extraction to keep from an incomplete set of member stores.
         if len(pending) != file_blockers:
-            return
+            return pending
         size = await _trusted_embedding_size(runtime_paths, config) if copies else 0
         if size is None:
             pending.append("legacy_team_memory: configured embedder unavailable")
-            return
+            return pending
         await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size, owned)
     finally:
         await run_blocking_until_complete(owned.close)
     if not pending:
-        await run_blocking_until_complete(_write_receipt, receipt)
+        await run_blocking_until_complete(_write_receipt, tracking_dir(runtime_paths) / _RECEIPT)
+    return pending
 
 
 def mem0_chroma_path(store_root: Path) -> Path:
@@ -135,8 +120,7 @@ def _read_mem0_copies(
     config: Config,
     pending: list[str],
     owned: ExitStack,
-) -> list[_MemberCopy] | None:
-    """Return the Mem0 copies to merge; None while Chroma cannot be installed."""
+) -> list[_MemberCopy]:
     storage_root = runtime_paths.storage_root
     stores = [
         (member, storage_root / store)
@@ -146,11 +130,11 @@ def _read_mem0_copies(
     if not stores:
         return []
     try:
-        # Mem0's first use would install it too; installing now keeps old team memories visible from the first reply.
         ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
     except ImportError as error:
         logger.warning("Left Mem0 team memory in member stores until Chroma is installed", error=str(error))
-        return None
+        pending.append("legacy_team_memory: Chroma not installed")
+        return []
     collection_name = vector_collection_name(config)
     return [
         copy
@@ -159,7 +143,7 @@ def _read_mem0_copies(
     ]
 
 
-def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> list[str]:
+def confined_subdirectories(storage_root: Path, relative: Path) -> list[str]:
     """Return the sorted names of the directories in one directory below the storage root, reached without links."""
     try:
         with open_directory_within_root(storage_root, relative) as directory, os.scandir(directory) as entries:
@@ -170,6 +154,11 @@ def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> l
             )
     except FileNotFoundError:
         return []
+
+
+def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> list[str]:
+    try:
+        return confined_subdirectories(storage_root, relative)
     except (OSError, ValueError) as error:
         _record_filesystem_failure(pending, relative, error)
         logger.warning("Left team memory in a directory that is not usable", path=str(relative), error=str(error))
@@ -310,7 +299,7 @@ class _MemberCopy:
 
     store: Path
     client: Client
-    collection: Any
+    collection: Collection
     records: list[_Record]
 
 
@@ -345,13 +334,13 @@ def legacy_team_members(scope_user_id: object) -> tuple[str, ...]:
     )
 
 
-def _names_member(storage_root: Path, scope_user_id: object, agent_dir: str) -> bool:
+def _names_member(storage_root: Path, scope_user_id: str, agent_dir: str) -> bool:
     """Return whether a team scope names the agent whose directory is ``agent_dir``, the only ones earlier releases read.
 
     The scope ID may be a file copy's directory name, which lost a trailing underscore, as an agent's directory name
     loses its leading and trailing ones, so the two compare as directory names.
     """
-    if not isinstance(scope_user_id, str) or not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
+    if not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
         return False
     members = scope_user_id.removeprefix(TEAM_SCOPE_PREFIX).split("+")
     return agent_dir in {agent_scope_root_path(storage_root, member).name for member in members}
@@ -365,8 +354,7 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
     an embedder at OpenAI's own API, else from asking it once; settings that fix it keep an embedder outage from holding
     the merge back. Asking has no deadline, because building the embedder can install packages or download its model.
     """
-    team_root = team_memory_root(runtime_paths)
-    destination = mem0_chroma_path(team_root)
+    destination = mem0_chroma_path(team_memory_root(runtime_paths))
     if (destination.exists() or destination.is_symlink()) and not await run_blocking_until_complete(
         legacy_chroma_tree_is_safe,
         runtime_paths.storage_root,
@@ -375,7 +363,7 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
     ):
         return None
     if (
-        held := await run_blocking_until_complete(_held_embedding_size, team_root, vector_collection_name(config))
+        held := await run_blocking_until_complete(_held_embedding_size, destination, vector_collection_name(config))
     ) is not None:
         return held
     if (configured := _configured_embedding_size(config, runtime_paths)) is not None:
@@ -406,11 +394,11 @@ def _configured_embedding_size(config: Config, runtime_paths: RuntimePaths) -> i
     return OPENAI_EMBEDDING_DIMENSIONS.get(settings.model)
 
 
-def _held_embedding_size(team_root: Path, collection_name: str) -> int | None:
+def _held_embedding_size(store: Path, collection_name: str) -> int | None:
     """Return the size of the embeddings the team store holds for the configured embedder, if it holds any."""
-    if not legacy_chroma_store_exists(mem0_chroma_path(team_root)):
+    if not legacy_chroma_store_exists(store):
         return None
-    with open_legacy_chroma(mem0_chroma_path(team_root)) as client:
+    with open_legacy_chroma(store) as client:
         if collection_name not in {collection.name for collection in client.list_collections()}:
             return None
         payload = client.get_collection(collection_name, embedding_function=None).get(limit=1, include=["embeddings"])
@@ -608,9 +596,9 @@ def _member_copy(
             metadatas = cast("list[dict[str, Any] | None]", payload["metadatas"])
             embeddings = cast("Sequence[Any]", payload["embeddings"])
             records = [
-                _Record(record_id, metadata or {}, embeddings[index] if current else None)
+                _Record(record_id, metadata, embeddings[index] if current else None)
                 for index, (record_id, metadata) in enumerate(zip(payload["ids"], metadatas, strict=True))
-                if member in legacy_team_members((metadata or {}).get("user_id"))
+                if metadata and member in legacy_team_members(metadata.get("user_id"))
             ]
             if current and records:
                 copy = _MemberCopy(store, client, collection, records)

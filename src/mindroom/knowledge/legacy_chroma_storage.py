@@ -21,7 +21,7 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.vector_store import StoredRow
-from mindroom.legacy_chroma import legacy_chroma_pages, open_legacy_chroma
+from mindroom.legacy_chroma import CHROMA_FILE, legacy_chroma_pages, open_legacy_chroma
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.requester_identity import agent_execution_instances
@@ -103,7 +103,7 @@ def _has_released_private_chroma(
     root = Path(state_root.anchor)
     index = state_root.relative_to(root) / "knowledge_db" / storage_key_for_base(base_id, source_path)
     probe_error: OSError | None = None
-    for filename in ("chroma.sqlite3", "indexing_settings.json"):
+    for filename in (CHROMA_FILE, "indexing_settings.json"):
         try:
             with open_regular_file_within_root(root, index / filename):
                 return True
@@ -250,8 +250,7 @@ def retry_chroma_era_refreshes(
 # Handling: The first owned candidate copies the published Chroma collection's rows verbatim, so upgrading re-embeds
 # nothing; the sweep after that candidate is published removes the Chroma files.
 # Coverage: tests/test_knowledge_collection_cleanup.py::test_a_chroma_era_index_is_copied_without_embedding_again.
-_CHROMA_FILE = "chroma.sqlite3"
-_CHROMA_FILES = frozenset({_CHROMA_FILE, f"{_CHROMA_FILE}-journal", f"{_CHROMA_FILE}-wal", f"{_CHROMA_FILE}-shm"})
+_CHROMA_FILES = frozenset({CHROMA_FILE, f"{CHROMA_FILE}-journal", f"{CHROMA_FILE}-wal", f"{CHROMA_FILE}-shm"})
 
 
 @contextmanager
