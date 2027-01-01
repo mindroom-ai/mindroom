@@ -371,7 +371,11 @@ def test_pypi_publish_job_only_downloads_and_publishes_the_built_wheel() -> None
         "actions/download-artifact",
         "pypa/gh-action-pypi-publish",
     ]
-    assert deploy["steps"][0]["with"]["name"] == upload["with"]["name"]
+    download = deploy["steps"][0]
+    assert download["with"]["name"] == upload["with"]["name"]
+    assert upload["with"].get("archive", True) is True
+    assert download["with"].get("skip-decompress", False) is False
+    assert download["with"].get("digest-mismatch", "error") == "error"
 
 
 def test_docs_workflow_grants_pages_deployment_only_to_the_deploy_job() -> None:
@@ -540,10 +544,13 @@ def test_pytest_restores_only_base_cache_keys_after_blobless_checkout() -> None:
     """The plan restores computed ancestor keys from the same namespace as saved maps."""
     jobs = _load_workflow("pytest.yml")["jobs"]
     plan = jobs["plan"]["steps"]
-    checkout = next(step for step in plan if step.get("uses") == "actions/checkout@v5")
+    [checkout] = [step for step in plan if step.get("uses", "").startswith("actions/checkout@")]
     keys = next(step for step in plan if step.get("id") == "tia_keys")
-    restore, fallback = [step for step in plan if step.get("uses") == "actions/cache/restore@v5"]
-    save = next(step for step in jobs["save-tia-map"]["steps"] if step.get("uses") == "actions/cache/save@v5")
+    restore, fallback = [step for step in plan if step.get("uses", "").startswith("actions/cache/restore@")]
+    [save] = [step for step in jobs["save-tia-map"]["steps"] if step.get("uses", "").startswith("actions/cache/save@")]
+    assert all(
+        re.fullmatch(r"[0-9a-f]{40}", step["uses"].partition("@")[2]) for step in (checkout, restore, fallback, save)
+    )
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0, "filter": "blob:none"}
     assert plan.index(checkout) < plan.index(keys) < plan.index(restore) < plan.index(fallback)
     assert restore["with"]["key"] == "${{ steps.tia_keys.outputs.key }}"

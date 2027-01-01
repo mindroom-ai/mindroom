@@ -121,6 +121,9 @@ def test_macos_helper_builds_in_a_job_without_secrets(release_workflow: str) -> 
     assert any(step.get("run") == "macos/build-desktop-helper.sh" for step in helper_job["steps"])
     assert not any("build-desktop-helper" in step.get("run", "") for step in app_steps)
     assert download["with"]["name"] == upload["with"]["name"]
+    assert upload["with"].get("archive", True) is True
+    assert download["with"].get("skip-decompress", False) is False
+    assert download["with"].get("digest-mismatch", "error") == "error"
     assert app["env"]["SKIP_DESKTOP_HELPER_BUILD"] == "1"
 
 
@@ -179,6 +182,17 @@ def test_platform_images_keep_separate_build_caches() -> None:
         "&& format('type=registry,ref={0}/{1}/{2}:buildcache-amd64,mode=max,ignore-error=true', "
         "env.REGISTRY, env.REGISTRY_USER, matrix.service.name) || '' }}"
     )
+
+
+def test_platform_image_build_does_not_upload_build_records() -> None:
+    """Build-push action upgrades must not start exporting platform build records to GitHub."""
+    platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
+    [image_build] = [
+        step for step in platform_job["steps"] if step.get("uses", "").startswith("docker/build-push-action@")
+    ]
+
+    assert image_build["env"]["DOCKER_BUILD_SUMMARY"] == "false"
+    assert image_build["env"]["DOCKER_BUILD_RECORD_UPLOAD"] == "false"
 
 
 @pytest.mark.parametrize("include_matching_pr", [False, True])
