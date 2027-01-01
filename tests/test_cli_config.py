@@ -5921,11 +5921,11 @@ class TestDoctor:
 
         result = _invoke_with_runtime(["doctor"], cfg, storage_path=tmp_path / "storage")
 
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
         assert requests == [("http://localhost:8008/_matrix/client/versions", {})]
         output = normalize_console_output(result.output)
         assert "Memory LLM (groq/m): could not validate API key (no key check for this provider)" in output
-        assert "Skipped due to AI policy: Memory embedder (gemini): no permitted destination" in output
+        assert "Unsupported memory.embedder.provider" in output
 
     def test_memory_openai_embedder_host_runs_embeddings_smoke_test(
         self,
