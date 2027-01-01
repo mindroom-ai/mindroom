@@ -86,11 +86,17 @@ class EchoExtraction(ScriptedModel):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Read the structured prompt and report one valid model reply."""
-        prompt = json.loads(request.messages[-1].get_content_string())
-        fact = prompt["new_messages"][-1]["content"]
-        self.turns.append(answer(json.dumps({"facts": [fact]})))
+        evidence = extraction_new_messages(request.messages[-1].get_content_string())
+        fact = ("\n" + evidence).rsplit("\nuser: ", maxsplit=1)[1].removesuffix("\n")
+        fact = re.sub(r"^@\S+?: ", "", fact, count=1)
+        self.turns.append(answer(json.dumps({"memory": [{"text": fact}]})))
         async for event in super().stream(request):
             yield event
+
+
+def extraction_new_messages(prompt: str) -> str:
+    """Read the new evidence section of a captured vector extraction request."""
+    return prompt.split("\n\n## New Messages\n", 1)[1].rsplit("\n\n## Observation Date\n", 1)[0]
 
 
 @asynccontextmanager

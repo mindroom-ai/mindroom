@@ -6,6 +6,8 @@ import asyncio
 import json
 import threading
 from contextlib import suppress
+from datetime import date
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import pytest
@@ -43,6 +45,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.history_helpers import _completed_run
 from tests.memory_test_support import (
     TestMemoryEmbedder,
+    extraction_new_messages,
     offline_vector_memory,
     pause_insert_facts,
     wire_openai_extraction,
@@ -133,21 +136,72 @@ async def test_pre_add_denial_does_not_embed_but_direct_crud_does_not_extract(co
 async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not(config: Config) -> None:
     """Keep valid no-op context separate from new evidence and do not commit a malformed reply."""
     paths = runtime_paths_for(config)
-    model = ScriptedModel([answer('{"facts":[]}'), answer('{"facts":[2]}'), answer('{"facts":["Launch is Thursday"]}')])
+    long_message = "é" * 301
+    model = ScriptedModel(
+        [
+            answer('{"memory":[{"text":"Autre sujet"},{"text":"Lancement à Paris"}]}'),
+            answer('{"memory":[]}'),
+            answer('{"memory":[{"text":"Do not save me"},2]}'),
+            answer('{"memory":[{"text":"Launch is Thursday"}]}'),
+        ],
+    )
     async with offline_vector_memory(model):
-        assert await add_agent_memory("Discuss the launch", "one", config, paths) is None
+        await add_agent_memory("Project notes", "one", config, paths)
+        assert await add_agent_memory(long_message, "one", config, paths) is None
+        assert (
+            extraction_new_messages(model.requests[-1].messages[-1].get_content_string()) == f"user: {long_message}\n"
+        )
         with pytest.raises(ValueError, match="invalid or incomplete facts"):
             await add_agent_memory("Malformed extraction", "one", config, paths)
-        assert await _agent_facts(config) == []
-        await add_agent_memory("It is Thursday", "one", config, paths)
-    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
-    assert prompt.pop("observation_date")
-    assert prompt == {
-        "stored_facts": [],
-        "earlier_messages": [{"role": "user", "content": "Discuss the launch"}],
-        "new_messages": [{"role": "user", "content": "It is Thursday"}],
+        assert {row["memory"] for row in await _agent_facts(config)} == {"Lancement à Paris", "Autre sujet"}
+        await add_agent_memory("Lancement à Paris", "one", config, paths)
+    prompt = model.requests[-1].messages[-1].get_content_string()
+    today = date.fromisoformat(prompt.split("\n## Observation Date\n")[1].splitlines()[0]).isoformat()
+    assert prompt == (
+        "## Summary\n\n\n## Last k Messages\n"
+        f"user: Project notes\nuser: {long_message[:300]}...\n\n\n"
+        "## Recently Extracted Memories\n[]\n\n## Existing Memories\n"
+        '[{"id": "0", "text": "Lancement à Paris"}, {"id": "1", "text": "Autre sujet"}]\n\n'
+        f"## New Messages\nuser: Lancement à Paris\n\n\n## Observation Date\n{today}\n\n"
+        f"## Current Date\n{today}\n\n# Output:"
+    )
+    assert {row["memory"] for row in await _agent_facts(config)} == {
+        "Launch is Thursday",
+        "Lancement à Paris",
+        "Autre sujet",
     }
-    assert [row["memory"] for row in await _agent_facts(config)] == ["Launch is Thursday"]
+
+
+@pytest.mark.asyncio
+async def test_extraction_attribution_is_per_record_and_does_not_grant_authority(config: Config) -> None:
+    """Persist descriptive attribution without interpreting IDs or links as edits or scope claims."""
+    paths = runtime_paths_for(config)
+    model = ScriptedModel([answer('{"memory":[{"text":"Existing fact"}]}')])
+    async with offline_vector_memory(model):
+        await add_agent_memory("Original input", "one", config, paths)
+        [original] = await _agent_facts(config)
+        records = [
+            {
+                "text": "A user fact",
+                "id": original["id"],
+                "attributed_to": "user",
+                "linked_memory_ids": [original["id"]],
+            },
+            {"text": "An assistant fact", "attributed_to": "assistant"},
+            {"text": "No attribution", "id": 7, "linked_memory_ids": "not an array", "user_id": "agent_three"},
+            {"text": "A user fact", "attributed_to": "assistant"},
+        ]
+        model.turns.append(answer(json.dumps({"memory": records})))
+        await add_agent_memory("More input", "one", config, paths, metadata={"source": "tool"})
+    facts = {row["memory"]: row for row in await _agent_facts(config)}
+    assert facts.pop("Existing fact") == original
+    assert {key: row["metadata"] for key, row in facts.items()} == {
+        "A user fact": {"agent": "one", "source": "tool", "attributed_to": "user"},
+        "An assistant fact": {"agent": "one", "source": "tool", "attributed_to": "assistant"},
+        "No attribution": {"agent": "one", "source": "tool"},
+    }
+    assert len({original["id"], *(row["id"] for row in facts.values())}) == 4
+    assert await _agent_facts(config, "three") == []
 
 
 @pytest.mark.asyncio
@@ -155,7 +209,7 @@ async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not
 async def test_direct_mutation_invalidates_recent_extraction_context(config: Config, operation: str) -> None:
     """An old manual input must not reach extraction for a subsequent, unrelated turn."""
     paths = runtime_paths_for(config)
-    model = ScriptedModel([answer('{"facts":["Launch is Friday"]}'), answer('{"facts":[]}')])
+    model = ScriptedModel([answer('{"memory":[{"text":"Launch is Friday"}]}'), answer('{"memory":[]}')])
     async with offline_vector_memory(model):
         await add_agent_memory("Remember the old Friday launch date.", "one", config, paths)
         [fact] = await _agent_facts(config)
@@ -165,9 +219,9 @@ async def test_direct_mutation_invalidates_recent_extraction_context(config: Con
             await delete_agent_memory(fact["id"], "one", config, paths)
         await store_conversation_memory("Prepare the checklist.", "one", "next-turn", config, paths)
 
-    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
-    assert prompt["earlier_messages"] == []
-    assert prompt["new_messages"] == [{"role": "user", "content": "Prepare the checklist."}]
+    prompt = model.requests[-1].messages[-1].get_content_string()
+    assert "## Last k Messages\n\n\n## Recently Extracted Memories" in prompt
+    assert extraction_new_messages(prompt) == "user: Prepare the checklist.\n"
 
 
 @pytest.mark.asyncio
@@ -177,7 +231,7 @@ async def test_completed_turn_extraction_receives_attributed_redacted_messages(c
     paths = runtime_paths_for(config)
     config.memory.embedder.provider = provider
     embedder = TestMemoryEmbedder()
-    model = ScriptedModel([answer('{"facts":[] }')])
+    model = ScriptedModel([answer('{"memory":[]}')])
     previous = make_visible_message(sender="@first:test.local", body="password: sample-only-key", event_id="$prev")
     async with offline_vector_memory(model, embedder=embedder):
         await store_conversation_memory(
@@ -192,11 +246,10 @@ async def test_completed_turn_extraction_receives_attributed_redacted_messages(c
     # The OpenAI embedder keeps its existing newline-to-space normalization.
     lookup = f"assistant: password: {REDACTED}\nuser: My project ships Friday.\n"
     assert embedder.calls == [("query", [lookup.replace("\n", " ") if provider == "openai" else lookup])]
-    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
-    assert prompt["new_messages"] == [
-        {"role": "assistant", "content": f"password: {REDACTED}", "speaker": "@first:test.local"},
-        {"role": "user", "content": "My project ships Friday.", "speaker": "@second:test.local"},
-    ]
+    prompt = model.requests[-1].messages[-1].get_content_string()
+    assert extraction_new_messages(prompt) == (
+        f"assistant: @first:test.local: password: {REDACTED}\nuser: @second:test.local: My project ships Friday.\n"
+    )
 
 
 @pytest.mark.asyncio
@@ -254,7 +307,7 @@ async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
             return await super().aembed(texts, purpose=purpose)
 
     model = ScriptedModel(
-        [answer('{"facts":["One fact worth storing"]}', usage(50, 20))],
+        [answer('{"memory":[{"text":"One fact worth storing"}]}', usage(50, 20))],
         identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
     )
     async with offline_vector_memory(model, embedder=Embedder()):
@@ -279,36 +332,67 @@ async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
 
 
 @pytest.mark.asyncio
+async def test_chat_extraction_sends_the_mem0_system_prompt(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The actual JSON-mode request carries the bundled instructions byte-for-byte."""
+    paths = runtime_paths_for(config)
+    config.memory.llm = _MemoryLLMConfig(provider="openai", config={"api_key": "test-key", "model": "gpt-6-luna"})
+    wire = Wire(
+        sse_response(
+            [
+                chat_chunk({"content": '{"memory":[]}'}),
+                chat_chunk({}, finish_reason="stop"),
+                chat_chunk(None),
+                "[DONE]",
+            ],
+        ),
+    )
+    wire_openai_extraction(monkeypatch, wire)
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_a, **_kw: TestMemoryEmbedder())
+    async with wire.client:
+        assert await add_agent_memory("A fact to consider", "one", config, paths) is None
+    body = wire.body()
+    assert body["response_format"] == {"type": "json_object"}
+    system, user = body["messages"]
+    assert system["role"] == "developer"  # OpenAI's wire role for the system message.
+    assert sha256(system["content"].encode()).hexdigest() == (
+        "ad19187a37813ef77ee156e714c0650e6ec749e0264bdc07d499bc9b24115155"
+    )
+    assert user["content"].endswith("# Output:")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "stop", "expected"),
     [
-        pytest.param('```json\n{"facts":["A fact"]}\n```', "stop", "A fact", id="json-fence"),
-        pytest.param('```\n{"facts":["A fact"]}\n```', "stop", "A fact", id="bare-fence"),
-        pytest.param('plan it</think>{"facts":["A fact"]}', "stop", "A fact", id="implicit-thinking"),
+        pytest.param('```json\n{"memory":[{"text":"A fact"}]}\n```', "stop", "A fact", id="json-fence"),
+        pytest.param('```\n{"memory":[{"text":"A fact"}]}\n```', "stop", "A fact", id="bare-fence"),
+        pytest.param('plan it</think>{"memory":[{"text":"A fact"}]}', "stop", "A fact", id="implicit-thinking"),
         pytest.param(
-            'plan it</think>```json\n{"facts":["A fact"]}\n```',
+            'plan it</think>```json\n{"memory":[{"text":"A fact"}]}\n```',
             "stop",
             "A fact",
             id="implicit-thinking-fence",
         ),
         pytest.param(
-            '{"facts":["Keep </think> literally"]}',
+            '{"memory":[{"text":"Keep </think> literally"}]}',
             "stop",
             "Keep </think> literally",
             id="literal-think-tag",
         ),
         pytest.param(
-            '```json\n{"facts":["Keep </think> literally"]}\n```',
+            '```json\n{"memory":[{"text":"Keep </think> literally"}]}\n```',
             "stop",
             "Keep </think> literally",
             id="fenced-literal-think-tag",
         ),
-        pytest.param('plan it</think>{"facts":[]} {"facts":[]}', "stop", None, id="thinking-mixed-objects"),
-        pytest.param('{"facts":["A fact"],"error":"incomplete"}', "stop", None, id="extra-field"),
-        pytest.param('{"facts":"incomplete"} {"facts":["A fact"]}', "stop", None, id="mixed-objects"),
-        pytest.param('Here are the facts:\n```json\n{"facts":["A fact"]}\n```', "stop", None, id="prose"),
-        pytest.param('```\n{"facts":[]}\n```\n```\n{"facts":[]}\n```', "stop", None, id="multiple-fences"),
-        pytest.param('```json\n{"facts":["A fact"]}\n```', "length", None, id="truncated"),
+        pytest.param('plan it</think>{"memory":[]} {"memory":[]}', "stop", None, id="thinking-mixed-objects"),
+        pytest.param('{"memory":[{"text":"A fact"}],"error":"incomplete"}', "stop", None, id="extra-field"),
+        pytest.param('{"memory":[{"text":"   "}]}', "stop", None, id="blank-text"),
+        pytest.param('{"memory":"incomplete"} {"memory":[{"text":"A fact"}]}', "stop", None, id="mixed-objects"),
+        pytest.param('Here are the facts:\n```json\n{"memory":[{"text":"A fact"}]}\n```', "stop", None, id="prose"),
+        pytest.param('```\n{"memory":[]}\n```\n```\n{"memory":[]}\n```', "stop", None, id="multiple-fences"),
+        pytest.param('```json\n{"memory":[{"text":"A fact"}]}\n```', "length", None, id="truncated"),
+        pytest.param('{"memory":[{"text":"A fact"},', "stop", None, id="partial-json"),
         pytest.param("", "length", None, id="empty-truncation"),
     ],
 )
@@ -361,7 +445,7 @@ async def test_cancelled_model_never_admits_a_late_write(config: Config) -> None
         with suppress(asyncio.CancelledError):
             await release.wait()
 
-    model = ScriptedModel([[Await(paused), *answer('{"facts":["Never write this"]}')]])
+    model = ScriptedModel([[Await(paused), *answer('{"memory":[{"text":"Never write this"}]}')]])
     async with offline_vector_memory(model):
         task = asyncio.create_task(add_agent_memory("Pending", "one", config, paths))
         async with asyncio.timeout(5):
@@ -403,7 +487,7 @@ async def test_concurrent_adds_of_the_same_fact_deduplicate_at_commit(config: Co
     async def both_extracting() -> None:
         await barrier.wait()
 
-    turn = [Await(both_extracting), *answer('{"facts":["One durable fact"]}')]
+    turn = [Await(both_extracting), *answer('{"memory":[{"text":"One durable fact"}]}')]
     async with offline_vector_memory(ScriptedModel([turn, turn])), asyncio.timeout(5):
         first, second = await asyncio.gather(
             add_agent_memory("First note", "one", config, paths),

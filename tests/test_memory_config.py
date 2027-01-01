@@ -698,7 +698,7 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
     wire = Wire(
         sse_response(
             [
-                chat_chunk({"content": '{"facts":["A saved fact"]}'}),
+                chat_chunk({"content": '{"memory":[{"text":"A saved fact"}]}'}),
                 chat_chunk({}, finish_reason="stop"),
                 chat_chunk(None),
                 "[DONE]",
@@ -711,7 +711,7 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
         provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
     ):
         extracted = await complete_prompt_with_failed_usage(model, "A saved fact", schema=_ExtractedFacts)
-    assert extracted.content == _ExtractedFacts(facts=["A saved fact"])
+    assert extracted.content == _ExtractedFacts.model_validate({"memory": [{"text": "A saved fact"}]})
     assert extracted.usage.metrics.tokens.total_tokens == 49
     [request] = wire.requests
     assert str(request.url) == f"{endpoint}/chat/completions"
@@ -746,7 +746,7 @@ async def test_extraction_retries_transient_dispatches_and_accounts_only_for_act
         ),
         sse_response(
             [
-                chat_chunk({"content": '{"facts":["A fact"]}'}),
+                chat_chunk({"content": '{"memory":[{"text":"A fact"}]}'}),
                 chat_chunk({}, finish_reason="stop"),
                 chat_chunk(None),
                 "[DONE]",
@@ -767,7 +767,7 @@ async def test_extraction_retries_transient_dispatches_and_accounts_only_for_act
                 schema=_ExtractedFacts,
                 on_failed_usage=billed.append,
             )
-            assert result.content == _ExtractedFacts(facts=["A fact"])
+            assert result.content == _ExtractedFacts.model_validate({"memory": [{"text": "A fact"}]})
             return result.usage
 
         with capture_logs() as logs:
@@ -987,7 +987,11 @@ async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_clien
                     "model": MEMORY_OLLAMA_LLM,
                     "done": True,
                     "done_reason": "stop",
-                    "message": {"role": "assistant", "content": '{"facts":["The launch is Friday."]}'},
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"memory":[{"text":"The launch is Friday.","id":"0","attributed_to":"user",'
+                        '"linked_memory_ids":[]}]}',
+                    },
                     "prompt_eval_count": 14,
                     "eval_count": 8,
                 },
@@ -1007,12 +1011,15 @@ async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_clien
         provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
     ):
         extracted = await complete_prompt_with_failed_usage(model, "Friday launch", schema=_ExtractedFacts)
-    assert extracted.content == _ExtractedFacts(facts=["The launch is Friday."])
+    item = {"text": "The launch is Friday.", "id": "0", "attributed_to": "user", "linked_memory_ids": []}
+    assert extracted.content == _ExtractedFacts.model_validate({"memory": [item]})
     assert extracted.usage.metrics.tokens.total_tokens == 22
     [request] = wire.requests
     assert str(request.url) == f"{_SAVED_OLLAMA}/api/chat"
     assert request.headers.get("Authorization") == ("Bearer test-ollama-key" if exported else None)
-    assert wire.body()["format"] == _ExtractedFacts.model_json_schema()
+    item_schema = wire.body()["format"]["$defs"]["_ExtractedFact"]
+    assert set(item_schema["properties"]) == set(item)
+    assert item_schema["required"] == ["text"]
     assert wire.body()["model"] == MEMORY_OLLAMA_LLM
     assert wire.body()["options"] == {"temperature": 0.1, "top_p": 1, "num_predict": 2000}
     [opened] = clients

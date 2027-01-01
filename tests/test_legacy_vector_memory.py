@@ -96,7 +96,7 @@ async def test_import_rejects_a_width_conflict_with_another_scope(tmp_path: Path
     first = VectorStore(path, collection, ("team_one+two",))
     second = VectorStore(path, collection, ("team_three+two",))
     vector = encode_vector([2.0, -0.25])
-    first.add({"Native fact.": vector}, {}, [])
+    first.add({"Native fact.": (vector, {})}, [])
     _seed(root, collection, "team_three+two", "incompatible", dimensions=3)
 
     with pytest.raises(StorageFormatError, match="the source was retained"):
@@ -153,8 +153,7 @@ async def test_pre_v2_private_workspace_cannot_supply_native_vector_state(tmp_pa
     workspace_db = vector_memory_path(old_root)
     workspace = workspace_db.parent
     VectorStore(workspace_db, _RELEASED_SMALL, ("agent_mine",)).add(
-        {"Workspace content, not memory": encode_vector([2.0, -0.25])},
-        {},
+        {"Workspace content, not memory": (encode_vector([2.0, -0.25]), {})},
         [],
     )
     with closing(sqlite3.connect(workspace_db)) as db:

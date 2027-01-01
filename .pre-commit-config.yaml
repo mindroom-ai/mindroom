@@ -8,9 +8,11 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
+        # This package asset preserves the exact upstream Mem0 prompt bytes.
+        exclude: ^src/mindroom/memory/_mem0_2_2_1_extraction\.txt$
       - id: end-of-file-fixer
         # Next.js uses a metadata image's .alt.txt file verbatim as its alt text, so it must not end in a newline.
-        exclude: ^skills/mindroom-docs/references/|\.alt\.txt$
+        exclude: ^skills/mindroom-docs/references/|\.alt\.txt$|^src/mindroom/memory/_mem0_2_2_1_extraction\.txt$
       - id: check-docstring-first
       - id: check-yaml
         exclude: (cluster/k8s/.*/templates/.*\.yaml$|cluster/k8s/.*\.yaml$|cluster/k8s/.*/templates/.*\.yaml$|cluster/k8s/.*\.yaml$)

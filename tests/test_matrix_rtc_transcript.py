@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import json
 import os
 import time
 from datetime import timedelta
@@ -31,7 +30,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.memory_plugin_support import memory_provider, memory_turn
-from tests.memory_test_support import TestMemoryEmbedder
+from tests.memory_test_support import TestMemoryEmbedder, extraction_new_messages
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -359,7 +358,7 @@ async def test_finalize_extracts_redacted_voice_facts_with_live_policy(
     paths = test_runtime_paths(tmp_path)
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "the password=hunter2 and the launch is Friday", time.time())
-    model = ScriptedModel([answer('{"facts":["The caller said the launch is Friday."]}')])
+    model = ScriptedModel([answer('{"memory":[{"text":"The caller said the launch is Friday."}]}')])
 
     class Embedder(TestMemoryEmbedder):
         async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
@@ -376,10 +375,9 @@ async def test_finalize_extracts_redacted_voice_facts_with_live_policy(
         assert await list_all_agent_memories(AGENT, config, paths) == []
     else:
         [request] = model.requests
-        payload = json.loads(request.messages[-1].get_content_string())
-        [message] = payload["new_messages"]
-        assert "hunter2" not in message["content"]
-        assert "**user**: the password=" in message["content"]
+        evidence = extraction_new_messages(request.messages[-1].get_content_string())
+        assert "hunter2" not in evidence
+        assert "**user**: the password=" in evidence
         [fact] = await list_all_agent_memories(AGENT, config, paths)
         assert fact["memory"] == "The caller said the launch is Friday."
         assert fact["metadata"]["source"] == "matrix_rtc_call"

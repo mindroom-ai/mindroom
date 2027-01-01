@@ -380,7 +380,10 @@ async def test_vector_extraction_calls_are_complete_request_rows(tmp_path: Path)
     session = _session("session", runs=[run])
     config, paths, _storage, _scope, _context = _forced_compaction_context(tmp_path, session=session)
     model = ScriptedModel(
-        [answer('{"facts":["One fact"]}', owned_usage(120, 30)), answer('{"facts":[]}', owned_usage(120, 30))],
+        [
+            answer('{"memory":[{"text":"One fact"}]}', owned_usage(120, 30)),
+            answer('{"memory":[]}', owned_usage(120, 30)),
+        ],
         identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
     )
     owner = HelperUsageOwner(

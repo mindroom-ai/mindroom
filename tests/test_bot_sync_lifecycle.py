@@ -408,7 +408,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         """The real completed-turn handoff and bot stop cannot leave a blocked SQLite writer behind."""
         config, paths = bot._runtime_view.config, bot._runtime_view.runtime_paths
         queue, path = self._completed_vector_save(bot)
-        vector_store.VectorStore(path, vector_collection_name(config), ("agent_general",)).add({}, {}, [])
+        vector_store.VectorStore(path, vector_collection_name(config), ("agent_general",)).add({}, [])
         entered = threading.Event()
         original = vector_store.open_vector_memory
 
@@ -420,7 +420,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 yield db
 
         monkeypatch.setattr(vector_store, "open_vector_memory", observe_write)
-        model = ScriptedModel([answer('{"facts":["The launch is Friday."]}', usage(50, 20))])
+        model = ScriptedModel([answer('{"memory":[{"text":"The launch is Friday."}]}', usage(50, 20))])
         async with offline_vector_memory(model):
             try:
                 with closing(sqlite3.connect(path)) as lock:

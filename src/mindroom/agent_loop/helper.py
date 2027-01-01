@@ -142,12 +142,16 @@ async def complete_prompt_with_failed_usage[T: BaseModel](
     run_id: str | None = None,
     on_failed_usage: Callable[[HelperUsage], None] | None = None,
     repair_json: bool = True,
+    system_prompt: str | None = None,
 ) -> HelperResult[T]:
     """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure.
 
     Disable ``repair_json`` to validate one JSON answer, optionally fenced, without repairing or merging objects.
+    Supply ``system_prompt`` to replace the composed system message verbatim, without appending JSON instructions.
     """
-    system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
+    system = system_prompt
+    if system is None:
+        system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
     usage_id = run_id or str(uuid4())
     provider_calls: list[ProviderCall] = []

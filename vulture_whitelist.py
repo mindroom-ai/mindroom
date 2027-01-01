@@ -128,6 +128,7 @@ fallback_from  # terminal run telemetry plugin-facing field (src/mindroom/run_te
 tool_error_count  # terminal run telemetry plugin-facing field (src/mindroom/run_telemetry.py)
 _.revise  # contact:before_send context method plugin hooks call (src/mindroom/hooks/context.py)
 _.expose  # MemoryCallContext helper called by memory backend plugins (src/mindroom/memory/contracts.py)
+linked_memory_ids  # Extraction schema field, never acted on (src/mindroom/memory/_vector_backend.py)
 start_new_session  # unused variable (src/mindroom/knowledge/refresh_runner.py)
 _resolve_agent_knowledge_access  # Synchronous resolver exercised by knowledge-manager and parity tests (src/mindroom/knowledge/utils.py)
 _.text_factory  # sqlite text decoding with replacement characters (src/mindroom/session_storage/legacy_agno3_conversion.py)

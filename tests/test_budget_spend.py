@@ -607,7 +607,7 @@ async def test_anthropic_memory_extraction_charges_and_exports_one_request(tmp_p
             tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
-    steps = answer('{"facts":["Settled memory"]}', usage(120_000, 0))
+    steps = answer('{"memory":[{"text":"Settled memory"}]}', usage(120_000, 0))
     final = steps[-1]
     assert isinstance(final, TurnCompleted)
     final.message.created_at = NOW.timestamp()

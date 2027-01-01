@@ -1291,7 +1291,7 @@ async def test_headless_gateway_headers_do_not_reach_memory_extraction(
     def respond(request: httpx2.Request) -> httpx.Response:
         if request.url.host == "extraction.example":
             route = "chat" if provider == "openai" else "anthropic"
-            return _wire_reply(route, '{"facts":["The launch is Friday."]}', 2)
+            return _wire_reply(route, '{"memory":[{"text":"The launch is Friday."}]}', 2)
         if len(wire.requests) == 1:
             return _wire_reply("chat", ("memory", {"action": "add", "content": "The launch is Friday."}), 1)
         return _wire_reply("chat", "done", 3)

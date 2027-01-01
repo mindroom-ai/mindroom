@@ -11,10 +11,13 @@ Keep the existing embedding and extraction destinations, private execution ident
 
 The async add path used in `mem0ai` 2.2.1 is additive, not an LLM-driven update or delete pass.
 It uses up to ten recent messages and the ten nearest existing facts in the write scope, then asks the extraction model once for new facts.
+Use the licensed Mem0 2.2.1 extraction instructions and examples verbatim: a short rewrite would cost fewer input tokens but change what the model is asked to remember.
+The configured provider still controls output limits and reasoning.
+Keep speaker labels in the rendered evidence, but treat model-supplied IDs and links as non-authoritative and retain attribution only as descriptive metadata.
 Retain the useful recent context even when a turn produced no fact, not a second permanent transcript or a log of deleted facts.
 Separate established context from evidence in the new messages, preserve speaker attribution and dates, and skip repeats without suppressing new events about a familiar subject.
 Manual additions and redacted call transcripts also use extraction, while explicit edits replace one record by ID without consulting the extraction model.
-Do not report a successful write on malformed output or failed persistence.
+Unlike the upstream salvage path, do not accept partial or repaired JSON, or report a successful write on malformed output or failed persistence.
 
 A search embeds its query once and ranks only visible records across the agent and its configured teams.
 Retain the old semantic score `1 / (1 + squared_l2_distance)` and accept squared distances up to 1.8, not a cosine cutoff on unnormalized vectors.

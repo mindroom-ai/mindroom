@@ -94,7 +94,7 @@ class _TableEmbedder:
 
 
 def _claude_reply(*, facts: list[str], thinking_first: bool) -> httpx.Response:
-    text_block = {"type": "text", "text": json.dumps({"facts": facts})}
+    text_block = {"type": "text", "text": json.dumps({"memory": [{"text": fact} for fact in facts]})}
     thinking_block = {"type": "thinking", "thinking": "Listing the facts worth keeping.", "signature": "sig"}
     blocks = [thinking_block, text_block] if thinking_first else [text_block]
     message = claude_message(blocks, usage={"input_tokens": 50, "output_tokens": 20})
@@ -312,7 +312,12 @@ async def test_claude_reply_that_starts_with_thinking_stores_its_extracted_memor
     [request] = extraction_wire.requests
     assert str(request.url).startswith("https://claude.example.test/v1/messages")
     assert request.headers["X-Api-Key"] == "sk-ant-test"
-    assert not {"temperature", "top_p", "top_k"} & extraction_wire.body().keys()
+    body = extraction_wire.body()
+    assert not {"temperature", "top_p", "top_k"} & body.keys()
+    assert body["max_tokens"] == 2000
+    item = body["output_config"]["format"]["schema"]["$defs"]["_ExtractedFact"]
+    assert set(item["properties"]) == {"text", "id", "attributed_to", "linked_memory_ids"}
+    assert item["required"] == ["text"]
 
 
 @pytest.mark.asyncio
@@ -394,11 +399,11 @@ def test_team_collection_rejects_different_width_in_a_new_scope(tmp_path: Path) 
     visible = vector_store.VectorStore(path, "active", (first, second))
     vector = vector_store.encode_vector([1, 0])
     wrong_width = vector_store.encode_vector([1, 0, 0])
-    original.add({"Original fact": vector}, {}, [])
+    original.add({"Original fact": (vector, {})}, [])
 
     assert empty.search(wrong_width, 5) == []  # A read may not inspect the other team's records.
     with pytest.raises(EmbedderRequestError, match="dimensions do not match"):
-        empty.add({"Incompatible fact": wrong_width}, {}, [])
+        empty.add({"Incompatible fact": (wrong_width, {})}, [])
 
     assert empty.list_all(5) == []
     assert [row["memory"] for row in visible.search(vector, 5)] == ["Original fact"]
@@ -416,7 +421,7 @@ def test_direct_team_mutation_clears_only_the_affected_scope_and_collection(tmp_
     vector = vector_store.encode_vector([1, 0])
     recent = [{"role": "user", "content": "Original facts"}]
     for store in (unrelated, target, inactive):
-        store.add({"Original fact": vector}, {}, recent)
+        store.add({"Original fact": (vector, {})}, recent)
     [fact] = target.list_all(5)
     if operation == "update":
         assert visible.update(fact["id"], "Corrected fact", vector)

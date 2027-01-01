@@ -292,7 +292,7 @@ async def _knowledge_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
 async def _memory_extraction(tmp_path: Path, *, owned: bool) -> Path:
     config, paths, owner, _context = _conversation(tmp_path)
     model = ScriptedModel(
-        [answer('{"facts":["Vector fact"]}', usage(120, 30))],
+        [answer('{"memory":[{"text":"Vector fact"}]}', usage(120, 30))],
         identity=ModelIdentity(id="gpt-6-luna", provider="OpenAI"),
     )
     identity = ToolExecutionIdentity(

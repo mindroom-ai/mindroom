@@ -265,8 +265,7 @@ class VectorStore:
 
     def add(
         self,
-        facts: dict[str, bytes],
-        metadata: dict[str, Any],
+        facts: dict[str, tuple[bytes, dict[str, Any]]],
         messages: list[dict[str, str]],
     ) -> int:
         """Deduplicate at commit, preserving the current recent window even across concurrent writers."""
@@ -275,7 +274,7 @@ class VectorStore:
             assert db is not None
             now = _now()
             new = []
-            for text, vector in facts.items():
+            for text, (vector, metadata) in facts.items():
                 if db.execute(
                     f"SELECT 1 FROM facts WHERE {self._where} AND text = ?",  # noqa: S608
                     (*self._params, text),
