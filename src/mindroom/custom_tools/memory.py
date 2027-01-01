@@ -75,9 +75,11 @@ def _with_matches(message: str, results: Sequence[MemoryResult]) -> str:
 def _embedder_credential_advice(config: Config) -> str:
     """Describe the active credential binding without recommending a fallback that cannot win."""
     if config.memory.embedder.provider == "ollama":
+        # Vector memory reads the process environment only; file memory also reads the .env beside config.yaml.
+        # Recommend the credential source both read.
         return (
             "Repair the embedder credential: the Ollama embedder sends only OLLAMA_API_KEY, "
-            "so set it in .env beside config.yaml or in the MindRoom process environment, then restart MindRoom."
+            "so set it in the environment of the MindRoom process and restart MindRoom."
         )
     if config.memory.embedder.provider == "vertex_ai":
         return (

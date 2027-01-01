@@ -193,7 +193,8 @@ Use `credentials_service` when the embedding endpoint needs a different key than
 With no key at all, keyless local OpenAI-compatible endpoints still work, while a keyed endpoint fails with an authentication error.
 
 An Ollama server that requires a key gets `OLLAMA_API_KEY`.
-MindRoom reads it from the process environment, then the `.env` beside `config.yaml`.
+For knowledge bases, the knowledge graph, and semantic file-memory search, MindRoom reads it from the process environment, then the `.env` beside `config.yaml`.
+Vector memory reads the key only from the MindRoom process environment, both for its Ollama embedder and for an Ollama extraction model.
 When the embedder rejects its credential, semantic memory search reports the cause in `memory` tool output and in the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
 
 ### Memory LLM
