@@ -313,15 +313,16 @@ def _context_message_from_visible_message(
             render_msg_tag(sender=response_sender_id, body=f"{speaker_label}: {body}", event_id=event_id),
         )
     sender = speaker_label or ""
+    sent_by_you = own or (handoff_requester is not None and sender == response_sender_id)
     content = render_msg_tag(
         sender=sender,
         body=body,
         event_id=event_id,
         display_name=member_display_names.get(sender),
-        sent_by_you=own or (handoff_requester is not None and sender == response_sender_id),
+        sent_by_you=sent_by_you,
         requester_id=handoff_requester,
     )
-    if own:
+    if sent_by_you:
         # The agent's own message is a thread message marked as sent by it, never an assistant turn: providers merge
         # that into the answer before it, and the model then ends its answers with what it sent.
         return own_thread_message(content, media_msgtype=media_msgtype)

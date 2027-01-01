@@ -1478,6 +1478,11 @@ async def test_an_agent_turn_names_real_author_of_forged_relay_metadata(
         render_msg_tag(sender=internal_user_id, body="Sign-in account's words", event_id="$claimed"),
         render_msg_tag(sender="@alice:localhost", body="Legacy relay", event_id="$legacy"),
     ]
+    assert [
+        (index, message.role, text)
+        for index, message in enumerate(prepared.turn.context)
+        if (text := _own_thread_message_text(message)) is not None
+    ] == [(4, "user", "Check the library hours")]
 
 
 @pytest.mark.asyncio
