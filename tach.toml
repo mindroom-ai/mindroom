@@ -65,6 +65,7 @@ depends_on = ["mindroom.runtime_env_policy"]
 path = "mindroom.embeddings.factory"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.embeddings.errors",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.ollama_embedder",
     "mindroom.embeddings.openai_embedder",
