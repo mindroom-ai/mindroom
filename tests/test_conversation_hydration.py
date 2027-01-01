@@ -2067,6 +2067,187 @@ class DirectRelationsOnly(FakeClient):
 
 
 @dataclass
+class ConcurrentDirectRelations(DirectRelationsOnly):
+    """Record which fallback reads are live and let a test release them out of order."""
+
+    before_lookup: Callable[[str], Awaitable[None]] | None = None
+    started: list[str] = field(default_factory=list)
+    finished: list[str] = field(default_factory=list)
+    active: int = 0
+    peak: int = 0
+
+    async def room_get_event_relations(
+        self,
+        *,
+        room_id: str,
+        event_id: str,
+        rel_type: RelationshipType | None = None,
+        direction: nio.MessageDirection = nio.MessageDirection.back,
+        recurse: bool = False,
+        minimum_recursion_depth: int | None = None,
+    ) -> AsyncIterator[nio.Event]:
+        """Pause direct reply lookups without changing the recursive walk or depth probe."""
+        lookup = rel_type is not None and event_id != "$root"
+        if lookup:
+            self.started.append(event_id)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if lookup and self.before_lookup is not None:
+                await self.before_lookup(event_id)
+            async for event in super().room_get_event_relations(
+                room_id=room_id,
+                event_id=event_id,
+                rel_type=rel_type,
+                direction=direction,
+                recurse=recurse,
+                minimum_recursion_depth=minimum_recursion_depth,
+            ):
+                yield event
+        finally:
+            if lookup:
+                # Closing a transport may itself await I/O.
+                await asyncio.sleep(0)
+                self.active -= 1
+                self.finished.append(event_id)
+
+
+def concurrent_reply_edits(
+    count: int,
+    before_lookup: Callable[[str], Awaitable[None]] | None = None,
+) -> ConcurrentDirectRelations:
+    """Serve reply edits only from the direct fallback lookups."""
+    return ConcurrentDirectRelations(
+        before_lookup=before_lookup,
+        events={"$root": raw("$root", "the question")},
+        relations={
+            "$root": [raw(f"$reply{i}", f"reply {i}", ts=2_000 + i, thread_id="$root") for i in range(count)],
+            **{
+                f"$reply{i}": [raw(f"$edit{i}", f"edited {i}", ts=3_000 + i, replaces=f"$reply{i}")]
+                for i in range(count)
+            },
+        },
+    )
+
+
+class TestConcurrentReplyEditFallback:
+    """A shallower recursive walk still fetches and installs just the chosen edits."""
+
+    @pytest.mark.parametrize(("max_requests", "unreadable"), [(7, False), (9, False), (9, True)])
+    async def test_out_of_order_lookups_respect_priority_and_bounds(
+        self,
+        alice: PrincipalStore,
+        max_requests: int,
+        unreadable: bool,
+    ) -> None:
+        """An unfinished reply and explicitly requested edits come before the ordinary fallback."""
+        sixth_started = asyncio.Event()
+
+        async def before_lookup(event_id: str) -> None:
+            if event_id == "$reply0":
+                await sixth_started.wait()
+            elif event_id == "$reply5":
+                sixth_started.set()
+
+        client = concurrent_reply_edits(9, before_lookup)
+        client.relations["$root"][0] = stream_raw(
+            "$reply0",
+            "Thinking...",
+            STREAM_STATUS_PENDING,
+            ts=2_000,
+            thread_id="$root",
+        )
+        client.relations["$reply0"] = [completed_ending("$edit0", target="$reply0", ts=3_000)]
+        if unreadable:
+            client.relations["$reply5"] = [
+                encrypted("$hidden", ts=3_100, relates_to={"rel_type": "m.replace", "event_id": "$reply5"}),
+            ]
+
+        async with asyncio.timeout(3):
+            complete = await hydrator(alice, client, max_requests=max_requests).rewalk(
+                room_id=ROOM,
+                thread_id="$root",
+                edits_of={"$reply1"},
+                unreadable_is_missing=True,
+            )
+
+        chosen = [0, 1, 8, 7, 6, 5, 4, 3, 2][:max_requests]
+        assert client.started == [f"$reply{i}" for i in chosen]
+        assert client.finished[0] != client.started[0]
+        assert client.peak == 6
+        assert client.relation_calls == max_requests + 2  # The recursive walk and its depth probe.
+        assert await revisions(alice, "$root") == [
+            "$root",
+            *[f"$edit{i}" if i in chosen and not (unreadable and i == 5) else f"$reply{i}" for i in range(9)],
+        ]
+        assert complete is (max_requests == 9 and not unreadable)
+        assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root") is complete
+
+    async def test_strict_export_counts_unreadable_edits_across_batches(self, alice: PrincipalStore) -> None:
+        """Export refuses unreadable edits and counts each session only once across batches."""
+        client = concurrent_reply_edits(8)
+        for index, session in ((7, "shared"), (6, "other"), (1, "shared")):
+            reply = f"$reply{index}"
+            edit = encrypted(f"$hidden{index}", relates_to={"rel_type": "m.replace", "event_id": reply})
+            edit["content"]["session_id"] = f"private-session-{session}"
+            client.relations[reply] = [edit]
+
+        with pytest.raises(ConversationReadError, match="unreadable events remain") as failure:
+            await hydrator(alice, client, **EXPORT_CALLER).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        diagnostic = str(failure.value)
+        assert "encrypted_events=3, encrypted_sessions=2, invalid_events=0" in diagnostic
+        assert "private-session-" not in diagnostic
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+    @pytest.mark.parametrize("cancel", [False, True], ids=["transport-failure", "parent-cancellation"])
+    async def test_aborted_lookup_drains_siblings_and_installs_nothing(
+        self,
+        alice: PrincipalStore,
+        cancel: bool,
+    ) -> None:
+        """A completed edit does not justify installing anything from an aborted batch."""
+        abort_ready = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def before_lookup(event_id: str) -> None:
+            if event_id == "$reply8":
+                return
+            if event_id == "$reply7":
+                if not cancel:
+                    await abort_ready.wait()
+                    raise aiohttp.ClientPayloadError
+                abort_ready.set()
+            if event_id == "$reply6" and not cancel:
+                # The later failure is ready before the first lookup fails.
+                abort_ready.set()
+                raise aiohttp.ClientConnectionError
+            await blocked.wait()
+
+        client = concurrent_reply_edits(9, before_lookup)
+        reader = conversation_reader(alice, client)
+        async with asyncio.timeout(3):
+            if cancel:
+                read = asyncio.create_task(refetched_thread_history(reader, ROOM, "$root", unreadable_is_missing=True))
+                try:
+                    await abort_ready.wait()
+                finally:
+                    read.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await read
+            else:
+                diagnostic = "could not be read from the homeserver: ClientPayloadError"
+                with pytest.raises(ConversationReadError, match=diagnostic):
+                    await refetched_thread_history(reader, ROOM, "$root", unreadable_is_missing=True)
+
+        assert client.active == 0
+        assert client.finished[0] == "$reply8"
+        assert sorted(client.started) == sorted(client.finished) == [f"$reply{i}" for i in range(3, 9)]
+        assert await bodies(alice, "$root") == []
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+
+@dataclass
 class DeepestEventDepthPages(FakeClient):
     """A homeserver that reports each recursive page's depth as the depth of its deepest event.
 
