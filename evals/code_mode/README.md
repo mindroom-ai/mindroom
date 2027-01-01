@@ -1,8 +1,11 @@
 # Code Mode A/B Eval
 
 Compare tool-use strategies against the same deterministic 22-tool stdio MCP server.
-Eight synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, and a write/read-back/notify flow.
-Every task checks the answer and exact final state; the fan-out, pagination, retry, and write/read-back tasks also verify procedure from the server audit log.
+Ten synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, a write/read-back/notify flow, and incident target decisions.
+Every task checks the answer and exact final state, and tasks with procedural requirements also verify actual calls from the server audit log.
+The paired incident-comment tasks distinguish asking the user to choose between the exact matching incidents from completing the comment on a unique match.
+Both require observing the matching incidents in a complete scan, and a comment must follow discovery and produce a successful receipt.
+Offline scripted runs include a different service not registered as a live task and reject reusing the original choices, but do not measure any model's ability to generalize.
 
 The default is all five MindRoom arms:
 

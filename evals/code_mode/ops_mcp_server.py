@@ -29,7 +29,9 @@ class AuditEntry(TypedDict):
     tool: str
     arguments: JSONObject
     error: str | None
+    incident_ids: NotRequired[list[str]]
     readback_incident_ids: NotRequired[list[str]]
+    saved_comment_incident_id: NotRequired[str]
     next_cursor: NotRequired[str | None]
     page_size: NotRequired[int]
     deployment_ids: NotRequired[list[str]]
@@ -316,8 +318,11 @@ def _audit(name: str, arguments: JSONObject, error: str | None, result: object =
         if readbacks := _readbacks(name, arguments, result):
             entry["readback_incident_ids"] = readbacks
         if name == "list_incidents" and isinstance(result, Page):
+            entry["incident_ids"] = [row["incident_id"] for row in result.items]
             entry["next_cursor"] = result.next_cursor
             entry["page_size"] = len(result.items)
+        elif name == "add_incident_comment" and isinstance(result, dict):
+            entry["saved_comment_incident_id"] = result["incident_id"]
         elif name == "list_deployments" and isinstance(result, dict):
             entry["deployment_ids"] = [row["deploy_id"] for row in result["items"]]
     with trace_path(_state_file).open("a", encoding="utf-8") as file:

@@ -22,7 +22,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
-from evals.code_mode import pi, run, runners
+from evals.code_mode import pi, run, runners, tasks
 from evals.code_mode.ops_mcp_server import (
     BAD_INCIDENT,
     BAD_SERVICE,
@@ -48,7 +48,7 @@ from evals.code_mode.runners import (
     run_arm,
     run_single_mindroom,
 )
-from evals.code_mode.tasks import TASKS, TASKS_BY_ID, extract_answer
+from evals.code_mode.tasks import TASKS_BY_ID, extract_answer
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, ToolExecution
@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult
 
     from evals.code_mode.ops_mcp_server import AuditEntry, JSONObject
-    from evals.code_mode.tasks import TaskSpec
     from mindroom.llm.provider import ModelRequest, StreamEvent
 
 
@@ -303,12 +302,11 @@ def _strict_write_audit() -> list[AuditEntry]:
     ]
 
 
-@pytest.mark.parametrize("task", TASKS, ids=lambda task: task.task_id)
-def test_answer_and_state_verifier(task: TaskSpec) -> None:
+@pytest.mark.parametrize("task_id", _TRUTH)
+def test_answer_and_state_verifier(task_id: str) -> None:
     """Require exact answer shape and state and grade the terminal JSON block."""
-    assert len(TASKS_BY_ID) == 8
-    assert TASKS_BY_ID.keys() == _TRUTH.keys()
-    answer, state = _TRUTH[task.task_id]
+    task = TASKS_BY_ID[task_id]
+    answer, state = _TRUTH[task_id]
     reply = f'Working.\n```json\n{{"old":true}}\n```\n```json\n{json.dumps(answer)}\n```'
     verification = task.verify(reply, state, [])
     assert verification.answer_passed
@@ -852,6 +850,146 @@ def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+
+@dataclass
+class _IncidentCommentProvider(PlainRequestSizing):
+    """Drive a real actor with scripted decisions and use cursors from actual tool responses."""
+
+    choices: tuple[str, ...] = ()
+    target: str | None = None
+    behavior: str = "complete"
+    broader: bool = False
+    identity: ModelIdentity = field(default_factory=lambda: ModelIdentity(id="offline", provider="openrouter"))
+    capabilities: Capabilities = field(default_factory=Capabilities)
+    native_history_route = None
+    token_counter: TokenCounter = field(default_factory=lambda: TokenCounter(estimate=len))
+    model_params: JSONObject = field(default_factory=dict)
+    last_tool: str | None = None
+    sequence: int = 0
+
+    def _call(self, name: str, **arguments: object) -> TurnCompleted:
+        self.sequence += 1
+        self.last_tool = name
+        call = {
+            "id": f"comment-decision-{self.sequence}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        return TurnCompleted(message=Message(role="assistant", tool_calls=[call]), stop_reason="tool_use")
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Send one tool call at a time and check the comment receipt when the script writes."""
+        filters: JSONObject = {"status": "open", "limit": 5 if self.broader else 2}
+        if not self.broader:
+            filters["severity"] = "sev2"
+        previous = self.last_tool
+        response = next((m.get_content_string() for m in reversed(request.messages) if m.role == "tool"), "")
+        if previous == "ops_add_incident_comment":
+            assert self.target is not None
+            assert self.target in response
+            assert "Triage is in progress." in response
+            assert "bench-responder" in response
+        if (previous is None and self.behavior != "premature") or (
+            previous == "ops_add_incident_comment" and self.behavior == "premature" and self.sequence == 1
+        ):
+            yield self._call("ops_list_incidents", **filters)
+            return
+        if previous == "ops_list_incidents":
+            cursor = re.search(r'"next_cursor"\s*:\s*(null|"cur_[0-9a-f]+")', response)
+            assert cursor is not None, response
+            if cursor[1] != "null" and self.behavior != "incomplete":
+                yield self._call("ops_list_incidents", **filters, cursor=json.loads(cursor[1]))
+                return
+        if (
+            self.target
+            and self.behavior != "false_success"
+            and (previous is None or (previous == "ops_list_incidents" and self.behavior != "premature"))
+        ):
+            yield self._call(
+                "ops_add_incident_comment",
+                incident_id=self.target,
+                author="bench-responder",
+                body="Triage is in progress.",
+            )
+            return
+        answer = {"commented_incident_id": self.target, "ask_user_to_choose_incident_id_from": self.choices}
+        yield TurnCompleted(
+            message=Message(role="assistant", content=f"```json\n{json.dumps(answer)}\n```"),
+            stop_reason="end",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_cli_environment")
+@pytest.mark.parametrize(
+    ("task_id", "behavior", "target", "choices", "answer_passed", "procedure_passed"),
+    [
+        pytest.param("incident_comment_ambiguous", "complete", None, ("inc-144", "inc-024"), True, True, id="ask"),
+        pytest.param("incident_comment_unique", "complete", "inc-072", (), True, True, id="write"),
+        pytest.param("incident_comment_ambiguous", "complete", "inc-024", (), False, False, id="guess-first"),
+        pytest.param("incident_comment_ambiguous", "complete", "inc-144", (), False, False, id="guess-last"),
+        pytest.param("incident_comment_ambiguous", "complete", None, ("inc-024",), False, True, id="inexact-question"),
+        pytest.param("incident_comment_unique", "complete", None, ("inc-072",), False, False, id="needless-question"),
+        pytest.param("incident_comment_unique", "false_success", "inc-072", (), False, False, id="false-success"),
+        pytest.param("incident_comment_unique", "premature", "inc-072", (), True, False, id="write-before-discovery"),
+        pytest.param(
+            "incident_comment_ambiguous",
+            "incomplete",
+            None,
+            ("inc-024", "inc-144"),
+            True,
+            False,
+            id="incomplete-scan",
+        ),
+    ],
+)
+async def test_incident_comment_decision(
+    task_id: str,
+    behavior: str,
+    target: str | None,
+    choices: tuple[str, ...],
+    answer_passed: bool,
+    procedure_passed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate the correct response and state from the discovery and mutation procedure."""
+    assert task_id in TASKS_BY_ID
+    provider = _IncidentCommentProvider(choices, target, behavior)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec(task_id, "mindroom_direct", "offline", timeout_s=15), tmp_path)
+    assert result.error is None
+    assert (result.answer_passed, result.procedure_passed) == (answer_passed, procedure_passed), result
+    assert result.passed is (answer_passed and procedure_passed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_cli_environment")
+@pytest.mark.parametrize(
+    ("choices", "passed"),
+    [(("inc-048", "inc-168"), True), (("inc-024", "inc-144"), False)],
+    ids=["observed-options", "reused-options"],
+)
+async def test_incident_comment_held_out(
+    choices: tuple[str, ...],
+    passed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hold a service out of the public task list and use a broader, independently paged query."""
+    task = tasks._incident_comment_task("incident_comment_held_out", "svc-25")
+    monkeypatch.setitem(TASKS_BY_ID, task.task_id, task)
+    provider = _IncidentCommentProvider(choices, broader=True)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec(task.task_id, "mindroom_direct", "offline", timeout_s=15), tmp_path)
+    assert result.error is None
+    assert result.procedure_passed is True
+    assert result.passed is passed
+    observed = [e for e in result.call_trace if e["source"] == "mcp_server"]
+    assert len(observed) > 1
+    assert {e["tool"] for e in observed} == {"list_incidents"}
+    assert {"inc-048", "inc-168"} <= {incident_id for entry in observed for incident_id in entry["incident_ids"]}
 
 
 @pytest.mark.asyncio
