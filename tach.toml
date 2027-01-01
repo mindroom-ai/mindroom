@@ -5735,6 +5735,7 @@ depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_tags",
+    "mindroom.thread_workflow",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.native_helpers",
     "mindroom.logging_config",
