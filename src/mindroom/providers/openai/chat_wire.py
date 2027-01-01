@@ -717,9 +717,12 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
 
 
 def _chunk_usage(chunk: _ChatChunk, route: str) -> Mapping[str, Any] | None:
-    """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
-    fields = _mapping(chunk.get("x_groq")) if route == "groq" else chunk
-    return _mapping(fields.get("usage")) if fields is not None else None
+    """Read Groq's extension on its native route or when the generic OpenAI route lacks top-level usage."""
+    usage = _mapping(chunk.get("usage"))
+    if route == "groq" or (route == "openai" and usage is None):
+        extension = _mapping(chunk.get("x_groq"))
+        return _mapping(extension.get("usage")) if extension is not None else None
+    return usage
 
 
 def _executed_tool_name(tool: object) -> str:
@@ -778,7 +781,7 @@ def is_empty_keepalive_chunk(chunk: object) -> bool:
     """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
     if not isinstance(chunk, Mapping):
         return True
-    if _chunk_usage(chunk, "openai") is not None or _chunk_usage(chunk, "groq") is not None:
+    if _chunk_usage(chunk, "openai") is not None:
         return False
     if not isinstance(choices := chunk.get("choices"), list):
         return True

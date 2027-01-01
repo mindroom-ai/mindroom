@@ -50,7 +50,7 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.pipeline import wrapped
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.memory_test_support import wire_openai_extraction
-from tests.providers.family_support import chat_chunk
+from tests.providers.family_support import chat_chunk, groq_reply
 from tests.providers.golden_support import SentRequest, Wire, ndjson_response, sse_response
 from tests.support.config_reload import orchestrator_runtime_paths
 
@@ -737,16 +737,19 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
         **settings,
     }
     config = Config(memory=MemoryConfig(llm=_MemoryLLMConfig(provider=provider, config=llm_config)))
-    wire = Wire(
-        sse_response(
+    content = '{"memory":[{"text":"A saved fact"}]}'
+    if endpoint == _GROQ_ENDPOINT:
+        reply = groq_reply(content)
+    else:
+        reply = sse_response(
             [
-                chat_chunk({"content": '{"memory":[{"text":"A saved fact"}]}'}),
+                chat_chunk({"content": content}),
                 chat_chunk({}, finish_reason="stop"),
                 chat_chunk(None),
                 "[DONE]",
             ],
-        ),
-    )
+        )
+    wire = Wire(reply)
     wire_openai_extraction(monkeypatch, wire)
     async with (
         wire.client,
