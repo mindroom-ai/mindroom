@@ -12,7 +12,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import _prepare_persistent_storage
-from mindroom.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
+from mindroom.knowledge.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
 from mindroom.memory import legacy_vector_memory
 from mindroom.memory.functions import delete_agent_memory, get_agent_memory, list_all_agent_memories
 from mindroom.memory.vector_store import VectorStore, encode_vector, vector_memory_path

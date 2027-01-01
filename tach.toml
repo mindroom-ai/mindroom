@@ -7811,16 +7811,6 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.legacy_chroma"
-depends_on = ["mindroom.tool_system.dependencies"]
-visibility = [
-    "mindroom.knowledge.legacy_chroma_storage",
-    "mindroom.knowledge.manager",
-    "mindroom.memory.legacy_team_memory",
-    "mindroom.memory.legacy_vector_memory",
-]
-
-[[modules]]
 path = "mindroom.memory.vector_store"
 depends_on = ["mindroom.constants", "mindroom.embeddings.errors", "mindroom.sqlite_utils", "mindroom.tool_system.dependencies"]
 visibility = ["mindroom.memory._vector_backend", "mindroom.memory.legacy_vector_memory"]
@@ -7831,7 +7821,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.constants",
     "mindroom.durable_write",
-    "mindroom.legacy_chroma",
+    "mindroom.knowledge.legacy_chroma",
     "mindroom.memory._policy",
     "mindroom.memory.config",
     "mindroom.memory.legacy_team_memory",
@@ -7862,7 +7852,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.logging_config",
     "mindroom.model_defaults",
-    "mindroom.legacy_chroma",
+    "mindroom.knowledge.legacy_chroma",
 ]
 visibility = ["mindroom.memory.legacy_vector_memory"]
 
@@ -12915,6 +12905,16 @@ depends_on = [
 visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager", "mindroom.knowledge.status"]
 
 [[modules]]
+path = "mindroom.knowledge.legacy_chroma"
+depends_on = ["mindroom.tool_system.dependencies"]
+visibility = [
+    "mindroom.knowledge.legacy_chroma_storage",
+    "mindroom.knowledge.manager",
+    "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.legacy_vector_memory",
+]
+
+[[modules]]
 path = "mindroom.knowledge.legacy_chroma_storage"
 depends_on = [
     "mindroom.knowledge.refresh_policy",
@@ -12928,7 +12928,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.requester_identity",
-    "mindroom.legacy_chroma",
+    "mindroom.knowledge.legacy_chroma",
 ]
 visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.manager", "mindroom.knowledge.watch"]
 
@@ -13041,7 +13041,7 @@ depends_on = [
     "mindroom.knowledge.vector_store",
     "mindroom.background_tasks",
     "mindroom.logging_config",
-    "mindroom.legacy_chroma",
+    "mindroom.knowledge.legacy_chroma",
 ]
 
 [[modules]]

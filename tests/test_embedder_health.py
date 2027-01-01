@@ -716,8 +716,13 @@ def test_factory_binds_health_before_credential_resolution(tmp_path: Path, monke
     config = _config(memory={"embedder": {"config": {"api_key": SECRET}}})
     resolve = factory.resolve_embedder_settings
 
-    def resolve_then_rotate(config: Config, paths: RuntimePaths) -> object:
-        settings = resolve(config, paths)
+    def resolve_then_rotate(
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        vector_memory: bool,
+    ) -> factory._ResolvedEmbedderSettings:
+        settings = resolve(config, paths, vector_memory=vector_memory)
         reset_embedder_health_generation(config).record(EMBEDDER_AUTH_FAILED_DETAIL)
         return settings
 

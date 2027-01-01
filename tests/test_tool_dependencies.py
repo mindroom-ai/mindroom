@@ -1083,7 +1083,7 @@ if mode == 'reader':
     print('imported complete metadata', flush=True)
 elif mode == 'chroma_reader':
     from types import ModuleType
-    from mindroom.legacy_chroma import open_legacy_chroma
+    from mindroom.knowledge.legacy_chroma import open_legacy_chroma
 
     def chroma_attribute(name):
         assert dependencies._ENVIRONMENT_LOCK_STATE.held

@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part, tracking_dir
 from mindroom.durable_write import write_json_file_durable
-from mindroom.legacy_chroma import CHROMA_FILE, legacy_chroma_pages, legacy_chroma_store_exists, open_legacy_chroma
+from mindroom.knowledge.legacy_chroma import (
+    CHROMA_FILE,
+    legacy_chroma_pages,
+    legacy_chroma_store_exists,
+    open_legacy_chroma,
+)
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,

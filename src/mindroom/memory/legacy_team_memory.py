@@ -33,7 +33,7 @@ from mindroom.config.resolution import memory_backend
 from mindroom.constants import AGENT_NAME_PATTERN, tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.embeddings.factory import resolve_embedder_settings
-from mindroom.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
+from mindroom.knowledge.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, open_directory_within_root, read_regular_file_within_root

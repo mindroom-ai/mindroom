@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.index_metadata import load_publication
 from mindroom.knowledge.indexing_config import storage_key_for_base
+from mindroom.knowledge.legacy_chroma import CHROMA_FILE, legacy_chroma_pages, open_legacy_chroma
 from mindroom.knowledge.refresh_policy import agent_knowledge_refresh_allowed
 from mindroom.knowledge.registry import (
     configured_knowledge_instances,
@@ -21,7 +22,6 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.vector_store import StoredRow
-from mindroom.legacy_chroma import CHROMA_FILE, legacy_chroma_pages, open_legacy_chroma
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.requester_identity import agent_execution_instances

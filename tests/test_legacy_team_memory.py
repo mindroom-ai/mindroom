@@ -28,7 +28,7 @@ from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths, tracking_dir
 from mindroom.embeddings.errors import EmbedderRequestError
-from mindroom.legacy_chroma import open_legacy_chroma
+from mindroom.knowledge.legacy_chroma import open_legacy_chroma
 from mindroom.memory import legacy_team_memory
 from mindroom.memory._policy import team_scope, team_user_id
 from mindroom.memory._vector_backend import VectorMemoryBackend

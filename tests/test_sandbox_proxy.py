@@ -6634,7 +6634,7 @@ def test_proxy_sends_live_config_snapshot_without_secrets(
                 "vault": {"display_name": "Vault", "private": {"per": "user", "knowledge": {"path": "notes"}}},
             },
             "plugins": [{"path": "./plugins/live", "enabled": False}],
-            "memory": {"backend": "mem0"},
+            "memory": {"backend": "vector"},
             "knowledge_bases": {"docs": {"path": "./docs"}},
         }
 
