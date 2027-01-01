@@ -11,6 +11,7 @@ from mindroom.ai_policy import allowed_tags, require_embedder_allowed
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_embedder_api_key, get_ollama_api_key, get_ollama_host, get_openai_base_url
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
@@ -26,12 +27,17 @@ if TYPE_CHECKING:
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
 __all__ = [
+    "UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL",
     "PreparedRecallEmbedder",
     "create_configured_embedder",
     "embedder_client_signature",
     "prepare_recall_embedder",
     "resolve_embedder_settings",
 ]
+
+UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL = (
+    "Unsupported memory.embedder.provider. Choose a supported embedding provider, such as openai."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,11 +196,9 @@ def create_configured_embedder(
     if settings.provider == "sentence_transformers" or (vector_memory and settings.provider == "huggingface"):
         return create_sentence_transformers_embedder(runtime_paths, settings.model, unprompted=vector_memory)
 
-    msg = (
-        f"Unsupported semantic-search embedder provider: {settings.provider}. "
-        "Supported providers: openai, ollama, sentence_transformers, vertex_ai"
-    )
-    raise ValueError(msg)
+    if vector_memory:
+        raise EmbedderRequestError(UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
+    raise ValueError(UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
 
 
 def _create_openai_embedder(

@@ -526,6 +526,21 @@ async def test_vector_list_and_search_reject_invalid_limits_before_io(
 
 
 @pytest.mark.asyncio
+async def test_prompt_recall_degrades_for_a_legacy_mem0_only_embedder(tmp_path: Path) -> None:
+    """An unsupported legacy embedder must not abort standard prompt assembly, even on an empty store."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General")},
+        memory={"backend": "mem0", "embedder": {"provider": "gemini", "config": {"model": "gemini-embedding-2"}}},
+    )
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+
+    prompt = await build_memory_prompt_parts("What did we decide?", "general", config, paths)
+
+    assert "Semantic memory search is unavailable this turn" in prompt.transient_turn_context
+    assert "Unsupported memory.embedder.provider" in prompt.transient_turn_context
+
+
+@pytest.mark.asyncio
 async def test_recall_keeps_three_hits_but_explicit_search_respects_five(config: Config) -> None:
     """Automatic prompt recall stays smaller than an explicit memory search."""
     paths = runtime_paths_for(config)

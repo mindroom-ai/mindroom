@@ -257,6 +257,10 @@ The retained Chroma files are not updated, so an older release cannot see native
 To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; deleting migration receipts does not recover native changes.
 The standalone `mem0` toolkit is unchanged.
 
+Built-in vector memory does not support legacy Mem0-only embedding providers such as `gemini`; the configuration still loads, but semantic recall is unavailable with that setting.
+If you used one, back up the storage volume and finish any pending team-memory merge on the old release with the original embedding settings before upgrading or changing the embedder.
+Choose a supported `memory.embedder.provider` to restore recall; changing the embedder selects a different collection and does not automatically re-embed or move the old facts.
+
 If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
 Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI, and `mindroom doctor` reports it without probing the memory LLM if AI policy permits the `memory.llm` check.
 To keep OpenRouter, review the model, endpoint and API key, and replace any fallback list the exported credential activated in `memory.llm.config.models` with a single `memory.llm.config.model` before explicitly setting `memory.llm.provider: openrouter`.

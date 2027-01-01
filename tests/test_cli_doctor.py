@@ -1922,27 +1922,26 @@ def test_memory_llm_of_a_provider_without_a_shared_key_is_not_probed(
 
 
 @pytest.mark.parametrize(
-    ("env_file", "expected", "urls"),
-    [
-        ({}, (1, 0, 0), ["https://generativelanguage.googleapis.com/v1beta/models"]),
-        ({"GOOGLE_GEMINI_BASE_URL": "https://embed-gateway.example"}, (0, 0, 1), []),
-    ],
+    "env_file",
+    [{}, {"GOOGLE_GEMINI_BASE_URL": "https://embed-gateway.example"}],
 )
-def test_memory_embedder_shared_key_is_checked_only_without_an_endpoint_variable(
+def test_legacy_mem0_only_embedder_is_reported_without_a_key_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     env_file: dict[str, str],
-    expected: tuple[int, int, int],
-    urls: list[str],
 ) -> None:
-    """A Mem0 gemini embedder reads GOOGLE_GEMINI_BASE_URL through google-genai, so doctor skips its key then."""
-    runtime_paths = _runtime_with_env(tmp_path, {"GOOGLE_API_KEY": "shared", **env_file})
+    """A working Gemini chat credential does not make the retired Mem0 embedder available."""
+    runtime_paths = _runtime_with_env(tmp_path, {"GOOGLE_API_KEY": "synthetic-test-key", **env_file})
     sent = _record_key_checks(monkeypatch)
     embedder = {"provider": "gemini", "config": {"model": "gemini-embedding-2"}}
     config = Config(memory={"backend": "mem0", "embedder": embedder}, router=RouterConfig(model="default"))
 
-    assert _check_memory_embedder(config, runtime_paths) == expected
-    assert [url for url, _headers in sent] == urls
+    assert _check_memory_embedder(config, runtime_paths, vector_memory=True) == (0, 1, 0)
+    assert not sent
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Unsupported memory.embedder.provider" in output
+    assert "synthetic-test-key" not in output
 
 
 def test_memory_config_probes_embedder_for_knowledge_only_config(

@@ -25,7 +25,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import provider_key_with_source
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EMBEDDER_UNREACHABLE_DETAIL
-from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.embeddings.factory import UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL, resolve_embedder_settings
 from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
@@ -919,7 +919,7 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     return _check_api_key(subject, llm.provider, binding.api_key, binding.key_source)
 
 
-def _check_memory_embedder(  # noqa: PLR0911
+def _check_memory_embedder(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
@@ -975,28 +975,8 @@ def _check_memory_embedder(  # noqa: PLR0911
             f"Memory embedder: {emb.provider}/{emb.config.model} could not reach embeddings endpoint{host_suffix}",
         )
 
-    # Unknown embedding providers have no verified credential binding.
-    if config.ai_policy is not None and provider_route(emb.provider) in PROVIDER_KEY_CHECKS:
-        return _skip_unbound_shared_key(f"Memory embedder ({emb.provider})")
-    env_key = env_key_for_provider(emb.provider)
-    api_key = get_secret_from_env(env_key, runtime_paths=runtime_paths) if env_key else None
-    if env_key and not api_key:
-        console.print(
-            f"[yellow]![/yellow] Memory embedder ({emb.provider}): {env_key} not set",
-        )
-        return 0, 0, 1
-    variables = _endpoint_variables(env_key, runtime_paths) if env_key else []
-    if _report_key_not_checked("Memory embedder", emb.provider, env_key or "", variables):
-        return 0, 0, 1
-
-    valid, detail = _validate_provider_key(emb.provider, api_key or "")
-    return _print_validation(
-        valid,
-        detail,
-        f"Memory embedder: {emb.provider}/{emb.config.model} API key valid",
-        f"Memory embedder: {emb.provider}/{emb.config.model} API key invalid",
-        f"Memory embedder: {emb.provider}/{emb.config.model} could not validate",
-    )
+    print_literal("[red]✗[/red] Memory embedder: ", UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
+    return 0, 1, 0
 
 
 def _validate_sentence_transformers_embedder(
