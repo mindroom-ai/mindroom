@@ -254,9 +254,9 @@ To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; d
 The standalone `mem0` toolkit is unchanged.
 
 If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
-Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI, and `mindroom doctor` reports it before probing the memory LLM.
+Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI, and `mindroom doctor` reports it without probing the memory LLM if AI policy permits the `memory.llm` check.
 To keep OpenRouter, review the model, endpoint and API key, and replace any fallback list the exported credential activated in `memory.llm.config.models` with a single `memory.llm.config.model` before explicitly setting `memory.llm.provider: openrouter`.
-To use OpenAI instead, stop exporting the OpenRouter credential.
+To use OpenAI instead, stop exporting the OpenRouter credential, review the OpenAI endpoint and API key, and choose an OpenAI-compatible `memory.llm.config.model`.
 Rerun `mindroom doctor` after changing the configuration.
 
 ## Upgrading to shared team memory

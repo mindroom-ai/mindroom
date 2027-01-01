@@ -280,16 +280,36 @@ async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("content", "stop", "valid"),
+    ("content", "stop", "expected"),
     [
-        pytest.param('```json\n{"facts":["A fact"]}\n```', "stop", True, id="json-fence"),
-        pytest.param('```\n{"facts":["A fact"]}\n```', "stop", True, id="bare-fence"),
-        pytest.param('{"facts":["A fact"],"error":"incomplete"}', "stop", False, id="extra-field"),
-        pytest.param('{"facts":"incomplete"} {"facts":["A fact"]}', "stop", False, id="mixed-objects"),
-        pytest.param('Here are the facts:\n```json\n{"facts":["A fact"]}\n```', "stop", False, id="prose"),
-        pytest.param('```\n{"facts":[]}\n```\n```\n{"facts":[]}\n```', "stop", False, id="multiple-fences"),
-        pytest.param('```json\n{"facts":["A fact"]}\n```', "length", False, id="truncated"),
-        pytest.param("", "length", False, id="empty-truncation"),
+        pytest.param('```json\n{"facts":["A fact"]}\n```', "stop", "A fact", id="json-fence"),
+        pytest.param('```\n{"facts":["A fact"]}\n```', "stop", "A fact", id="bare-fence"),
+        pytest.param('plan it</think>{"facts":["A fact"]}', "stop", "A fact", id="implicit-thinking"),
+        pytest.param(
+            'plan it</think>```json\n{"facts":["A fact"]}\n```',
+            "stop",
+            "A fact",
+            id="implicit-thinking-fence",
+        ),
+        pytest.param(
+            '{"facts":["Keep </think> literally"]}',
+            "stop",
+            "Keep </think> literally",
+            id="literal-think-tag",
+        ),
+        pytest.param(
+            '```json\n{"facts":["Keep </think> literally"]}\n```',
+            "stop",
+            "Keep </think> literally",
+            id="fenced-literal-think-tag",
+        ),
+        pytest.param('plan it</think>{"facts":[]} {"facts":[]}', "stop", None, id="thinking-mixed-objects"),
+        pytest.param('{"facts":["A fact"],"error":"incomplete"}', "stop", None, id="extra-field"),
+        pytest.param('{"facts":"incomplete"} {"facts":["A fact"]}', "stop", None, id="mixed-objects"),
+        pytest.param('Here are the facts:\n```json\n{"facts":["A fact"]}\n```', "stop", None, id="prose"),
+        pytest.param('```\n{"facts":[]}\n```\n```\n{"facts":[]}\n```', "stop", None, id="multiple-fences"),
+        pytest.param('```json\n{"facts":["A fact"]}\n```', "length", None, id="truncated"),
+        pytest.param("", "length", None, id="empty-truncation"),
     ],
 )
 async def test_chat_extraction_only_accepts_one_strict_complete_object_and_records_usage(
@@ -297,7 +317,7 @@ async def test_chat_extraction_only_accepts_one_strict_complete_object_and_recor
     monkeypatch: pytest.MonkeyPatch,
     content: str,
     stop: str,
-    valid: bool,
+    expected: str | None,
 ) -> None:
     """Accept just the complete object with its optional fence, never repair or retry an invalid answer."""
     paths = runtime_paths_for(config)
@@ -311,18 +331,18 @@ async def test_chat_extraction_only_accepts_one_strict_complete_object_and_recor
     embedder = TestMemoryEmbedder()
     monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_args, **_kwargs: embedder)
     async with wire.client:
-        if valid:
+        if expected is not None:
             result = await add_agent_memory("Remember a private fact", "one", config, paths)
             assert result is not None
             assert result.status == "created"
-            assert [fact["memory"] for fact in await _agent_facts(config)] == ["A fact"]
+            assert [fact["memory"] for fact in await _agent_facts(config)] == [expected]
         else:
             with pytest.raises(ValueError, match="invalid or incomplete facts"):
                 await add_agent_memory("Remember a private fact", "one", config, paths)
             assert not list(paths.storage_root.rglob("facts.sqlite3"))
     assert len(wire.requests) == 1
     assert wire.body()["response_format"] == {"type": "json_object"}
-    assert [purpose for purpose, _ in embedder.calls] == (["query", "document"] if valid else ["query"])
+    assert [purpose for purpose, _ in embedder.calls] == (["query", "document"] if expected is not None else ["query"])
     rows = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).request_breakdown
     assert rows is not None
     [row] = [row for row in rows if row.kind == "memory_extraction"]

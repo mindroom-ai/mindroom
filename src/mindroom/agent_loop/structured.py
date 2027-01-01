@@ -58,12 +58,19 @@ def parse_structured[T: BaseModel](
     Inline reasoning is dropped first (``_answer_text``). A route that enforces the schema answers with the object, so
     its answer is validated as it is. With ``lenient``, for a JSON-mode answer, the text is tried with code fences,
     markdown around keys, control characters, and unescaped quotes in values cleaned up, then each top-level JSON
-    object, merging several by the schema's fields. ``allow_fenced_json`` instead validates the whole answer,
-    optionally inside a single fence, without dropping reasoning text or repairing JSON.
+    object, merging several by the schema's fields. ``allow_fenced_json`` validates the whole answer first,
+    then tries after an implicit reasoning block, allowing a single fence but no JSON repairs in either case.
     """
     if allow_fenced_json:
-        fence = _JSON_FENCE.fullmatch(content.strip())
-        return _validated(fence[1] if fence else content, schema)
+
+        def validate(answer: str) -> T | None:
+            fence = _JSON_FENCE.fullmatch(answer.strip())
+            return _validated(fence[1] if fence else answer, schema)
+
+        parsed = validate(content)
+        if parsed is None and "</think>" in content:
+            return validate(_answer_text(content))
+        return parsed
     content = _answer_text(content)
     parsed = _validated(content, schema)
     if parsed is not None or not lenient:
