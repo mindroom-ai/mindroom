@@ -349,14 +349,41 @@ def test_deleting_an_entry_with_a_name_the_store_rejects_still_succeeds(manager:
     assert list(load_user_services(manager, worker_target())) == ["good"]
 
 
-def test_malformed_document_reads_as_no_services(manager: CredentialsManager) -> None:
-    """A document without a services mapping is ignored with a warning instead of failing the scope."""
-    _store_raw(manager, ["not", "a", "mapping"])
+@pytest.mark.parametrize("document", [{}, {"services": []}], ids=["missing-services", "wrong-services-type"])
+def test_a_malformed_document_lists_no_services_but_refuses_saves(
+    manager: CredentialsManager,
+    document: dict[str, object],
+) -> None:
+    """A saved but malformed envelope is not a new scope and cannot reset an existing key."""
+    target = worker_target()
+    store = manager.for_primary_runtime_scope(_ALICE, "code")
+    store.save_credentials(_USER_SERVICES_CREDENTIAL_SERVICE, document)
+    save_secret(manager, target, "notes", "invented-notes-key")
 
     with capture_logs() as logs:
-        assert load_user_services(manager, worker_target()) == {}
+        assert load_user_services(manager, target) == {}
+    assert [entry["event"] for entry in logs] == (["egress_broker_user_services_malformed"] if document else [])
+    with pytest.raises(ValueError, match="Agent Keys services are unavailable"):
+        _save(manager, target, "notes", _service())
 
-    assert [entry["event"] for entry in logs] == ["egress_broker_user_services_malformed"]
+    assert store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE) == document
+    assert load_secret(manager, target, "notes") == "invented-notes-key"
+
+
+def test_save_repairs_one_invalid_entry_without_resetting_its_key(manager: CredentialsManager) -> None:
+    """A readable envelope lets the editor repair an entry without treating it as new."""
+    target = worker_target()
+    sibling = {"rules": []}
+    _store_raw(manager, {"notes": None, "sibling": sibling})
+    save_secret(manager, target, "notes", "invented-notes-key")
+
+    _save(manager, target, "notes", _service())
+
+    store = manager.for_primary_runtime_scope(_ALICE, "code")
+    assert store.read_saved_credentials(_USER_SERVICES_CREDENTIAL_SERVICE) == {
+        "services": {"notes": {"rules": [{"host": "api.example.com", "auth": {"type": "bearer"}}]}, "sibling": sibling},
+    }
+    assert load_secret(manager, target, "notes") == "invented-notes-key"
 
 
 def test_delete_removes_one_service_and_the_document_with_the_last(manager: CredentialsManager) -> None:

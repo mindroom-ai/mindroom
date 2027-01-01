@@ -19,7 +19,6 @@ from mindroom.custom_tools.room_read_history import (
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import persisted_bot_user_ids
-from mindroom.event_sources import EventSourceRegistry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import (
     decrypt_event_with_edit,
@@ -45,6 +44,7 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
+from mindroom.reactive_triggers.event_sources import EventSourceRegistry
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
 from mindroom.thread_tags import (

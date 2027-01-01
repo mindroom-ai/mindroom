@@ -14,7 +14,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.provider import ToolSpec
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.context_scope import current_tool_call
@@ -24,7 +24,7 @@ from mindroom.tool_system.tool_schema import validated_entrypoint
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping, Sequence
 
-    from mindroom.llm.runs import RunRecord, TeamRunRecord, ToolExecution
+    from mindroom.llm.runs import RunRecord, TeamRunRecord
     from mindroom.teams.spec import TeamMember
 
 # What a coordinate call holds while its member is paused, and what the leader reads for a member that said nothing.
@@ -220,7 +220,9 @@ def _running_call(record: TeamRunRecord) -> ToolExecution:
     """
     call = current_tool_call()
     assert call is not None, "a delegation runs only as a call of its team run's loop"
-    return next(tool for tool in reversed(record.tools or ()) if tool.tool_call_id == call.context.call_id)
+    execution = next(tool for tool in reversed(record.tools or ()) if tool.tool_call_id == call.context.call_id)
+    assert isinstance(execution, ToolExecution)
+    return execution
 
 
 __all__ = [

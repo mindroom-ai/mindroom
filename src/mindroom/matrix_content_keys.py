@@ -41,6 +41,7 @@ __all__ = [
     "SCHEDULED_TASK_EVENT_TYPE",
     "SCHEDULED_TASK_EVENT_TYPES",
     "SCHEDULED_TASK_ID_KEY",
+    "SENDER_AUTHORED_HANDOFF_KEY",
     "SILENT_SCHEDULE_CLEARTEXT_KEY",
     "SILENT_SCHEDULE_EVENT_TYPE",
     "SILENT_SCHEDULE_NO_REPLY_TOKEN",
@@ -77,6 +78,9 @@ __all__ = [
     "is_tool_approval_notice",
     "without_no_report_lines",
 ]
+
+# A named-recipient matrix_message the sender composed, not words it relayed from the requester.
+SENDER_AUTHORED_HANDOFF_KEY = "io.mindroom.sender_authored_handoff"
 
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
 # Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as

@@ -22,8 +22,12 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_source import hook_source_from_content
-from mindroom.entity_resolution import current_internal_sender_ids
+from mindroom.dispatch_source import (
+    allows_historical_authorship_claim,
+    hook_source_from_content,
+    is_sender_authored_handoff,
+)
+from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import configured_replay_plan
@@ -42,6 +46,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix_content_keys import (
     NON_TURN_META_NOTICE_CONTENT_KEYS,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_ERROR,
@@ -52,15 +57,15 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_message_tags import render_current_prompt, render_msg_tag
 from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
     TEAM_PROGRESS_PLACEHOLDER,
     clean_partial_reply_text,
     is_interrupted_partial_reply,
 )
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
-from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import mark_pipeline_timing, start_first_model_preparation, timed
 from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_system.context_scope import turn_disallows_tools
@@ -91,18 +96,16 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
-    "render_current_prompt",
     "render_prepared_messages_text",
     "restore_prepared_history",
     "transient_turn_messages",
 ]
 
 _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})
-
 _IN_PROGRESS_REPLY_LABEL = "You (reply still streaming)"
 _HOOK_OUTPUT_LABEL = "[posted automatically by hook {hook_source}, not written by you or any agent]"
 # Claims about who wrote a message; only MindRoom's own accounts may make them.
-_AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY)
+_AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, SENDER_AUTHORED_HANDOFF_KEY)
 # Notices that are not turns: lifecycle notices describe the runtime, a Chat UI request is a tool
 # call's fallback text for other clients (answers and error reports name the canvas themselves),
 # a thread summary is the thread's title, and workflow run cards are live status views of runs the agent inspects via tools.
@@ -203,16 +206,28 @@ def _without_untrusted_authorship_claims(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> Sequence[ResolvedVisibleMessage] | None:
-    """Drop relay or hook claims that a sender outside MindRoom wrote, so the prompt names each message's real author."""
+    """Strip untrusted relay and hook claims and verify named handoff attribution before rendering."""
     if not thread_history or not any(_has_authorship_claim(message) for message in thread_history):
         return thread_history
     internal_sender_ids = current_internal_sender_ids(config, runtime_paths)
-    return [
-        message
-        if message.sender in internal_sender_ids or not _has_authorship_claim(message)
-        else replace(message, content={k: v for k, v in message.content.items() if k not in _AUTHORSHIP_CLAIM_KEYS})
-        for message in thread_history
-    ]
+    registry = entity_identity_registry(config, runtime_paths)
+    is_human_requester = partial(is_human_requester_id, config=config, runtime_paths=runtime_paths)
+    history: list[ResolvedVisibleMessage] = []
+    for message in thread_history:
+        marked = message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
+        managed = registry.is_managed_user_id(message.sender)
+        internal = message.sender in internal_sender_ids
+        if not allows_historical_authorship_claim(message.content, internal=internal, managed=managed):
+            keys = _AUTHORSHIP_CLAIM_KEYS
+        elif marked and not is_sender_authored_handoff(message.content, is_human_requester, managed=managed):
+            keys = (SENDER_AUTHORED_HANDOFF_KEY,)
+        else:
+            keys = ()
+        if message.content.keys().isdisjoint(keys):
+            history.append(message)
+        else:
+            history.append(replace(message, content={k: v for k, v in message.content.items() if k not in keys}))
+    return history
 
 
 def _relayed_sender(message: ResolvedVisibleMessage) -> str | None:
@@ -288,21 +303,26 @@ def _context_message_from_visible_message(
     if hook_source is not None:
         body = f"{_HOOK_OUTPUT_LABEL.format(hook_source=hook_source)}\n{body}"
     event_id = message.event_id or None
-    speaker_label = _relayed_sender(message) or message.sender or missing_sender_label
+    relayed_sender = _relayed_sender(message)
+    # History sanitation reserves the literal true marker for verified handoffs.
+    handoff_requester = relayed_sender if message.content.get(SENDER_AUTHORED_HANDOFF_KEY) is True else None
+    speaker_label = (None if handoff_requester else relayed_sender) or message.sender or missing_sender_label
     if speaker_label == _IN_PROGRESS_REPLY_LABEL and response_sender_id is not None:
         # The turn still writing this reply stores it, so this copy is context, not the agent's words.
         return thread_context_note(
             render_msg_tag(sender=response_sender_id, body=f"{speaker_label}: {body}", event_id=event_id),
         )
     sender = speaker_label or ""
+    sent_by_you = own or (handoff_requester is not None and sender == response_sender_id)
     content = render_msg_tag(
         sender=sender,
         body=body,
         event_id=event_id,
         display_name=member_display_names.get(sender),
-        sent_by_you=own,
+        sent_by_you=sent_by_you,
+        requester_id=handoff_requester,
     )
-    if own:
+    if sent_by_you:
         # The agent's own message is a thread message marked as sent by it, never an assistant turn: providers merge
         # that into the answer before it, and the model then ends its answers with what it sent.
         return own_thread_message(content, media_msgtype=media_msgtype)
@@ -384,66 +404,6 @@ def _messages_with_capped_context(
     return newest_from(high)
 
 
-def render_current_prompt(
-    prompt: str,
-    *,
-    config: Config,
-    timezone: str,
-    sender_id: str | None,
-    timestamp_ms: float | None,
-    event_id: str | None,
-    structured: bool,
-    member_display_names: Mapping[str, str],
-) -> str:
-    """Render the current user message with the same attribution for live requests and saved workflow replies."""
-    if sender_id is None:
-        return prompt
-    block = (
-        prompt
-        if structured
-        else render_msg_tag(
-            sender=sender_id,
-            body=prompt,
-            event_id=event_id,
-            ts=format_timestamp_ms(timestamp_ms, timezone=timezone),
-            display_name=member_display_names.get(sender_id),
-        )
-    )
-    return f"{config.get_prompt('CURRENT_MESSAGE_PROMPT_INTRO')}{block}"
-
-
-def _messages_with_current_prompt(
-    prompt: str,
-    *,
-    context_messages: Sequence[Message] = (),
-    transient_context_messages: Sequence[Message] = (),
-    prompt_meta: MessageMeta = EMPTY_META,
-    current_sender_id: str | None = None,
-    current_timestamp_ms: float | None = None,
-    current_event_id: str | None = None,
-    current_prompt_is_structured: bool = False,
-    config: Config,
-    timezone: str,
-    member_display_names: Mapping[str, str] = _NO_MEMBER_DISPLAY_NAMES,
-) -> TurnMessages:
-    """Return the canonical live turn: its context messages, the current user prompt, and its transient context."""
-    current_prompt = render_current_prompt(
-        prompt,
-        config=config,
-        timezone=timezone,
-        sender_id=current_sender_id,
-        timestamp_ms=current_timestamp_ms,
-        event_id=current_event_id,
-        structured=current_prompt_is_structured,
-        member_display_names=member_display_names,
-    )
-    return TurnMessages(
-        prompt=Message(role="user", content=current_prompt, meta=prompt_meta),
-        context=tuple(deepcopy(message) for message in context_messages),
-        transient=tuple(deepcopy(message) for message in transient_context_messages),
-    )
-
-
 def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
@@ -456,22 +416,15 @@ def render_prepared_messages_text(messages: Sequence[Message]) -> str:
 
 
 def _build_unseen_context_messages(
-    prompt: str,
+    turn: TurnMessages,
     thread_history: Sequence[ResolvedVisibleMessage],
     *,
-    transient_context_messages: Sequence[Message],
-    prompt_meta: MessageMeta = EMPTY_META,
     seen_event_ids: set[str],
     current_event_id: str,
     active_event_ids: Collection[str],
     response_sender_id: str | None,
-    current_sender_id: str | None,
     member_display_names: Mapping[str, str],
-    current_timestamp_ms: float | None,
-    prompt_event_id: str | None,
-    current_prompt_is_structured: bool,
     config: Config,
-    timezone: str,
     attachment_context: _ThreadAttachmentContext | None,
 ) -> tuple[TurnMessages, list[str]]:
     """Return the canonical turn for unseen thread context plus the current prompt, and the unseen event ids."""
@@ -496,19 +449,7 @@ def _build_unseen_context_messages(
             *context_messages,
         )
     return (
-        _messages_with_current_prompt(
-            prompt,
-            context_messages=context_messages,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=prompt_meta,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
-            current_event_id=prompt_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
-            config=config,
-            timezone=timezone,
-            member_display_names=member_display_names,
-        ),
+        replace(turn, context=context_messages),
         _get_unseen_event_ids_for_metadata(
             unseen_messages,
             in_progress_event_ids=in_progress_event_ids,
@@ -517,19 +458,12 @@ def _build_unseen_context_messages(
 
 
 def _build_thread_history_messages(
-    prompt: str,
+    turn: TurnMessages,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     *,
-    transient_context_messages: Sequence[Message],
-    prompt_meta: MessageMeta = EMPTY_META,
     response_sender_id: str | None,
-    current_sender_id: str | None,
     member_display_names: Mapping[str, str],
-    current_timestamp_ms: float | None,
-    current_event_id: str | None,
-    current_prompt_is_structured: bool,
     config: Config,
-    timezone: str,
     max_messages: int | None,
     max_message_length: int | None,
     missing_sender_label: str | None,
@@ -541,20 +475,7 @@ def _build_thread_history_messages(
     """Return the canonical turn for fallback full-thread replay."""
 
     def with_context(context_messages: Sequence[Message] = ()) -> TurnMessages:
-        turn = _messages_with_current_prompt(
-            prompt,
-            context_messages=context_messages,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=prompt_meta,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=current_timestamp_ms,
-            current_event_id=current_event_id,
-            current_prompt_is_structured=current_prompt_is_structured,
-            config=config,
-            timezone=timezone,
-            member_display_names=member_display_names,
-        )
-        return _with_prompt_note(turn, prompt_note)
+        return _with_prompt_note(replace(turn, context=tuple(context_messages)), prompt_note)
 
     if not thread_history:
         return with_context()
@@ -944,12 +865,29 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     )
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
     # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
-    current_sender_id = (
-        None if ctx.outside_matrix or ctx.stored_turn_context is not None else ctx.current_sender_id or ctx.requester_id
+    current_prompt = (
+        prompt
+        if ctx.outside_matrix or ctx.stored_turn_context is not None
+        else render_current_prompt(
+            prompt,
+            intro=config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
+            timezone=timezone,
+            sender_id=ctx.current_sender_id,
+            requester_id=ctx.requester_id,
+            handoff_author_id=ctx.handoff_author_id,
+            response_sender_id=ctx.response_sender_id,
+            timestamp_ms=ctx.current_timestamp_ms,
+            event_id=ctx.reply_to_event_id,
+            structured=ctx.current_prompt_is_structured,
+            member_display_names=ctx.member_display_names,
+        )
+    )
+    base_turn = TurnMessages(
+        prompt=Message(role="user", content=current_prompt, meta=ctx.prompt_meta),
+        transient=tuple(deepcopy(message) for message in transient_context_messages),
     )
     thread_history = _without_untrusted_authorship_claims(ctx.thread_history, config, runtime_paths)
-    current_event_id = ctx.reply_to_event_id
-    history_boundary_event_id = ctx.history_boundary_event_id or current_event_id
+    history_boundary_event_id = ctx.history_boundary_event_id or ctx.reply_to_event_id
     # The prompt already holds a route's named messages; the current one stays as the history's boundary.
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
@@ -971,33 +909,15 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
     def turn_messages(seen_event_ids: set[str]) -> tuple[TurnMessages, list[str]]:
         """Return the turn, with the thread's unseen context when it has a history boundary, and the unseen ids."""
         if not (history_boundary_event_id and thread_history):
-            return _messages_with_current_prompt(
-                prompt,
-                transient_context_messages=transient_context_messages,
-                prompt_meta=ctx.prompt_meta,
-                current_sender_id=current_sender_id,
-                current_timestamp_ms=ctx.current_timestamp_ms,
-                current_event_id=current_event_id,
-                current_prompt_is_structured=ctx.current_prompt_is_structured,
-                config=config,
-                timezone=timezone,
-                member_display_names=ctx.member_display_names,
-            ), []
+            return base_turn, []
         return _build_unseen_context_messages(
-            prompt,
+            base_turn,
             thread_history,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=ctx.prompt_meta,
             seen_event_ids=seen_event_ids,
             current_event_id=history_boundary_event_id,
             active_event_ids=ctx.active_event_ids,
             response_sender_id=response_sender_id,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=ctx.current_timestamp_ms,
-            prompt_event_id=current_event_id,
-            current_prompt_is_structured=ctx.current_prompt_is_structured,
             config=config,
-            timezone=timezone,
             attachment_context=attachment_context,
             member_display_names=ctx.member_display_names,
         )
@@ -1087,17 +1007,10 @@ async def prepare_execution_context(  # noqa: PLR0915 - time the actual await bo
         # Fitting the thread to the budget counts it repeatedly, so it runs in a worker thread.
         final_messages = await asyncio.to_thread(
             _build_thread_history_messages,
-            prompt,
+            base_turn,
             fallback_thread_history,
-            transient_context_messages=transient_context_messages,
-            prompt_meta=ctx.prompt_meta,
             response_sender_id=response_sender_id,
-            current_sender_id=current_sender_id,
-            current_timestamp_ms=ctx.current_timestamp_ms,
-            current_event_id=current_event_id,
-            current_prompt_is_structured=ctx.current_prompt_is_structured,
             config=config,
-            timezone=timezone,
             max_messages=render_limits.max_messages,
             max_message_length=render_limits.max_message_length,
             missing_sender_label=render_limits.missing_sender_label,

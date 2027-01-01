@@ -2063,6 +2063,11 @@
       },
       "ValidationError": {
         "properties": {
+          "ctx": {
+            "additionalProperties": true,
+            "title": "Context",
+            "type": "object"
+          },
           "loc": {
             "items": {
               "anyOf": [

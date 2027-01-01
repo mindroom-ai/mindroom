@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.redaction import REDACTION_FAILED, redact_private_keys, redact_sensitive_text
 from mindroom.tool_system.events import body_without_tool_markers
 
@@ -55,6 +56,8 @@ def build_memory_messages(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     user_id: str | None,
+    *,
+    handoff_author_id: str | None = None,
 ) -> list[dict[str, str]]:
     """Redact automatic writes, keeping the current prompt as the final user message."""
     messages: list[dict[str, str]] = []
@@ -64,5 +67,8 @@ def build_memory_messages(
             body = redact_memory_text(body_without_tool_markers(message.body, message.content)).strip()
             if body:
                 messages.append({"role": role, "content": body})
-    messages.append({"role": "user", "content": redact_memory_text(prompt)})
+    body = redact_memory_text(prompt)
+    if body and handoff_author_id is not None:
+        body = render_msg_tag(sender=handoff_author_id, body=body, requester_id=user_id)
+    messages.append({"role": "user", "content": body})
     return messages

@@ -5,11 +5,15 @@ import json
 import os
 import random
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
 from mindroom import media_delivery
+from mindroom.llm.media import Video
+from mindroom.llm.messages import Message
+from mindroom.tool_system import video_snapshots
 
 
 def image_bytes(size: tuple[int, int] = (80, 60), *, image_format: str = "PNG") -> bytes:
@@ -17,6 +21,26 @@ def image_bytes(size: tuple[int, int] = (80, 60), *, image_format: str = "PNG") 
     buffer = io.BytesIO()
     Image.new("RGB", size, (37, 119, 211)).save(buffer, format=image_format)
     return buffer.getvalue()
+
+
+def test_snapshot_budget_reserves_before_reading_and_refunds_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resumed snapshot and an in-flight reservation both consume capacity without rereading bytes."""
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", 4)
+    budget = video_snapshots.VideoSnapshotBudget([Message(role="user", videos=[Video(content=b"abc")])])
+    second = Mock(spec=io.BytesIO, **{"read.return_value": b"x"})
+
+    def failed_read(size: int) -> bytes:
+        assert size == 2
+        with pytest.raises(video_snapshots.VideoSnapshotError, match="snapshot limit"):
+            video_snapshots.read_video_snapshot(second, 1)
+        second.read.assert_not_called()
+        return b"xx"  # The authorized file grew beyond its reservation.
+
+    first = Mock(spec=io.BytesIO, **{"read.side_effect": failed_read})
+    with budget.bind():
+        with pytest.raises(video_snapshots.VideoSnapshotError, match="size changed"):
+            video_snapshots.read_video_snapshot(first, 1)
+        assert video_snapshots.read_video_snapshot(second, 1) == b"x"
 
 
 def test_image_result_carries_image_bytes_separately() -> None:
@@ -106,7 +130,7 @@ def test_path_view_uses_workspace_and_retains_file(tmp_path: Path) -> None:
     path = tmp_path / "fixture.png"
     data = image_bytes()
     path.write_bytes(data)
-    result = media_delivery.view_agent_image("fixture.png", workspace=tmp_path, file_access="workspace")
+    result = media_delivery.view_agent_media("fixture.png", workspace=tmp_path, file_access="workspace")
     assert result.images
     assert result.images[0].content == data
     assert path.read_bytes() == data
@@ -128,7 +152,7 @@ def test_path_view_rejects_unavailable_or_unauthorized_files(tmp_path: Path, kin
         "missing": "missing.png",
         "directory": ".",
     }[kind]
-    result = media_delivery.view_agent_image(requested, workspace=workspace, file_access="workspace")
+    result = media_delivery.view_agent_media(requested, workspace=workspace, file_access="workspace")
     assert not result.images
     assert json.loads(result.content)["view_status"] == "error"
 
@@ -177,7 +201,7 @@ def test_path_view_rejects_symlink_swap_during_open(tmp_path: Path, monkeypatch:
         return original_open(file, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", swap_open)
-    result = media_delivery.view_agent_image("image.png", workspace=workspace, file_access="workspace")
+    result = media_delivery.view_agent_media("image.png", workspace=workspace, file_access="workspace")
     assert not result.images
     assert json.loads(result.content)["view_status"] == "error"
 
@@ -192,6 +216,21 @@ def test_path_view_refuses_workspace_root_replaced_by_link(tmp_path: Path) -> No
     workspace.rmdir()
     workspace.symlink_to(outside, target_is_directory=True)
 
-    result = media_delivery.view_agent_image("image.png", workspace=workspace, file_access="workspace")
+    result = media_delivery.view_agent_media("image.png", workspace=workspace, file_access="workspace")
 
     assert not result.images
+
+
+@pytest.mark.parametrize("filename", ["still.png", "still.mp4"])
+def test_path_image_limit_does_not_depend_on_extension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+) -> None:
+    """Recognized images do not use the larger video allowance, even under a video filename."""
+    monkeypatch.setattr(media_delivery, "MAX_IMAGE_SOURCE_BYTES", 20)
+    (tmp_path / filename).write_bytes(image_bytes())
+    result = media_delivery.view_agent_media(filename, workspace=tmp_path, file_access="workspace")
+    assert not result.images
+    assert not result.videos
+    assert "20-byte source limit" in json.loads(result.content)["message"]

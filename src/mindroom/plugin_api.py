@@ -30,24 +30,6 @@ from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_directory import ManagedEntity, entity_directory
-from mindroom.event_sources import (
-    EventSource,
-    EventSourceAccessDenial,
-    EventSourceContext,
-    EventSourceDeliveryReceipt,
-    EventSourceDeliveryReceipts,
-    EventSourceDeliveryState,
-    EventSourceDescriptor,
-    EventSourceEmitter,
-    EventSourceFiringStatus,
-    EventSourceInactiveError,
-    EventSourceNoticeError,
-    EventSourceNoticeErrorReason,
-    EventSourceNoticeReceipt,
-    EventSourceNoticeState,
-    EventSourceReceiptReadError,
-    ValidatedSubscription,
-)
 from mindroom.file_access import resolve_agent_file, write_agent_file
 from mindroom.hooks.context import (
     AfterAnswerContext,
@@ -186,6 +168,12 @@ from mindroom.oauth.providers import (
     OAuthProviderError,
 )
 from mindroom.oauth.service import build_oauth_connect_instruction, oauth_connect_url
+from mindroom.outbound_http.public_fetch import (
+    PublicFetchError,
+    PublicFetchResult,
+    fetch_public_url,
+    fetch_public_url_sync,
+)
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
 from mindroom.plugin_context import PluginContext, current_plugin_context
 from mindroom.plugin_lifecycle import PluginLifecycle
@@ -198,7 +186,24 @@ from mindroom.plugin_worker_services import (
 )
 from mindroom.providers.pipeline.wrapped import ModelStage, RequestProjection
 from mindroom.providers.registry import build_model_provider
-from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
+from mindroom.reactive_triggers.event_sources import (
+    EventSource,
+    EventSourceAccessDenial,
+    EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
+    EventSourceDeliveryState,
+    EventSourceDescriptor,
+    EventSourceEmitter,
+    EventSourceFiringStatus,
+    EventSourceInactiveError,
+    EventSourceNoticeError,
+    EventSourceNoticeErrorReason,
+    EventSourceNoticeReceipt,
+    EventSourceNoticeState,
+    EventSourceReceiptReadError,
+    ValidatedSubscription,
+)
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import (
     canonical_human_requester_id,

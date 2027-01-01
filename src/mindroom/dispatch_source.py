@@ -4,17 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
     HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.matrix_content_keys import SCHEDULED_HISTORY_LIMIT_KEY, SILENT_SCHEDULE_CLEARTEXT_KEY
+from mindroom.matrix_content_keys import (
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -32,10 +40,12 @@ __all__ = [
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_SOURCE_KIND",
     "ScheduledHistoryBudget",
+    "allows_historical_authorship_claim",
     "automation_origin_from_content",
     "content_owns_per_fire_thread_root",
     "hook_source_from_content",
     "is_automation_source_kind",
+    "is_sender_authored_handoff",
     "is_silent_wake_content",
     "is_visible_router_voice_echo_content",
     "per_fire_thread_root_event_id_from_content",
@@ -160,6 +170,24 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     """Return canonical source-kind metadata from Matrix content."""
     source_kind = content.get(SOURCE_KIND_KEY)
     return _source_kind_from_value(source_kind)
+
+
+def allows_historical_authorship_claim(content: Mapping[str, Any], *, internal: bool, managed: bool) -> bool:
+    """Allow legacy internal claims, but require a managed sender for a marked handoff claim."""
+    return internal and (managed or content.get(SENDER_AUTHORED_HANDOFF_KEY) is not True)
+
+
+def is_sender_authored_handoff(content: Mapping[str, Any], is_human: Callable[[str], bool], *, managed: bool) -> bool:
+    """Verify a named handoff from a current managed sender on a human's request."""
+    requester = content.get(ORIGINAL_SENDER_KEY)
+    return (
+        managed
+        and content.get(SENDER_AUTHORED_HANDOFF_KEY) is True
+        and source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+        and isinstance(requester, str)
+        and bool(requester)
+        and is_human(requester)
+    )
 
 
 def is_silent_wake_content(content: Mapping[str, Any]) -> bool:

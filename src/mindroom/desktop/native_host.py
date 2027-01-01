@@ -727,10 +727,11 @@ class _NativeDesktopHost:
                 recovery="Enable browser integration in Desktop Control.",
             )
         if not _browser_runtime_available(config):
+            install = "uv pip install 'mindroom[browser]'"
             recovery = (
-                "Install Playwright (`uv pip install playwright`)."
+                f"Install Playwright (`{install}`)."
                 if config.browser.mode == "extension"
-                else "Install Playwright (`uv pip install playwright && uv run playwright install chromium`) "
+                else f"Install Playwright (`{install} && uv run playwright install chromium`) "
                 "or configure a Chromium executable path."
             )
             raise NativeProtocolError(

@@ -38,6 +38,7 @@ from mindroom.model_defaults import (
     openai_rejects_sampling_controls,
     uses_official_codex_endpoint,
 )
+from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.credentials import model_api_key, own_api_key, uses_alternative_auth
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
@@ -222,8 +223,21 @@ class ProviderRuntime:
     runtime_paths: RuntimePaths
     execution_identity: ToolExecutionIdentity | None
     codex_default_instructions: str
+    media_fallback_prompt: str = INLINE_MEDIA_FALLBACK_PROMPT
     http_client: httpx2.AsyncClient = MODEL_HTTP_CLIENT
     codex_requester_id: str | None = None
+
+
+_VIDEO_BODY_OVERRIDES = (
+    "input",
+    "tools",
+    "previous_response_id",
+    "conversation",
+    "context_management",
+    "prompt",
+    "background",
+    "truncation",
+)
 
 
 def _configured_key(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> str | None:
@@ -786,10 +800,22 @@ def _build_responses(
     # Normalize only for media policy; other endpoint identities and feature gates stay unchanged.
     url = urlsplit(endpoint)
     media_endpoint = url._replace(netloc=url.netloc.lower().removesuffix(":443")).geturl()
+    client_video = route_key == "openai" and media_endpoint == OPENAI_BASE_URL_DEFAULT
+    include = settings.effective_body_field("include", settings.include)
+    native_video = (
+        client_video
+        and not settings.has_body_overrides(_VIDEO_BODY_OVERRIDES)
+        and settings.effective_body_field("tool_choice") in (None, "auto")
+        and (include is None or (isinstance(include, list | tuple) and all(isinstance(item, str) for item in include)))
+    )
     capabilities = Capabilities(
         structured_output="native",
-        # Official hosted video cannot share a request with client-side function tools.
-        omitted_media=frozenset({"video"}) if media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS else frozenset(),
+        omitted_media=(
+            frozenset({"video"})
+            if not native_video and media_endpoint in _OFFICIAL_RESPONSES_ENDPOINTS
+            else frozenset()
+        ),
+        native_client_video=native_video,
         media_protocol="responses",
         media_model_id=sent_model_id,
         media_learning=settings.pins_media_route(sent_model_id),
@@ -809,6 +835,8 @@ def _build_responses(
         explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
+        client_video=native_video,
+        media_fallback_prompt=runtime.media_fallback_prompt,
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)

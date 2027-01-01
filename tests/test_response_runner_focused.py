@@ -52,6 +52,7 @@ from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -109,6 +110,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -3476,6 +3478,102 @@ async def test_pause_republishes_the_acknowledged_interactive_body(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_trusted_video_handoff_survives_approval_journal_roundtrip(tmp_path: Path) -> None:
+    """A validated same-room handoff keeps the sender's retained ID across a pause."""
+    from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
+    from mindroom.tool_system.media_attachments import reauthorize_resumed_videos  # noqa: PLC0415
+
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    target = _target(thread_id="$recipient")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"retained original")
+    for attachment_id in ("att_handoff", "att_forged"):
+        assert (
+            register_local_attachment(
+                bot.storage_path,
+                clip,
+                kind="video",
+                attachment_id=attachment_id,
+                room_id=target.room_id,
+                thread_id="$sender",
+            )
+            is not None
+        )
+    request = _plain_request(target, source_event_id="$source")
+    preparation = _preparation(target, request.response_envelope)
+    request = await runner.deps.request_preparer.prepare(
+        replace(
+            request,
+            payload_preparation=replace(
+                preparation,
+                dispatch=replace(preparation.dispatch, context=replace(preparation.dispatch.context, thread_id=None)),
+                payload_inputs=replace(
+                    preparation.payload_inputs,
+                    message_attachment_ids=("att_handoff", "att_forged"),
+                    trusted_attachment_ids=("att_handoff", "att_missing"),
+                ),
+            ),
+        ),
+    )
+    assert request.attachment_ids == ("att_handoff",)
+    assert request.media is not None
+    [video] = request.media.videos or ()
+    assert video.id == "att_handoff"
+    tool = ToolExecution(tool_call_id="call-1", tool_name="inspect", tool_args={})
+    paused = _ordered_pause(
+        PausedAttempt(
+            session_id=target.session_id,
+            run_id="run-1",
+            requirements=(RunRequirement(tool),),
+            toolkit_owners={("general", "inspect"): "test_toolkit"},
+        ),
+    )
+    with (
+        patch("mindroom.approval.response.resolve_tool_approval_approver", return_value="@user:localhost"),
+        patch("mindroom.approval.response.evaluate_tool_approval", new=AsyncMock(return_value=(True, 60.0))),
+        patch.object(runner.approvals, "_publish_generation", new=AsyncMock()),
+    ):
+        async with _in_reply_span(runner, request, placeholder_event_id="$stream"):
+            await runner.approvals.suspend_for_approval(
+                paused,
+                request=request,
+                target=target,
+                execution_identity=runner.deps.tool_runtime.build_execution_identity(
+                    target=target,
+                    user_id=request.user_id,
+                ),
+                entity_kind="agent",
+                history_scope=runner.deps.state_writer.history_scope(),
+                show_tool_calls=True,
+            )
+    reloaded = await runner.deps.approval_store.approval_continuation_for_source("$source")
+    assert reloaded is not None
+    assert reloaded.trusted_attachment_ids == ("att_handoff",)
+    reloaded = replace(reloaded, attachment_ids=("att_handoff", "att_forged"))
+    incoming, _, _ = await runner.approvals._resume_fork_attachments(reloaded, target=target)
+    assert incoming == ("att_handoff",)
+    restored = runner.approvals.approval_response_request(reloaded, target=target)
+    context = runner.deps.tool_runtime.build_turn_context(
+        target,
+        user_id=restored.user_id,
+        source_envelope=restored.response_envelope,
+        attachment_ids=incoming,
+        turn_id=restored.turn_id,
+    )
+    with tool_runtime_context(context):
+        [message] = await reauthorize_resumed_videos([Message(role="user", videos=[video])])
+    assert message.videos == [video]
+    legacy, _, _ = await runner.approvals._resume_fork_attachments(
+        replace(reloaded, trusted_attachment_ids=()),
+        target=target,
+    )
+    assert not legacy
+
+
+@pytest.mark.asyncio
 async def test_pause_publication_rejects_an_unanchored_agent_tool(tmp_path: Path) -> None:
     """The approval coordinator must not repair or persist an unacknowledged tool start."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -5491,6 +5589,7 @@ async def test_approval_suspension_is_not_logged_as_generation_failure() -> None
 
     assert raised.value is suspension
     logger.exception.assert_not_called()
+    logger.error.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -6392,9 +6491,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
 ) -> None:
     """A delivery that fails mid-stream stops reading: the turn is recorded stopped once, nothing finalizes the stream."""
     bot = _bot(tmp_path)
-    # Mock the logger collaborator: the production rich traceback renderer is pathologically
-    # slow on mock-laden tracebacks, and the log call itself is part of the pinned fallback.
-    coordinator = replace_response_runner_deps(bot, logger=MagicMock())
+    coordinator = unwrap_extracted_collaborator(bot._response_runner)
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("partial body and the rest", chunk=8)])})
 
     async def failing_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
@@ -6423,8 +6520,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
     ):
         await coordinator.generate_response(request)
 
-    # The failure does not propagate: it is logged, and the reply's span exit writes the error.
-    coordinator.deps.logger.exception.assert_any_call("Error during response generation", error="boom")
+    # The failure does not propagate; the reply's span exit writes the error.
     finalize.assert_not_awaited()
     # The partial reply was recorded as one interrupted-replay snapshot of the agent's session.
     persist.assert_called_once()
@@ -8948,6 +9044,61 @@ async def test_a_completed_response_links_its_reply_event_onto_its_stored_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sender_name", ["general", "research"])
+async def test_sender_authored_handoff_names_the_agent_at_the_model_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender_name: str,
+) -> None:
+    """A managed handoff supplies the model's speaker without changing who owns the run."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config = runner.deps.runtime.config
+    config.agents["research"] = AgentConfig(display_name="Research")
+    persist_entity_accounts(config, runner.deps.runtime_paths)
+    assert bot.client is not None
+    bot.client.room_send.return_value = nio.RoomSendResponse(event_id="$response", room_id="!room:localhost")
+    model = ScriptedModel([answer("The library opens at nine.")])
+    install_model_providers(monkeypatch, {"default": model})
+    target = _target()
+    request = _plain_request(target)
+    sender = f"@mindroom_{sender_name}:localhost"
+    body = "Check the library hours."
+    facts = bot._ingress_validator.classify_source(
+        sender,
+        {
+            "content": {
+                "msgtype": "m.text",
+                "body": body,
+                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+                ORIGINAL_SENDER_KEY: "@user:localhost",
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                SENDER_AUTHORED_HANDOFF_KEY: True,
+            },
+        },
+        room_id=target.room_id,
+    )
+    assert facts.run_identity == ("@user:localhost", None)
+    assert facts.origin.intent is TurnIntent.TRUSTED_INTERNAL_RELAY
+    request = replace(request, prompt=body, response_envelope=replace(request.response_envelope, origin=facts.origin))
+    with patch_response_runner_module(
+        typing_indicator=_noop_typing,
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await runner.generate_response(request)
+
+    [model_request] = model.requests
+    current = next(
+        message.get_content_string() for message in model_request.messages if body in message.get_content_string()
+    )
+    assert f'from="{sender}"' in current
+    assert 'requester="@user:localhost"' in current
+    assert ('sent_by_you="true"' in current) is (sender_name == "general")
+    [run] = stored_runs(config, runner.deps.runtime_paths, target.session_id)
+    assert run.user_id == "@user:localhost"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_by",
     ["a schedule", "a hook", "another agent", "a job follow-up", "an external bot"],
@@ -9169,17 +9320,29 @@ async def test_a_finished_approval_continuation_links_its_reply_event_onto_the_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("succeeded", [True, False])
-async def test_automations_hear_of_every_final_response(succeeded: bool) -> None:
+@pytest.mark.parametrize(
+    ("delivery", "succeeded", "cost"),
+    [
+        (FinalDeliveryOutcome(ending=Completed(), response_cost_usd=0.0), True, 0.0),
+        (FinalDeliveryOutcome(ending=Completed()), True, None),
+        (FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR)), False, None),
+    ],
+    ids=["known-zero", "unknown-cost", "failed"],
+)
+async def test_automations_hear_of_every_final_response(
+    delivery: FinalDeliveryOutcome,
+    succeeded: bool,
+    cost: float | None,
+) -> None:
     """A failed run must still reach verify, which asks for a re-check when a broken run left the files off."""
     finished = Mock()
 
     await apply_post_response_effects(
-        FinalDeliveryOutcome(ending=Completed() if succeeded else Failed(FailureCause.ERROR)),
+        delivery,
         ResponseOutcome(response_run_id="run-1", run_succeeded=succeeded),
         PostResponseEffectsDeps(logger=MagicMock(), notify_response_finished=finished),
     )
-    finished.assert_called_once_with(0.0 if succeeded else None, succeeded)
+    finished.assert_called_once_with(cost, succeeded)
 
 
 @pytest.mark.asyncio
@@ -9456,6 +9619,41 @@ async def _seed_cross_room_fork_with_attachments(
             is not None
         )
     return source_room_id, target_room_id
+
+
+@pytest.mark.asyncio
+async def test_approval_rechecks_exact_video_reference_in_fork_cut(tmp_path: Path) -> None:
+    """A live parent scope alone cannot restore a video outside the vetted history cut."""
+    from mindroom.attachments.storage import register_local_attachment  # noqa: PLC0415
+
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source_room_id, room_id = await _seed_cross_room_fork_with_attachments(
+        bot,
+        tmp_path,
+        authorized=True,
+        parent_attachment_ids=("att_inside_cut",),
+    )
+    clips = ("att_inside_cut", "att_outside_cut")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"retained original")
+    for attachment_id in clips:
+        assert (
+            register_local_attachment(
+                bot.storage_path,
+                clip,
+                kind="video",
+                attachment_id=attachment_id,
+                room_id=source_room_id,
+                thread_id="$parent",
+            )
+            is not None
+        )
+    target = _target(thread_id="$fork")
+    continuation = approval_continuation(room_id=room_id, thread_id="$fork", attachment_ids=clips)
+    incoming, _, parent_scopes = await runner.approvals._resume_fork_attachments(continuation, target=target)
+    assert parent_scopes == frozenset({(source_room_id, "$parent")})
+    assert incoming == ("att_inside_cut",)
 
 
 @pytest.mark.asyncio

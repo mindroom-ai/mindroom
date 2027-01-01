@@ -10,8 +10,8 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from mindroom.http_error_detail import error_detail_from_response, validation_error_detail
-from mindroom.http_pool import runtime_http_pool, stateless_http_client
+from mindroom.outbound_http.error_detail import error_detail_from_response, validation_error_detail
+from mindroom.outbound_http.pool import runtime_http_pool, stateless_http_client
 from mindroom.script_runs.wire import (
     SCRIPT_PROTOCOL_VERSION,
     SandboxScriptCancelResponse,

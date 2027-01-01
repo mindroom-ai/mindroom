@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from ddgs import DDGS
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.native_helpers import require_enabled_action, restrict_actions
 
@@ -92,7 +92,7 @@ class _DDGSSearchTools(Toolkit):
             return "[]"
 
         search_query = f"{self.modifier} {query}" if self.modifier else query
-        logger.debug("Searching DDGS", category=category, query=search_query, backend=self.backend)
+        logger.debug("Searching DDGS", category=category, query_shape=text_shape(search_query), backend=self.backend)
         search_kwargs: dict[str, Any] = {
             "max_results": actual_max_results,
             "backend": self.backend,
@@ -108,7 +108,12 @@ class _DDGSSearchTools(Toolkit):
                 results = search(query=search_query, **search_kwargs)
             return json.dumps(results, indent=2, ensure_ascii=False)
         except Exception as exc:
-            logger.exception("DDGS search failed", category=category, query=search_query, backend=self.backend)
+            logger.error(  # noqa: TRY400
+                "DDGS search failed",
+                category=category,
+                backend=self.backend,
+                error_type=type(exc).__name__,
+            )
             return json.dumps(
                 {"error": type(exc).__name__, "message": str(exc), "query": search_query, "results": []},
                 indent=2,

@@ -19,13 +19,13 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from structlog.testing import capture_logs
 
-from mindroom import server_fetch_url
 from mindroom.config.egress_broker import EgressAuth, EgressBrokerConfig, EgressRule, EgressService
 from mindroom.egress_broker import dial
 from mindroom.egress_broker.mitm import _host_header_name
 from mindroom.egress_broker.proxy import _token_from
 from mindroom.egress_broker.rules import _is_ambiguous_path, route_request
 from mindroom.egress_broker.tokens import TokenSigner
+from mindroom.outbound_http import server_fetch as server_fetch_url
 from tests.egress_broker.conftest import (
     DEFAULT_CLAIMS,
     connect_request,

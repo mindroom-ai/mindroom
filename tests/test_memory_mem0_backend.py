@@ -8,7 +8,7 @@ import json
 import weakref
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -22,12 +22,14 @@ from openai.types.chat import ChatCompletion
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_failure_is_transient, openai_embedder_error
 from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
@@ -48,6 +50,8 @@ from mindroom.memory.functions import (
 from mindroom.memory.prompting import redact_memory_text
 from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import REDACTED, REDACTION_FAILED
+from mindroom.reply_turn.locked_turn import LockedTurns
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -55,6 +59,7 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
+from mindroom.turn_origin import classify_turn_origin
 from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores, memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
@@ -1065,6 +1070,61 @@ async def test_conversation_memory_removes_credentials_before_mem0(
     assert "env:" in messages[-1]["content"]
     if with_history:
         assert messages[1]["content"] == "Noted, Atlas is yours."
+
+
+@pytest.mark.asyncio
+async def test_completed_handoff_preserves_author_at_mem0_extraction(config: Config) -> None:
+    config.memory.backend = "mem0"
+    paths = runtime_paths_for(config)
+    locked = LockedTurns(MagicMock(runtime_paths=paths))
+    locked.deps.runtime.config = config
+    requester = "@alice:example.org"
+    author = "@planner:example.org"
+    origin = classify_turn_origin(
+        transport_sender_id=author,
+        requester_id=requester,
+        sender_entity_name="planner",
+        requester_entity_name=None,
+        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        original_sender=requester,
+        trusted_user_relay=True,
+        handoff_author_id=author,
+    )
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="general",
+        requester_id=requester,
+        room_id="!room:example.org",
+        thread_id="$thread",
+        resolved_thread_id="$thread",
+        session_id="session-alice",
+    )
+    body = "Check the library hours."
+    queue = locked.memory_persistence(
+        agent_name="general",
+        config=config,
+        plugins=config_plugins(config, paths),
+        turn_id="reply",
+        memory_exposures=None,
+        session_id="session-alice",
+        execution_identity=identity,
+        prompt=f"{body}\n{'x' * 70_000}",
+        thread_history=(),
+        user_id=requester,
+        hook_source=None,
+        origin=origin,
+    )
+    assert queue is not None
+    memory = SimpleNamespace(add=AsyncMock())
+    with patch("mindroom.memory._backend.create_memory_instance", return_value=memory):
+        queue()
+        assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+
+    memory.add.assert_awaited_once()
+    assert memory.add.await_args.kwargs["user_id"] == "agent_general"
+    assert memory.add.await_args.args[0] == [
+        {"role": "user", "content": f'<msg from="{author}" requester="{requester}"><![CDATA[{body}]]></msg>'},
+    ]
 
 
 def test_memory_text_removes_a_pasted_private_key_whole() -> None:

@@ -16,7 +16,7 @@ from nio.durable.transport import HttpError
 
 import mindroom.matrix.client_room_admin as client_room_admin_module
 from mindroom.bot import AgentBot
-from mindroom.command_turn_executor import CommandTurnExecutor
+from mindroom.commands.turn_executor import CommandTurnExecutor
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.edit_regenerator import EditRegenerator
 from mindroom.ingress_validation import IngressValidator

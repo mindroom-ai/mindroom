@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -22,7 +22,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
-from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_cards import (
     TIMEOUT_REASON,
     ApprovalCardReservation,
@@ -82,6 +82,7 @@ __all__ = [
     "approval_card_store",
     "build_full_event_arguments",
     "exact_approval_preview",
+    "exact_review_digest",
     "get_approval_store",
     "initialize_approval_store",
     "shutdown_approval_manager",
@@ -221,6 +222,26 @@ def exact_approval_preview(arguments: dict[str, object]) -> bool:
     """Whether the generic card shows every review argument verbatim, without redaction or truncation."""
     event_arguments = _build_event_arguments(arguments)
     return event_arguments.preview == event_arguments.full == arguments
+
+
+def exact_review_digest(arguments: dict[str, object], approver: str) -> str:
+    """Bind the exact visible review and the independently resolved human to its detached decision."""
+    return approval_arguments_digest({"review": arguments, "approver": approver})
+
+
+def _bind_exact_review(
+    reservation: ApprovalCardReservation | None,
+    arguments: dict[str, object],
+    approver: str,
+) -> ApprovalCardReservation | None:
+    if (
+        reservation is None
+        or not reservation.approvable
+        or reservation.payload.get("arguments_truncated") is True
+        or reservation.payload.get("arguments") != arguments
+    ):
+        return None
+    return replace(reservation, arguments_digest=exact_review_digest(arguments, approver))
 
 
 def _contact_argument_labels(
@@ -381,6 +402,7 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
         explicit_confirmation: bool = False,
+        exact_review: bool = False,
         expected_worker_digest: str | None = None,
         worker_options: Mapping[str, object] | None = None,
     ) -> BackgroundApprovalDecision:
@@ -389,9 +411,17 @@ class ApprovalManager:
         With a grant operation, the card offers timed approvals scoped like a paused reply's to the conversation
         of ``entity_name``, and an active grant of that scope approves the call without a card.
         ``explicit_confirmation`` excludes the card from both timed grants and auto-approve window sweeps.
+        ``exact_review`` binds the complete visible review and its approver to the detached decision.
         ``response_event_id`` names the reply event whose tool call the card gates, as a paused reply's card does.
         """
-        explicit_confirmation = explicit_confirmation or requires_exact_worker_approval(tool_name, origin.toolkit_name)
+        explicit_confirmation = (
+            exact_review
+            or explicit_confirmation
+            or requires_exact_worker_approval(
+                tool_name,
+                origin.toolkit_name,
+            )
+        )
         cards = self.cards
         if cards is None:
             return BackgroundApprovalDecision(status="denied", reason=RUNTIME_NOT_READY_REASON)
@@ -438,6 +468,8 @@ class ApprovalManager:
                 ),
             },
         )
+        if exact_review:
+            reservation = _bind_exact_review(reservation, arguments, approver_user_id)
         if reservation is None or (
             expected_worker_digest is not None and reservation.arguments_digest != expected_worker_digest
         ):

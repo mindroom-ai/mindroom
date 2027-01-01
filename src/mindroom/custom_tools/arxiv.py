@@ -14,7 +14,7 @@ import arxiv
 import requests
 from pypdf import PdfReader
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
 
 __all__ = ["ArxivTools"]
@@ -129,7 +129,7 @@ class ArxivTools(Toolkit):
         if num_articles <= 0:
             return "[]"
         articles: list[dict[str, Any]] = []
-        logger.debug("Searching arXiv", query=query)
+        logger.debug("Searching arXiv", query_shape=text_shape(query), max_results=num_articles)
         search = arxiv.Search(
             query=query,
             max_results=num_articles,
@@ -139,8 +139,8 @@ class ArxivTools(Toolkit):
         for result in self.client.results(search=search):
             try:
                 articles.append(_article_metadata(result))
-            except Exception:
-                logger.exception("Error processing article")
+            except Exception as exc:
+                logger.error("Error processing article", error_type=type(exc).__name__)  # noqa: TRY400
         return json.dumps(articles, indent=4)
 
     @tool

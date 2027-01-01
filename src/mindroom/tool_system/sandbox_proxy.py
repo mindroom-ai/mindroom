@@ -1221,6 +1221,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
                     and not frame.get("timed_out")
                 ):
                     pending_exit = frame
+                    stream.note_exit()
                     return
                 if frame.get("t") == "started":
                     # The frame that says the command runs also says whether its worker is a new start, as the
@@ -1713,7 +1714,7 @@ class WorkerStandIns:
                         stream.close()
                         # The exit of a streamed command says its stop took effect, which its caller's cancel reports.
                         with suppress(TimeoutError):
-                            await asyncio.wait_for(stream.ended.wait(), STOP_CONFIRMATION_SECONDS)
+                            await asyncio.wait_for(stream.wait_for_exit(), STOP_CONFIRMATION_SECONDS)
                     raise
 
         return proxy_entrypoint

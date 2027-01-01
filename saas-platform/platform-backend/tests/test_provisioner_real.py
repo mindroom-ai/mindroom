@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from fastapi import Request
 
 # Set test environment before importing any modules that use config
 os.environ["PLATFORM_DOMAIN"] = "test.mindroom.chat"
@@ -97,7 +98,7 @@ class TestProvisionerCommandValidation:
 
                         # Run actual provisioning
                         await provision_instance(
-                            None,  # request
+                            Request({"type": "http", "path": "/system/provision"}),
                             {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok"},
                             "Bearer test-key",  # authorization
                             None,  # background_tasks
@@ -334,7 +335,7 @@ class TestProvisionerCommandValidation:
             patch.object(provisioner_service.anyio, "sleep", AsyncMock()),
         ):
             await provision_instance(
-                None,
+                Request({"type": "http", "path": "/system/provision"}),
                 {"instance_id": "123", "subscription_id": "sub-123", "account_id": account_id, "tier": "byok"},
                 "Bearer test-key",
                 None,
@@ -452,7 +453,7 @@ class TestProvisionerCommandValidation:
             mock_sb.return_value.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "1"}])
 
             await provision_instance(
-                None,
+                Request({"type": "http", "path": "/system/provision"}),
                 {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "free", "instance_id": "1"},
                 "Bearer test-key",
                 None,
@@ -483,7 +484,9 @@ class TestProvisionerCommandValidation:
         ):
             with patch("backend.services.provisioner_service.run_kubectl", side_effect=capture_kubectl):
                 with patch("backend.services.provisioner_service.check_deployment_exists", return_value=True):
-                    await stop_instance_provisioner(None, 123, "Bearer test-key")
+                    await stop_instance_provisioner(
+                        Request({"type": "http", "path": "/system/instances/123/stop"}), 123, "Bearer test-key"
+                    )
 
         assert captured_kubectl_args == [
             (["scale", "deployment/mindroom-123", "--replicas=0"], "mindroom-instances"),
@@ -564,7 +567,7 @@ class TestProvisionerErrorRecovery:
 
                         with pytest.raises(HTTPException, match="Helm install failed"):
                             await provision_instance(
-                                None,  # request
+                                Request({"type": "http", "path": "/system/provision"}),
                                 {"subscription_id": "sub-123", "account_id": "acc-123"},
                                 "Bearer test-key",  # authorization
                                 None,  # background_tasks
@@ -599,7 +602,7 @@ class TestProvisionerErrorRecovery:
 
                         with pytest.raises(Exception, match="Helm install failed"):
                             await provision_instance(
-                                None,  # request
+                                Request({"type": "http", "path": "/system/provision"}),
                                 {"subscription_id": "sub-123", "account_id": "acc-123"},
                                 "Bearer test-key",  # authorization
                                 None,  # background_tasks
@@ -636,7 +639,7 @@ class TestProvisionerRealScenarios:
 
                     with pytest.raises(Exception) as exc_info:
                         await provision_instance(
-                            None,  # request
+                            Request({"type": "http", "path": "/system/provision"}),
                             {"subscription_id": "sub-123", "tier": "byok"},
                             "Bearer test-key",  # authorization
                             None,  # background_tasks
@@ -704,7 +707,7 @@ class TestProvisionerObservability:
                                 mock_wait.return_value = True
 
                                 await provision_instance(
-                                    None,  # request
+                                    Request({"type": "http", "path": "/system/provision"}),
                                     {"subscription_id": "sub-123", "account_id": "acc-123"},
                                     "Bearer test-key",  # authorization
                                     None,  # background_tasks
@@ -743,7 +746,7 @@ class TestProvisionerObservability:
 
                         with pytest.raises(Exception) as exc_info:
                             await provision_instance(
-                                None,  # request
+                                Request({"type": "http", "path": "/system/provision"}),
                                 {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok"},
                                 "Bearer test-key",  # authorization
                                 None,  # background_tasks

@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, Request
 from fastapi.testclient import TestClient
 
 
@@ -75,7 +75,7 @@ class TestProvisionerExtended:
 
             with pytest.raises(HTTPException) as exc_info:
                 await provision_instance(
-                    None,  # request
+                    Request({"type": "http", "path": "/system/provision"}),
                     {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok", "instance_id": 123},
                     "Bearer test-api-key",  # authorization
                     None,  # background_tasks
@@ -102,7 +102,7 @@ class TestProvisionerExtended:
 
                 with pytest.raises(HTTPException) as exc_info:
                     await provision_instance(
-                        None,  # request
+                        Request({"type": "http", "path": "/system/provision"}),
                         {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok"},
                         "Bearer test-api-key",  # authorization
                         None,  # background_tasks
@@ -321,7 +321,7 @@ class TestProvisionerExtended:
             from backend.routes.provisioner import provision_instance
 
             response_coro = provision_instance(
-                None,  # request
+                Request({"type": "http", "path": "/system/provision"}),
                 {"subscription_id": "sub-123", "account_id": "acc-123", "tier": "byok"},
                 "Bearer test-api-key",
                 mock_bg_tasks,

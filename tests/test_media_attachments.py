@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.models import ModelConfig
+from mindroom.llm.media import Video
 from mindroom.media_delivery import image_result
-from mindroom.tool_system.media_attachments import finalize_tool_media
+from mindroom.tool_system.media_attachments import finalize_tool_media, reusable_inline_video_attachment
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.test_attachments_tool import _tool_context
 from tests.test_media_delivery import image_bytes
@@ -212,3 +214,27 @@ def test_a_view_without_storage_or_with_more_than_one_image_is_returned_as_it_is
 
     assert finalized == result
     assert not list(tmp_path.glob("attachments/*.json"))
+
+
+def test_inline_video_does_not_reuse_a_handle_with_replaced_bytes(tmp_path: Path) -> None:
+    """Matching metadata is not proof that a retained handle still resolves to the viewed bytes."""
+    context = _tool_context(tmp_path, attachment_ids=("att_clip",))
+    original = tmp_path / "clip.mp4"
+    original.write_bytes(b"original")
+    record = register_local_attachment(
+        tmp_path,
+        original,
+        kind="video",
+        attachment_id="att_clip",
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+    )
+    assert record is not None
+    video = Video(id=record.attachment_id, content=b"original")
+    assert reusable_inline_video_attachment(context, video) == record.attachment_id
+
+    replacement = tmp_path / "replacement.mp4"
+    replacement.write_bytes(b"replaced")
+    replacement.replace(record.local_path)
+
+    assert reusable_inline_video_attachment(context, video) is None

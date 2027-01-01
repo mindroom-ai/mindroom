@@ -38,7 +38,9 @@ if TYPE_CHECKING:
 __all__ = [
     "attribute_openrouter_file_rejection",
     "body_retry_after",
+    "client_video_tool_rejection",
     "codex_inline_file_rejection",
+    "is_client_video_tool_rejection",
     "provider_error",
     "rejected_download_media",
     "rejected_media",
@@ -52,6 +54,7 @@ _PART_KINDS: dict[str, MediaKind] = {
     "input_audio": "audio",
     "video_url": "video",
     "input_video": "video",
+    "input_video_reference": "video",
     "file": "file",
     "input_file": "file",
 }
@@ -296,7 +299,26 @@ def codex_inline_file_rejection(
     return InlineFileRejection(ids, learning_route if ids else None)
 
 
-def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
+def client_video_tool_rejection(error: Exception) -> bool:
+    """Recognize the public Responses rejection of the client tool, not a rejection of a video or result."""
+    from openai import BadRequestError  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(error, BadRequestError):
+        return False
+    message, code, _, _ = _error_fields(error.body)
+    return is_client_video_tool_rejection(error.status_code, param=error.param, code=code, message=message)
+
+
+def is_client_video_tool_rejection(status: int, *, param: object, code: object, message: object) -> bool:
+    """Match the exact HTTP rejection before a private request's diagnostics are discarded."""
+    return status == 400 and (param, code, message) == (
+        "tools",
+        "invalid_value",
+        "The video tool is not supported by this model.",
+    )
+
+
+def rejected_media(  # noqa: C901, PLR0911, PLR0912 - one branch per wire diagnostic
     error: Exception,
     failure: ProviderError,
     body: Mapping[str, Any],
@@ -307,6 +329,7 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
     provider: str = "",
     endpoint: str | None = None,
     typed_content: bool = True,
+    video_reference_ids: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Return the ids of the attachments an SDK rejection names, among ``messages``, the ones the request ``body`` sent.
 
@@ -341,6 +364,10 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:
             if kind == "file" and tokens[-1:] != ["type"]:
                 return _files_like(part, body, messages, inline_file_ids, failure)
+            if video_reference_ids and part["type"] == "input_video_reference" and tokens[-1:] != ["type"]:
+                ref = part.get("video_id")
+                if isinstance(ref, str) and ref in video_reference_ids:
+                    return frozenset({video_reference_ids[ref]})
             return media_ids(messages, kind)
     if "download" in lowered and (at_url := _media_at_urls(text, messages)):
         return at_url

@@ -501,7 +501,7 @@ def _before_persist_attempt(
         run_context.turn,
         run,
         is_empty=is_empty,
-        tool_executions=record.tools or (),
+        tool_executions=record.editable_tools(),
         control_calls=controls,
         goal_started=_approved_goal_started(run_context, record),
     )
@@ -1510,7 +1510,7 @@ def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRu
         else paused.answer.text
     )
     state.separate_next_text = bool(state.assistant_text)
-    tools = paused.record.tools or ()
+    tools = paused.record.editable_tools()
     trace = with_stored_calls(paused.answer.tool_trace, tools)
     state.tool_tracker.restore_pending(trace)
     state.observed_tool_calls = len(trace)
@@ -2166,7 +2166,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 record=record,
-                tool_executions=tuple(record.tools or ()),
+                tool_executions=tuple(record.editable_tools()),
                 owner_run=restore_owner_run(record),
                 goal_started=goal_started,
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.

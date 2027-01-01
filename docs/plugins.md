@@ -1235,7 +1235,8 @@ Use the exact route path, including any trailing slash, because plugin routes do
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 
 - The router's `lifespan` and `on_event` startup and shutdown handlers never run; put such code in the plugin's [lifespan](#plugin-lifecycle).
-- A `GET` route answers `HEAD` with 405, as in any FastAPI app; list both in `@router.api_route(path, methods=["GET", "HEAD"])` if a client needs `HEAD`.
+- FastAPI uses the first matching `GET` route to answer `HEAD` without a body when no explicit `HEAD` route matches.
+  Over Matrix HTTP, the selected route still needs an allowed authentication dependency.
 - The `dependency_overrides` of MindRoom's main app do not reach plugin routes, so a test that overrides a dependency there does not change a plugin route.
 - `request.url_for` finds only the plugin's own route names, and `request.base_url` is the plugin's `/api/plugins/<name>/`.
   Over Matrix HTTP, return `request.url_for(...).path` for Matrix links; the generated host is an internal placeholder, not a direct HTTPS or WebSocket endpoint.

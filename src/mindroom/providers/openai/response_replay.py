@@ -8,15 +8,25 @@ is rebuilt from its canonical text and calls.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_items
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from mindroom.llm.messages import Message
 
-__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "recorded_output", "replay_safe_compaction"]
+__all__ = [
+    "RESPONSE_OUTPUT_KEY",
+    "assistant_replay_items",
+    "message_parts",
+    "output_text",
+    "recorded_output",
+    "replay_safe_compaction",
+]
 
 RESPONSE_OUTPUT_KEY = "mindroom_response_output"
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
@@ -76,6 +86,26 @@ def _function_call_items(message: Message) -> list[dict[str, Any]]:
     ]
 
 
+def message_parts(output: Sequence[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+    """Walk the content parts of assistant output items."""
+    return (
+        part
+        for item in output
+        if item.get("type") == "message" and isinstance(content := item.get("content"), list)
+        for part in content
+        if isinstance(part, Mapping)
+    )
+
+
+def output_text(output: Sequence[Mapping[str, Any]]) -> str:
+    """Read the assistant text of a canonical Responses output."""
+    return "".join(
+        text
+        for part in message_parts(output)
+        if part.get("type") == "output_text" and isinstance(text := part.get("text"), str)
+    )
+
+
 def _as_recorded(
     message: Message,
     output: list[dict[str, Any]],
@@ -91,14 +121,7 @@ def _as_recorded(
     reasoning = [item for item in output if item.get("type") == "reasoning"]
     if not reasoning or not all(item.get("encrypted_content") for item in reasoning):
         return None
-    text = "".join(
-        part.get("text", "")
-        for item in output
-        if item.get("type") == "message"
-        for part in item.get("content", [])
-        if part.get("type") == "output_text"
-    )
-    if text != (message.content or ""):
+    if output_text(output) != (message.content or ""):
         return None
     by_call_id = {call["call_id"]: call for call in calls}
     if not by_call_id.keys() <= {item.get("call_id") for item in output if item.get("type") == "function_call"}:

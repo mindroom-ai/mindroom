@@ -628,6 +628,7 @@ async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) ->
         [make_visible_message(sender=_SENDER, content=tagged), make_visible_message(sender=general_id, body="agreed")],
         entity_name_for_sender={general_id: "general"}.get,
         is_historical_sender=lambda _sender: False,
+        is_human_requester=lambda requester: requester == _SENDER,
         mover_id=general_id,
         display_names={},
         mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths_for(config)),

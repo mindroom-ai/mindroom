@@ -129,12 +129,11 @@ def personal_status_items(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[EnrichmentItem, ...]:
-    """Tell the model the status of the person who started this turn, while they have one."""
-    # A contact's counterparty, an agent writing to another agent, or automation can run as the person without being them.
+    """Tell the model an active status only when its owner wrote the message."""
     origin = envelope.origin
     if (
         origin.intent not in {TurnIntent.USER_MESSAGE, TurnIntent.ROUTER_HANDOFF}
-        or origin.acts_for_requester
+        or origin.speaker_id is not None
         or origin.automation_origin is not None
     ):
         return ()

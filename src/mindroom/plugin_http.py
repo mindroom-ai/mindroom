@@ -48,12 +48,6 @@ from mindroom.config.agent import RoomReplyMode  # noqa: TC001 - Pydantic resolv
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.entity_directory import entity_directory
-from mindroom.event_sources import (
-    EventSourceDeliveryReceipts,
-    EventSourceInactiveError,
-    EventSourceReceiptReadError,
-    normalize_receipt_filters,
-)
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
@@ -74,6 +68,12 @@ from mindroom.oauth.service import current_oauth_access_token, oauth_provider_se
 from mindroom.origins import allowed_client_origins
 from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_worker_relay import WorkerRelay, open_worker_relay
+from mindroom.reactive_triggers.event_sources import (
+    EventSourceDeliveryReceipts,
+    EventSourceInactiveError,
+    EventSourceReceiptReadError,
+    normalize_receipt_filters,
+)
 from mindroom.reactive_triggers.matching import is_human_room_trigger_actor
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -113,8 +113,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+    from mindroom.reactive_triggers.event_sources import EventSourceEmitter
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 

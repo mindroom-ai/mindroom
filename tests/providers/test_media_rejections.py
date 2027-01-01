@@ -38,10 +38,12 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
+from mindroom.llm.live_vision import LiveVision
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ToolSpec, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.media_delivery import image_result, video_result
 from mindroom.model_defaults import GROQ_HOST_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
@@ -84,7 +86,13 @@ from tests.providers.golden_support import (
     sse_response,
     streamed_reply,
 )
-from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, unsigned_jwt
+from tests.providers.openai_family_support import (
+    offered_video_ids,
+    openai_family_adapter,
+    provider_runtime,
+    unsigned_jwt,
+    video_adapter,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -562,6 +570,182 @@ async def test_compatible_proxy_with_authored_routing_does_not_learn_media_limit
     assert len(wire.requests) == 3
     assert wire.body(0)[field] == routing
     assert [sends(wire.body(i), b"mp4 video") for i in range(3)] == [True, False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("param", "screen"), [("tools", False), ("input", False), ("tools", True)])
+async def test_client_video_tool_rejection_retries_only_video_and_learns_the_exact_error(
+    tmp_path: Path,
+    param: str,
+    screen: bool,
+) -> None:
+    """Even with a live screen, an exact rejection keeps healthy siblings and teaches the route."""
+    family = replace(
+        FAMILIES["openai_responses"],
+        config={
+            **FAMILIES["openai_responses"].config,
+            "id": "gpt-6.3-astra-video-rejection" if screen else f"native-video-rejection-{param}",
+            "extra_kwargs": {},
+        },
+    )
+    rejection = _rejected(
+        {
+            "message": "The video tool is not supported by this model.",
+            "code": "invalid_value",
+            "type": "invalid_request_error",
+            "param": param,
+        },
+    )
+    wire = Wire(rejection, family.reply())
+    provider = pipeline_provider(family.adapter(tmp_path, wire))
+    prompt = Message(role="user", content=_PROMPT)
+    functions = Message(
+        role="assistant",
+        tool_calls=[
+            {"id": f"fc_{kind}", "call_id": f"call_{kind}", "function": {"name": "view_file", "arguments": "{}"}}
+            for kind in ("image", "video")
+        ],
+    )
+    receipts = [
+        Message(
+            role="tool",
+            tool_call_id=f"fc_{kind}",
+            content=json.dumps(
+                {
+                    "view_status": "ready",
+                    **({"view_kind": "video"} if kind == "video" else {}),
+                },
+            ),
+        )
+        for kind in ("image", "video")
+    ]
+    media = Message(
+        role="user",
+        content="Opened files",
+        images=[_PHOTO],
+        videos=[Video(content=b"original")],
+        files=[_REPORT] if screen else None,
+    )
+    tool = ToolSpec(name="view_file", description="View a file", parameters={"type": "object"}, strict=False)
+    jpeg = b"\xff\xd8\xffscreen-local\xff\xd9"
+    request = ModelRequest(
+        messages=[prompt, functions, *receipts, media],
+        tools=[tool],
+        portable_replay=True,
+        live_vision=LiveVision("turn", lambda: Image(mime_type="image/jpeg", content=jpeg)) if screen else None,
+    )
+
+    await complete(provider, request)
+    await complete(provider, request)
+
+    first, retry, following = (wire.body(i) for i in range(3))
+    assert [item["type"] for item in first["tools"]] == ["function", "video_read"]
+    screen_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    assert (screen_url in json.dumps(first)) == screen
+    assert retry["tools"] == first["tools"][:1]
+    assert "input_video_reference" not in json.dumps(retry)
+    assert sends(retry, b"PNG photo")
+    assert sends(retry, b"%PDF-1.4 report") == screen
+    assert screen_url not in json.dumps(retry)
+    statuses = {
+        item["call_id"]: json.loads(item["output"])["view_status"]
+        for item in retry["input"]
+        if item.get("type") == "function_call_output"
+    }
+    assert statuses == {"call_image": "ready", "call_video": "unsupported"}
+    assert ("input_video_reference" in json.dumps(following)) == (param != "tools")
+    assert json.loads(receipts[-1].content)["view_status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_live_screen_and_client_video_keep_the_narrow_audio_rejection(tmp_path: Path) -> None:
+    """Private screen diagnostics must not reach callers or turn an audio rejection into a blanket omission."""
+    rejection = _rejected(
+        {"message": "Audio input is not supported: private screen diagnostic", "code": "private-code"},
+    )
+    wire = Wire(rejection, rejection, FAMILIES["openai_responses"].reply())
+    adapter = video_adapter(tmp_path, wire.respond, "gpt-6.3-astra-screen-audio")
+    jpeg = Image(content=b"\xff\xd8\xffscreen-local\xff\xd9", mime_type="image/jpeg")
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO],
+        audio=[_CLIP],
+        videos=[Video(content=b"original")],
+    )
+    request = ModelRequest(messages=[message], live_vision=LiveVision("turn", lambda: jpeg))
+
+    with pytest.raises(ProviderError, match=r"^The client video request failed\.$") as caught:
+        await complete(adapter, request)
+    error = caught.value
+    assert error.provider_code is error.__context__ is error.__cause__ is None
+    assert error.media_rejection is not None
+    assert error.media_rejection.named_kinds == {"audio"}
+    assert "private" not in repr(vars(error))
+
+    retry_request = replace(request, live_vision=LiveVision("turn", lambda: jpeg))
+    answer = await complete(pipeline_provider(adapter), retry_request)
+
+    assert (answer.content, len(wire.requests)) == ("ok", 3)
+    first, retry = wire.body(1), wire.body(2)
+    assert jpeg.content is not None
+    screen_url = "data:image/jpeg;base64," + base64.b64encode(jpeg.content).decode()
+    assert screen_url in json.dumps(first)
+    assert screen_url not in json.dumps(retry)
+    assert "input_audio" in json.dumps(first)
+    assert "input_audio" not in json.dumps(retry)
+    assert sends(retry, b"PNG photo")
+    assert offered_video_ids(first) == offered_video_ids(retry) == ["vid_0_0"]
+    assert retry["tools"] == first["tools"]
+    assert "private screen diagnostic" not in json.dumps(retry)
+
+
+@pytest.mark.asyncio
+async def test_rejected_unretained_video_view_keeps_the_image_and_its_receipt(tmp_path: Path) -> None:
+    """An exact video rejection must not invalidate a successful image view in the same request."""
+    fixture = load_golden(FIXTURE_ROOT / "openai_chat" / "image_input.json")["input"]["messages"][-1]["images"][0]
+    image = image_result(base64.b64decode(fixture["content"]), metadata={"path": "photo.png"})
+    video = video_result(b"video", filename="clip.mp4", metadata={"path": "clip.mp4"})
+    assert image.images
+    assert video.videos
+    error = {"message": "Unsupported video content", "param": "input[7].content[2].video_id"}
+    wire = Wire(_rejected(error), FAMILIES["openai_responses"].reply())
+    provider = pipeline_provider(video_adapter(tmp_path, wire.respond, "viewed-media"))
+    sibling = video_result(b"other video", filename="other.mp4", metadata={"path": "other.mp4"})
+    messages = [
+        Message(role="user", content=_PROMPT),
+        Message(
+            role="assistant",
+            tool_calls=[
+                {"id": f"call_{index}", "function": {"name": "view_file", "arguments": "{}"}} for index in range(3)
+            ],
+        ),
+        *(
+            Message(role="tool", tool_call_id=f"call_{index}", content=result.content)
+            for index, result in enumerate((image, video, sibling))
+        ),
+        Message(
+            role="user",
+            content="Opened files",
+            images=list(image.images),
+            videos=[*video.videos, *sibling.videos],
+        ),
+    ]
+
+    answer = await complete(provider, ModelRequest(messages=messages))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == [
+        "input_text",
+        "input_image",
+        "input_video_reference",
+        "input_video_reference",
+    ]
+    assert user_parts(retry)[1:] == user_parts(first)[1:3]
+    receipts = [json.loads(item["output"]) for item in retry["input"][4:7]]
+    assert [receipt["view_status"] for receipt in receipts] == ["ready", "unsupported", "ready"]
+    assert "retained attachment" not in receipts[1]["message"]
 
 
 @pytest.mark.asyncio
@@ -2295,6 +2479,64 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 
     assert [part["type"] for part in user_parts(retry)] == kept
     assert prompt_text(retry) == _named(*named)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["sse-error", "failed-response", "http-video-param"])
+async def test_initial_video_request_rejection_keeps_healthy_siblings(tmp_path: Path, failure: str) -> None:
+    """Generic errors with wire attribution remove only the rejected kind before any client read."""
+    error = {"code": "failed_to_download_image", "message": "Unauthorized"}
+    if failure == "sse-error":
+        rejection = sse_response([{"type": "error", **error}], named=True)
+    elif failure == "failed-response":
+        rejection = _failed_response(error)
+    else:
+        rejection = _rejected({"message": "Invalid value", "param": "input[0].content[2].video_id"})
+    wire = Wire(rejection, FAMILIES["openai_responses"].reply())
+    adapter = video_adapter(tmp_path, wire.respond, f"video-rejected-{failure}")
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[Image(id="att_map", url="https://media.test/map.png")],
+        videos=[Video(content=b"video")],
+        files=[_REPORT],
+    )
+    answer = await complete(pipeline_provider(adapter), ModelRequest(messages=[message]))
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = (user_parts(wire.body(index)) for index in range(2))
+    assert [part["type"] for part in first] == ["input_text", "input_image", "input_video_reference", "input_file"]
+    assert retry[1:] == [first[1 if failure == "http-video-param" else 2], first[3]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", ["audio", "webp"])
+async def test_private_responses_failure_retries_only_the_bad_media(tmp_path: Path, reject: str) -> None:
+    """Sanitizing a native-video attempt must not drop the healthy video or erase a WebP format code."""
+    error = _RESPONSES_AUDIO_UNSUPPORTED if reject == "audio" else {"message": "Bad input", "code": "image_parse_error"}
+    wire = Wire(_rejected(error), FAMILIES["openai_responses"].reply())
+    provider = pipeline_provider(video_adapter(tmp_path, wire.respond, f"video-with-rejected-{reject}"))
+    message = Message(
+        role="user",
+        content=_PROMPT,
+        images=[_PHOTO if reject == "audio" else _webp_photo()],
+        audio=[_CLIP],
+        videos=[Video(content=b"video")],
+    )
+
+    answer = await complete(provider, ModelRequest(messages=[message]))
+
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert offered_video_ids(first) == offered_video_ids(retry) == ["vid_0_0"]
+    assert sends(first, b"RIFF clip")
+    assert sends(retry, b"RIFF clip") is (reject == "webp")
+    [first_image] = [part["image_url"] for part in user_parts(first) if part["type"] == "input_image"]
+    [retry_image] = [part["image_url"] for part in user_parts(retry) if part["type"] == "input_image"]
+    if reject == "audio":
+        assert retry_image == first_image
+    else:
+        assert first_image.startswith("data:image/webp;base64,")
+        assert retry_image.startswith("data:image/png;base64,")
 
 
 @pytest.mark.asyncio

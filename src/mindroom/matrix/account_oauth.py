@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, PositiveInt, StringConstraints
 
 from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_public_homeserver
 from mindroom.origins import is_loopback_host, normalized_origin
-from mindroom.tls_trust import verifying_ssl_context
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

@@ -14,8 +14,8 @@ import certifi
 import httpx
 import pytest
 
-from mindroom.http_pool import LoopHttpPool, stateless_http_client
-from mindroom.tls_trust import httpx_ssl_context
+from mindroom.outbound_http.pool import LoopHttpPool, stateless_http_client
+from mindroom.outbound_http.tls_trust import httpx_ssl_context
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -51,6 +51,8 @@ __all__ = [
 logger = get_logger(__name__)
 
 _MIN_SCAN_INTERVAL_SECONDS = 30.0
+# Keep failed requested scans from spinning when ordinary spacing is disabled.
+_MIN_SCAN_RETRY_SECONDS = 1.0
 # A scan is CPU-bound Python in a worker thread, so it holds the GIL the event loop needs.
 # Spacing scan starts by ten scan durations keeps a slow scan from starving the loop.
 _SCAN_SPACING_FACTOR = 10.0
@@ -313,11 +315,12 @@ class BudgetMonitor:
     caps: BudgetCaps = field(init=False)
     _snapshot: SpendSnapshot | None = field(default=None, init=False)
     _snapshot_fingerprint: str | None = field(default=None, init=False)
+    # generated_at dates the collection, not when its result became visible to replies.
+    _snapshot_published_at: datetime | None = field(default=None, init=False)
     # The scan fingerprint of the config the latest sync applied.
     _synced_fingerprint: str | None = field(default=None, init=False)
-    # Costs of finished replies per canonical requester that the snapshot does not cover: those recorded before the
-    # running or latest scan started, which that scan covers once it completes, and those recorded since.
-    _costs_before_scan: dict[str, float] = field(default_factory=dict, init=False)
+    _scan_in_flight: bool = field(default=False, init=False)
+    # Costs of finished replies per canonical requester that the latest successful scan does not cover.
     _costs_since_scan: dict[str, float] = field(default_factory=dict, init=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _loop: SupervisedLoop = field(init=False)
@@ -331,7 +334,9 @@ class BudgetMonitor:
         """Refresh when enabled and forget the last scan when budgets are disabled."""
         if config.budgets is None:
             self._snapshot = self._snapshot_fingerprint = self._synced_fingerprint = None
+            self._snapshot_published_at = None
             self._wake.clear()
+            self._costs_since_scan.clear()
             # An in-flight scan predates usage recorded with budgets off and must not publish after re-enable.
             await self._loop.stop()
             return
@@ -361,9 +366,14 @@ class BudgetMonitor:
         user_id = budget_user_id(requester_id, config, self.runtime_paths)
         if user_id is None:
             return
-        if started_at is None or month_bounds(started_at)[0] != month_bounds(self.clock())[0]:
-            cost_usd = None
-        if cost_usd is None:
+        # A scan may already have read this turn's usage, or prices may have changed since it began.
+        if (
+            cost_usd is None
+            or started_at is None
+            or month_bounds(started_at)[0] != month_bounds(self.clock())[0]
+            or self._scan_in_flight
+            or (self._snapshot_published_at is not None and started_at < self._snapshot_published_at)
+        ):
             self._request_scan()
         elif cost_usd:
             self._costs_since_scan[user_id] = self._costs_since_scan.get(user_id, 0.0) + cost_usd
@@ -385,16 +395,8 @@ class BudgetMonitor:
         return 0.0 if snapshot is None else self._spend_with_replies(snapshot, user_id)
 
     def _spend_with_replies(self, snapshot: SpendSnapshot, user_id: str) -> float:
-        """Return ``user_id``'s spend in ``snapshot`` plus the costs replies reported since the scan behind it started.
-
-        That scan dropped every cost recorded before it started, so the costs left fall in its month. A reply that
-        finished while it ran may also be in ``snapshot`` until the next scan.
-        """
-        return (
-            snapshot.spend_usd.get(user_id, 0.0)
-            + self._costs_before_scan.get(user_id, 0.0)
-            + self._costs_since_scan.get(user_id, 0.0)
-        )
+        """Return the snapshot's spend plus exact costs for replies it has not counted."""
+        return snapshot.spend_usd.get(user_id, 0.0) + self._costs_since_scan.get(user_id, 0.0)
 
     def status(self) -> _BudgetStatus:
         """Return budget settings with month-to-date spend for each spender and each user with a cap."""
@@ -404,11 +406,7 @@ class BudgetMonitor:
         budgets = config.budgets
         period_start, period_end = month_bounds(self.clock())
         snapshot = self._current_snapshot()
-        spenders = (
-            set(snapshot.spend_usd) | set(self._costs_before_scan) | set(self._costs_since_scan)
-            if snapshot is not None
-            else set()
-        )
+        spenders = set(snapshot.spend_usd) | set(self._costs_since_scan) if snapshot is not None else set()
         caps = self.caps.entries()
         users = []
         for user_id in spenders | set(caps):
@@ -450,7 +448,7 @@ class BudgetMonitor:
 
     async def _run(self) -> None:
         last_scan_started: float | None = None
-        last_scan_seconds = 0.0
+        interval = 0.0
         while True:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=self.tick_seconds)
@@ -461,7 +459,6 @@ class BudgetMonitor:
             if not self._wake.is_set() and not self._scan_due(last_scan_started):
                 continue
             if last_scan_started is not None:
-                interval = max(self.min_scan_interval_seconds, self.scan_spacing_factor * last_scan_seconds)
                 delay = last_scan_started + interval - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -471,7 +468,11 @@ class BudgetMonitor:
             self._wake.clear()
             timing = await self._scan(requested=requested)
             if timing is not None:
-                last_scan_started, last_scan_seconds = timing
+                last_scan_started, scan_seconds, needs_retry = timing
+                interval = max(self.min_scan_interval_seconds, self.scan_spacing_factor * scan_seconds)
+                if requested and needs_retry:
+                    interval = max(interval, _MIN_SCAN_RETRY_SECONDS)
+                    self._request_scan()
 
     def _scan_due(self, last_scan_started: float | None) -> bool:
         """Return whether no scan was attempted yet, none of this month completed, or reconciliation is due."""
@@ -481,31 +482,34 @@ class BudgetMonitor:
             or time.monotonic() - last_scan_started >= self.reconcile_seconds
         )
 
-    async def _scan(self, *, requested: bool) -> tuple[float, float] | None:
-        """Refresh spend and return start and duration for spacing, or None if budgets are off."""
+    async def _scan(self, *, requested: bool) -> tuple[float, float, bool] | None:
+        """Refresh spend and return timing and whether to retry a request, or None if budgets are off."""
         config = self.config_provider()
         if config is None or config.budgets is None:
             return None
-        # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
-        # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
-        # brings the fallback forward by about one reply.
-        for user_id, cost_usd in self._costs_since_scan.items():
-            self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
-        self._costs_since_scan = {}
         fallback_started = time.monotonic()
+        self._scan_in_flight = True
         try:
             fingerprint = _scan_fingerprint(config, self.runtime_paths)
             snapshot, (scan_started, scan_seconds) = await asyncio.to_thread(self._collect, config, self.clock())
-        except Exception:
-            logger.warning("budget_scan_failed", exc_info=True)
-            # No worker timing: enforce only the minimum interval.
-            return fallback_started, 0.0
+        except Exception as exc:
+            snapshot = exc
+            # No worker timing: use the minimum interval.
+            scan_started, scan_seconds = fallback_started, 0.0
+        finally:
+            self._scan_in_flight = False
         if isinstance(snapshot, Exception):
             # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=snapshot)
-            return scan_started, scan_seconds
+            return scan_started, scan_seconds, True
+        busy = requested and snapshot.sources_busy
+        if busy and self._snapshot_fingerprint == fingerprint:
+            prior = self._current_snapshot()
+            if prior is not None and prior.period_start == snapshot.period_start:
+                return scan_started, scan_seconds, True
         self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
-        self._costs_before_scan = {}
+        self._snapshot_published_at = self.clock()
+        self._costs_since_scan.clear()
         logger.info(
             "budget_scan_completed",
             requested=requested,
@@ -513,7 +517,7 @@ class BudgetMonitor:
             scanned_sources=snapshot.scanned_sources,
             unavailable_sources=snapshot.unavailable_sources,
         )
-        return scan_started, scan_seconds
+        return scan_started, scan_seconds, busy
 
     def _collect(self, config: Config, now: datetime) -> tuple[SpendSnapshot | Exception, tuple[float, float]]:
         result: SpendSnapshot | Exception

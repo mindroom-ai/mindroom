@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import interactive
 from mindroom import streaming as streaming_mod
@@ -1168,6 +1169,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         yield  # pragma: no cover
 
     with (
+        capture_logs() as logs,
         patch("mindroom.streaming.edit_message_result", new=gateway.edit),
         pytest.raises(StreamingDeliveryError if terminal == "error" else asyncio.CancelledError) as raised,
     ):
@@ -1186,6 +1188,11 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
     if terminal == "error":
         assert isinstance(raised.value, StreamingDeliveryError)
         assert str(raised.value.error) == "Provider failed"
+        [failure] = [event for event in logs if event["event"] == "Streaming response failed"]
+        assert failure["error_type"] == "RuntimeError"
+        assert failure["error_frames"]
+        assert "exc_info" not in failure
+        assert str(raised.value.error) not in repr(failure)
     else:
         assert raised.value.args == (_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
     assert gateway.ops == []

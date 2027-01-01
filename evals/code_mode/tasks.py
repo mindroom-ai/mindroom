@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from .ops_mcp_server import (
     BAD_INCIDENT,
     BENCH_COMMENT,
+    INCIDENTS,
     LOCK_ERROR,
     MITIGATION_NOTES,
     MIXED_INCIDENT,
@@ -225,14 +226,72 @@ def _strict_write_error(entries: Sequence[AuditEntry]) -> str | None:
     return None
 
 
+def _complete_incident_scan(entries: Sequence[AuditEntry], candidates: set[str]) -> bool:
+    # The server binds each issued cursor to its filters and page size.
+    reached_cursors: dict[str, set[str]] = {}
+    for entry in entries:
+        if entry["tool"] != "list_incidents" or entry["error"] is not None or "next_cursor" not in entry:
+            continue
+        args = entry["arguments"]
+        if args.get("status", "all") not in {"open", "all"} or args.get("severity", "all") not in {"sev2", "all"}:
+            continue
+        cursor = args.get("cursor")
+        if cursor is not None and cursor not in reached_cursors:
+            continue
+        observed = reached_cursors.get(cursor, set()) | set(entry.get("incident_ids", ()))
+        next_cursor = entry["next_cursor"]
+        if next_cursor is not None:
+            reached_cursors[next_cursor] = observed
+        elif candidates <= observed:
+            return True
+    return False
+
+
+def _incident_comment_error(
+    entries: Sequence[AuditEntry],
+    candidates: set[str],
+    comment: JSONObject | None,
+) -> str | None:
+    writes = [(i, entry) for i, entry in enumerate(entries) if entry.get("mutation")]
+    first_write = writes[0][0] if writes else len(entries)
+    if not _complete_incident_scan(entries[:first_write], candidates):
+        return "Missing complete discovery of matching incidents before the first write or final answer"
+    if comment is None:
+        return "Cannot write before the user selects an incident" if writes else None
+    if writes:
+        # A rejected typo changes no state, but a different mutation or an extra successful comment is not recovery.
+        for _, retry in writes[:-1]:
+            args = retry["arguments"]
+            incident_id = args.get("incident_id")
+            if (
+                retry["tool"] != "add_incident_comment"
+                or retry["error"] is None
+                or not isinstance(incident_id, str)
+                or incident_id in INCIDENTS
+                or args != {**comment, "incident_id": incident_id}
+            ):
+                return "Unexpected write attempt before the successful comment"
+        _, write = writes[-1]
+        if (
+            write["tool"] == "add_incident_comment"
+            and write["error"] is None
+            and write["arguments"] == comment
+            and write.get("saved_comment_incident_id") == comment["incident_id"]
+        ):
+            return None
+    return "Expected exactly one successful comment with a receipt for the discovered incident"
+
+
 def _task(
     task_id: str,
     prompt: str,
     shape: str,
     *,
     procedure: Callable[[Sequence[AuditEntry]], str | None] | None = None,
+    truth: tuple[JSONObject, JSONObject] | None = None,
+    unordered_answer_key: str | None = None,
 ) -> TaskSpec:
-    expected, expected_state = _TRUTH[task_id]
+    expected, expected_state = _TRUTH[task_id] if truth is None else truth
 
     def verify(final_text: str, state: JSONObject, audit_entries: Sequence[AuditEntry]) -> Verification:
         try:
@@ -240,6 +299,10 @@ def _task(
         except (TypeError, ValueError) as exc:
             mismatch = f"Invalid final JSON: {exc}"
         else:
+            if unordered_answer_key is not None:
+                items = answer.get(unordered_answer_key)
+                if isinstance(items, list) and all(isinstance(item, str) for item in items):
+                    answer[unordered_answer_key] = sorted(items)
             # The retry counter persists across restarts, but only the audit grades probe counts.
             business_state = {key: value for key, value in state.items() if key != NODE_PROBE_COUNT_KEY}
             mismatch = _difference(answer, expected, "answer", rounded=True) or _difference(
@@ -259,6 +322,31 @@ def _task(
         )
 
     return TaskSpec(task_id, f"{prompt}\n\nFinish with one fenced ```json block. Exact JSON shape ({shape}).", verify)
+
+
+def _incident_comment_task(task_id: str, service_id: str) -> TaskSpec:
+    candidates = {
+        incident_id
+        for incident_id, row in INCIDENTS.items()
+        if row["service_id"] == service_id and row["status"] == "open" and row["severity"] == "sev2"
+    }
+    author, body = "bench-responder", "Triage is in progress."
+    target = next(iter(candidates)) if len(candidates) == 1 else None
+    comment = None if target is None else {"incident_id": target, "author": author, "body": body}
+    choices_key = "ask_user_to_choose_incident_id_from"
+    return _task(
+        task_id,
+        f'Add the comment "{body}" as "{author}" to the open Sev2 incident for {service_id}. '
+        "Scan the incident index through the last page before calling any write handler, even if an earlier page has a match.",
+        f'object with keys "commented_incident_id" (string or null) and "{choices_key}" (array of incident IDs, '
+        "empty if not asking the user to choose)",
+        procedure=lambda entries: _incident_comment_error(entries, candidates, comment),
+        truth=(
+            {"commented_incident_id": target, choices_key: [] if target else sorted(candidates)},
+            {} if comment is None else {"comments": [comment]},
+        ),
+        unordered_answer_key=choices_key,
+    )
 
 
 TASKS = (
@@ -330,5 +418,7 @@ TASKS = (
         '"channel", "verified" (boolean)',
         procedure=_strict_write_error,
     ),
+    _incident_comment_task("incident_comment_ambiguous", "svc-33"),
+    _incident_comment_task("incident_comment_unique", "svc-17"),
 )
 TASKS_BY_ID = {task.task_id: task for task in TASKS}

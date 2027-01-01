@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from inspect import signature
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
+from structlog.testing import capture_logs
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
@@ -114,6 +116,34 @@ def test_brightdata_youtube_videos_submits_correct_dataset_id(monkeypatch: pytes
     assert get_calls[0]["url"] == "https://api.brightdata.com/datasets/v3/snapshot/snap-yt-1"
     assert isinstance(result, str)
     assert json.loads(result) == [{"title": "Demo Video"}]
+
+
+def test_brightdata_verbose_search_keeps_the_query_out_of_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The provider gets the encoded query while ordinary and verbose records contain only safe fields."""
+    post = Mock(return_value=SimpleNamespace(status_code=200, text="provider result"))
+    monkeypatch.setattr(requests, "post", post)
+    toolkit = brightdata_tools()(api_key="test-key", verbose=True)
+    query = "invented-query 猫"
+
+    with capture_logs() as logs:
+        result = toolkit.brightdata("search_engine", query=query)
+
+    assert result == "provider result"
+    assert json.loads(post.call_args.kwargs["data"]) == {
+        "url": "https://www.google.com/search?q=invented-query%20%E7%8C%AB&num=10",
+        "zone": "serp_api",
+        "format": "raw",
+        "data_format": "markdown",
+    }
+    assert logs == [
+        {
+            "event": "brightdata_search_engine",
+            "log_level": "info",
+            "engine": "google",
+            "query_shape": {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False},
+        },
+        {"event": "brightdata_request", "log_level": "info", "status_code": 200},
+    ]
 
 
 def test_brightdata_screenshot_returns_raw_png_bytes_in_tool_value(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,6 +296,69 @@ async def test_browserbase_actions_connect_only_to_the_service_session(
     assert await tool.browserbase("get_page_content") == "Test content"
     browserbase_sessions.create.assert_called_once_with(project_id="p")
     connect.assert_awaited_once_with(session.connect_url)
+
+
+def test_oxylabs_sdk_rate_limit_logs_status_not_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The real SDK logs an HTTP status without echoing the posted search or response."""
+    query = "invented search"
+
+    def send(_session: requests.Session, request: requests.PreparedRequest, **_kwargs: object) -> requests.Response:
+        assert isinstance(request.body, (str, bytes))
+        assert json.loads(request.body)["query"] == query
+        response = requests.Response()
+        response.url = request.url
+        response.status_code = 429
+        response.reason = "Too Many Requests"
+        response.encoding = "utf-8"
+        response._content = f"private response echo: {query}".encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    toolkit = oxylabs_tools()(username="u", password="p")  # noqa: S106
+    with caplog.at_level(logging.ERROR, logger="oxylabs.internal.api"):
+        result = toolkit.oxylabs("search_google", query=query)
+
+    assert json.loads(result) == {"tool": "search_google", "query": query, "results": []}
+    assert "429" in caplog.text
+    assert "private response echo" not in caplog.text
+    assert "invented search" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("action", "source", "result_tool", "prefix"),
+    [
+        ("search_google", "google", "search_google", "Google search failed"),
+        ("search_amazon", "amazon", "search_amazon_products", "Amazon search failed"),
+    ],
+)
+def test_oxylabs_search_failure_keeps_error_in_result_only(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["search_google", "search_amazon"],
+    source: str,
+    result_tool: str,
+    prefix: str,
+) -> None:
+    """The tools preserve SDK error messages in results but log only safe fields."""
+    query = "invented search 雪"
+    fake_sdk = ModuleType("oxylabs")
+    client = SimpleNamespace(**{source: SimpleNamespace(scrape_search=Mock(side_effect=ValueError(query)))})
+    fake_sdk.RealtimeClient = Mock(return_value=client)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "oxylabs", fake_sdk)
+    toolkit = oxylabs_tools()(username="u", password="p")  # noqa: S106
+
+    with capture_logs() as logs:
+        result = toolkit.oxylabs(action, query=query)
+
+    assert json.loads(result) == {"tool": result_tool, "error": f"{prefix}: {query}", "context": {"query": query}}
+    [event] = logs
+    assert event["log_level"] == "error"
+    assert event["error_type"] == "ValueError"
+    assert event["query_shape"] == {"chars": len(query), "lines": 1, "triple_backticks": 0, "ascii": False}
+    assert "exc_info" not in event
+    assert query not in repr(event)
 
 
 def test_oxylabs_and_spider_actions_preserve_payloads(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -16,22 +16,26 @@ classifiers = [
 dynamic = [ "version" ]
 dependencies = [
   "aiohttp>=3.13.3",
-  "anthropic>=2.11,<3",
+  # 2.19 shortens the default streaming read timeout (the 2.18 replay fixtures also match byte-for-byte).
+  "anthropic>=2.11,<2.19",
   "anyio>=4.10",
   # Authlib 1.8 moved its HTTPX client to httpx2, which oauth/providers.py now uses.
   "authlib>=1.9.9",
+  # The isolated OpenAI video decoder reads container data through a seekable bytes stream.
+  "av>=19",
   # Backport of Python 3.14's compression.zstd (PEP 784).
   "backports-zstd>=1; python_version<'3.14'",
   "certifi>=2026.4.22",
   # Click 8.5 drops `typer.Argument(help=...)` text from Typer 0.25's `--help`.
   "click<8.5",
   "cron-descriptor>=1.4.5",
-  "croniter>=7",
+  # 8 changes the next run of saved schedules combining a day of month and a special weekday (e.g. L5).
+  "croniter>=7,<8",
   "cryptography>=47",
   # Tool descriptions and parameter descriptions come from docstrings (tool_system/tool_schema.py).
   "docstring-parser>=0.18",
   # Matrix HTTP uses the public iter_route_contexts() helper to inspect included routers.
-  "fastapi>=0.165.2",
+  "fastapi>=0.170.0",
   "google-auth>=2.40.3",
   # 3.x sends through httpx2 and defaults the Gemini Developer API to v1; our clients keep v1beta (providers/gemini).
   "google-genai>=3.6",
@@ -45,7 +49,7 @@ dependencies = [
   "json5>=0.13",
   "jsonschema>=4.26",
   "markdown-it-py>=4",
-  "mcp[cli]>=2.3,<3",
+  "mcp[cli]>=2.4.1",
   "mdit-py-plugins>=0.5",
   # Owned to-device transport requires the durable NIO API.
   "mindroom-nio[e2e]==1.5.2",
@@ -85,7 +89,7 @@ name = "mindroom team"
 agent_manager = []
 agentql = [
   "agentql",
-  "playwright",
+  "playwright<1.66",
 ]
 airflow = []
 apify = [
@@ -114,7 +118,7 @@ bitbucket = [
   "requests",
 ]
 boxd = [
-  "boxd>=0.3.8,<1",
+  "boxd>=0.3.8",
 ]
 brandfetch = [
   "httpx>=0.27",
@@ -124,11 +128,12 @@ brightdata = [
 ]
 browser_mcp = []
 browser = [
-  "playwright",
+  # 1.66 enables focus emulation despite no_defaults=True, so background CDP tabs appear visible.
+  "playwright<1.66",
 ]
 browserbase = [
   "browserbase",
-  "playwright",
+  "playwright<1.66",
 ]
 cal_com = [
   "pytz",
@@ -212,7 +217,8 @@ fal = [
 file = []
 file_generation = [
   "python-docx>=1.2",
-  "reportlab",
+  # 5.1.1 requires Pillow 13, incompatible with the legacy Composio and MoviePy extras.
+  "reportlab<5.1.1",
 ]
 filesystem = []
 financial_datasets_api = [
@@ -231,7 +237,7 @@ github = [
   "pygithub>=2.10",
 ]
 github_copilot = [
-  "microsoft-copilot-sdk~=2.0.4",
+  "microsoft-copilot-sdk>=2.0.4",
 ]
 gmail = [
   "google-api-python-client>=2.178",
@@ -304,11 +310,11 @@ knowledge_excel = [
   "xlrd>=2.0.2",
 ]
 knowledge_graph = [
-  # TODO(https://github.com/getzep/graphiti/pull/2322): Graphiti's [relate] pins 1.0.1, which holds the GIL
-  # during store opens; 1.5.0 releases it. When our Graphiti version includes the fix, restore [relate],
-  # align the direct relate-db pin (the lazy loader checks it), and remove the temporary fulltext adaptation.
-  "graphiti-core==0.32.1",
-  "relate-db==1.5.0",
+  # Graphiti's [relate] still pins 1.0.1, which holds the GIL while opening stores.
+  # TODO(https://github.com/getzep/graphiti/pull/2322): restore [relate] once it pins a compatible, nonblocking release.
+  # Keep the tested Graphiti API and RelateDB store format paired for lazy installs as well as uv sync.
+  "graphiti-core==1.0.1",
+  "relate-db==1.7.0",
 ]
 kubernetes = [
   "kubernetes>=37",
@@ -324,14 +330,12 @@ lumalabs = [
 ]
 matrix_api = []
 matrix_calls = [
-  # 1.8.9 runs on OpenAI SDK 3. Each release pins livekit exactly (1.8.9 to 1.8.10 on 1.1.21, 1.8.11 on 1.2.0), and the
-  # call tests cover the audio mixer of the locked one. 1.8.12 changes GPT Live delegation events and transcript
-  # delivery, which the call agent does not follow yet.
-  "livekit-agents[openai]>=1.8.9,<1.8.12",
+  # 1.8.13 delays untimed caller turn boundaries from 0.8s to 2s, weakening desktop barge-in.
+  "livekit-agents[openai]>=1.8.12,<1.8.13",
 ]
 matrix-e2ee = []
 matrix_live_video = [
-  "aiortc>=1.17.2,<1.18",
+  "aiortc>=1.18.1",
 ]
 matrix_message = []
 matrix_room = []
@@ -541,7 +545,7 @@ repository = "https://github.com/mindroom-ai/mindroom"
 [dependency-groups]
 dev = [
   "aioresponses>=0.7.8",
-  "hatchling==1.32.4",
+  "hatchling==1.33.0",
   "hypothesis>=6.161.1",
   "license-expression>=30.4.4",
   "markdown>=3.10.2",
@@ -558,7 +562,8 @@ dev = [
   "pytest-timeout>=2.4",
   "pytest-xdist>=3.8",
   "requests>=2.32.4",
-  "ruff>=0.12.5",
+  # Ruff 0.16 enables thousands of new diagnostics under ALL; migrate those separately.
+  "ruff>=0.15.22,<0.16",
   "tach>=0.34.1",
   "ty>=1",
   "vulture>=2.16",
@@ -570,10 +575,10 @@ desktop-helper = [
   "aiohttp>=3.13.3",
   "certifi",
   "httpx>=0.27",
-  "mcp[cli]>=2.3,<3",
+  "mcp[cli]>=2.4.1",
   "mindroom-nio[e2e]",
   "pillow>=10.2",
-  "playwright",
+  "playwright<1.66",
   "pyinstaller==6.22.3",
   "pyobjc-framework-applicationservices>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-cocoa>=12.2.1; sys_platform=='darwin'",
@@ -597,9 +602,8 @@ version_scheme = "no-guess-dev"
 
 [tool.uv]
 override-dependencies = [
-  # composio-core 0.7.21 declares Pillow<11,>=10.2.0.
-  # The locked Pillow 10.4.0 has no cp314 Linux wheels.
-  # On Python 3.14 it source-builds against zlib, so use Pillow 11.x there.
+  # Composio 0.7.22 needs Pillow <11, whose latest release has no Python 3.14 Linux wheels.
+  # Preserve the Python 3.14 wheel override until the legacy Composio SDK can be migrated.
   "pillow>=10.2,<11; python_version < '3.14'",
   "pillow>=11,<12; python_version >= '3.14'",
 ]
@@ -611,22 +615,22 @@ override-dependencies = [
 # Locked dependencies that publish only sdists build with setuptools; keep wheel pinned for
 # isolated builds, and pin the requests build requirements used by googlemaps.
 build-constraint-dependencies = [
-  "certifi==2026.7.22",
-  "charset-normalizer==3.5.2",
+  "certifi==2026.11.20",
+  "charset-normalizer==3.5.3",
   "editables==0.6",
   "hatch-vcs==0.5.0",
-  "hatchling==1.32.4",
-  "idna==3.20",
-  "packaging==26.3",
+  "hatchling==1.33.0",
+  "idna==3.22",
+  "packaging==26.4",
   "pathspec==1.1.1",
-  "pluggy==1.6.0",
+  "pluggy==1.7.0",
   "requests==2.34.2",
   "setuptools-scm==10.3.4",
-  "setuptools==84.0.0",
-  "tomlkit==0.15.1",
+  "setuptools==84.2.1",
+  "tomlkit==0.15.3",
   "trove-classifiers==2026.9.21.13",
-  "urllib3==2.8.0",
-  "vcs-versioning==2.5.0",
+  "urllib3==2.8.1",
+  "vcs-versioning==2.6.0",
   "wheel==0.48.0",
 ]
 

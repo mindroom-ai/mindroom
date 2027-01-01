@@ -22,12 +22,12 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_sources import EventSourceContext, EventSourceEmitter
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.reactive_triggers import dispatch as reactive_dispatch
+from mindroom.reactive_triggers.event_sources import EventSourceContext, EventSourceEmitter
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, TriggerEvent
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError

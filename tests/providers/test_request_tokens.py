@@ -76,6 +76,8 @@ _TRANSPORT_KEYS = frozenset(
         "image_url",
         "audio_url",
         "video_url",
+        "video_id",
+        "execution",
         "file_id",
         "file_data",
         "file_uri",

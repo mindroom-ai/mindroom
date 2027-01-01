@@ -17,16 +17,17 @@ dependencies = [
   "cachetools>=6.2",
   "cryptography>=48",
   "email-validator>=2",
-  "fastapi>=0.104.1",
+  "fastapi>=0.165.2",
   "limits>=5.5",
   "prometheus-client>=0.22.1",
   "prometheus-fastapi-instrumentator>=7.1",
   "pydantic>=2.13.3",
-  "pyjwt[crypto]>=2.10",
+  "pyjwt[crypto]>=2.14",
   "python-dotenv>=1",
   "pyyaml>=6.0.2",
   "slowapi>=0.1.9",
-  "stripe>=7",
+  # Stripe 15 removed mapping methods used by webhook, checkout and backfill projections.
+  "stripe>=14.4.2,<15",
   "supabase>=2.18.1",
   "uvicorn[standard]>=0.24",
 ]
@@ -54,11 +55,11 @@ include = [
 # uv sync reads these through uv.lock; its editable install of this project adds editables.
 build-constraint-dependencies = [
   "editables==0.6",
-  "hatchling==1.32.4",
-  "packaging==26.3",
+  "hatchling==1.33.0",
+  "packaging==26.4",
   "pathspec==1.1.1",
-  "pluggy==1.6.0",
-  "tomlkit==0.15.1",
+  "pluggy==1.7.0",
+  "tomlkit==0.15.3",
   "trove-classifiers==2026.9.21.13",
 ]
 

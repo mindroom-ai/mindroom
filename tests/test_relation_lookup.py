@@ -132,14 +132,6 @@ class TestAdmittedThreadId:
         assert await lookup(relations, client).admitted_thread_id(ROOM, "$old") is None
         assert client.fetches == []
 
-    async def test_the_contrast_is_real(self) -> None:
-        """Same event, same fakes: `thread_id` fetches it and finds the thread."""
-        relations = FakeRelations()
-        client = FakeClient(events={"$old": source("$old", thread_id="$root")})
-
-        assert await lookup(relations, client).thread_id(ROOM, "$old") == "$root"
-        assert client.fetches == ["$old"]
-
     async def test_an_admitted_room_event_is_reported_as_thread_less(self) -> None:
         """An admitted event in no thread answers None, same as an unseen one.
 

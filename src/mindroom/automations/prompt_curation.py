@@ -24,7 +24,7 @@ from mindroom.config.resolution import entity_model_name
 from mindroom.logging_config import get_logger
 from mindroom.memory.file_backend import read_scope_memory_files
 from mindroom.path_confinement import read_regular_file_within_root
-from mindroom.preload_cap import cap_preload_text
+from mindroom.prompt_rendering.preload import cap_preload_text
 from mindroom.providers.registry import model_token_counter
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import finish_loading

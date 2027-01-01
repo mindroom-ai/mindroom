@@ -25,7 +25,7 @@ Inbound Matrix turn pipeline (paths relative to src/mindroom)::
       -> turns/dispatch.py
            -> selections: hand back to turns/interactive_selection.py to start the response
            -> other turns: merge claims, prepare context, and recheck access
-                -> command_turn_executor.py for commands; otherwise turn_policy.py decides ignore, route, or respond
+                -> commands/turn_executor.py for commands; otherwise turn_policy.py decides ignore, route, or respond
                 -> turn_store.py records a pending response in event_journal/turn_rows.py before handoff
       -> response_runner.py (take the conversation lock, prepare the response, and run it)
            -> response_payload_preparation.py calls inbound_turn_normalizer.py to register queued media

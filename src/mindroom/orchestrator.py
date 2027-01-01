@@ -70,7 +70,6 @@ from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_
 from mindroom.hooks.execution import emit, has_service_bot_ready_hooks, service_bot_ready_emission
 from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
-from mindroom.http_pool import runtime_http_pool
 from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
@@ -89,6 +88,8 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory.auto_flush import MemoryAutoFlushService
 from mindroom.memory.runtime import bind_memory, retire_memory
+from mindroom.orchestration.startup_maintenance import StartupMaintenanceController
+from mindroom.outbound_http.pool import runtime_http_pool
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -110,7 +111,6 @@ from mindroom.runtime_state import (
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.skill_learning.runner import SkillReviewRunner
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
-from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
@@ -148,7 +148,12 @@ from .orchestration.agent_state_migration import agent_state_prerequisites_error
 from .orchestration.api_only import apply_api_only_config, require_offline_storage
 from .orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from .orchestration.computer_runtime import ComputerRuntimeCoordinator
-from .orchestration.config_lifecycle import ConfigReloadLifecycle, load_published_config, load_startup_config
+from .orchestration.config_lifecycle import (
+    ConfigReloadLifecycle,
+    hold_published_config,
+    load_published_config,
+    load_startup_config,
+)
 from .orchestration.config_updates import (
     catalog_change_restarts,
     catalog_refresh_restarts,
@@ -198,7 +203,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
     from types import FrameType
 
@@ -211,6 +216,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.storage_format import VolumeFormatStatus
+    from mindroom.tool_jobs.execution_authority import JobCall
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
     from .config.main import Config
     from .constants import RuntimePaths
@@ -347,7 +354,7 @@ class _SignalAwareUvicornServer(uvicorn.Server):
     async def on_tick(self, counter: int) -> bool:
         """End the main loop once the runtime requests shutdown, always through Uvicorn's shutdown.
 
-        Uvicorn skips its shutdown, and so the app's, when `should_exit` is already set as startup ends.
+        Older supported Uvicorn versions skip lifespan shutdown if `should_exit` is already set as startup ends.
         """
         return self._shutdown_requested.is_set() or await super().on_tick(counter)
 
@@ -402,6 +409,7 @@ class _MultiAgentOrchestrator:
     _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    _agent_keys_edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
@@ -1213,6 +1221,33 @@ class _MultiAgentOrchestrator:
         """Return the incoming config during reload teardown, otherwise the published config."""
         return self._incoming_reload_config or self.config
 
+    def hold_published_config(self, runtime_paths: RuntimePaths) -> AbstractContextManager[Config]:
+        """Hold the editor and broker's published config for a synchronous Agent Keys operation."""
+        if runtime_paths != self.runtime_paths:
+            msg = "The published configuration is unavailable for this runtime."
+            raise ValueError(msg)
+        return hold_published_config(runtime_paths, api_enabled=self.api_enabled)
+
+    @asynccontextmanager
+    async def hold_agent_keys_edit_config(self) -> AsyncIterator[None]:
+        """Serialize approved Agent Keys writes without waiting behind a config update."""
+        async with self._agent_keys_edit_lock:
+            # Reload may be draining this job, so refuse rather than waiting behind it.
+            try:
+                async with asyncio.timeout(0):
+                    await self._config_update_lock.acquire()
+            except TimeoutError:
+                msg = "Runtime configuration is being updated; the edit was not saved."
+                raise ValueError(msg) from None
+            try:
+                yield
+            finally:
+                self._config_update_lock.release()
+
+    def authorize_retained_tool_call(self, config: Config, owner: ToolExecutionIdentity, call: JobCall) -> None:
+        """Recheck the call's exact grant against the supplied policy without reading another config."""
+        self._tool_job_runtime.authorize_execution_for_config(config, owner, call.tool, call.arguments)
+
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
         if self.config_reload.shutting_down:
@@ -1301,7 +1336,7 @@ class _MultiAgentOrchestrator:
         logger.info("Initializing multi-agent system...")
 
         config = self.config
-        await preload_matrix_call_dependencies(config)
+        await preload_matrix_call_dependencies(config, self.runtime_paths)
         freeze_startup_heap()
         staged = await self._prepare_startup_plugins(config)
         async with self._plugin_publication(staged):
@@ -2305,7 +2340,8 @@ async def _run_api_server(  # noqa: C901, PLR0915
         script_runtime.bind_api(gateway_url)
         orchestrator.matrix_http_target = target
         if borrowed is not None:
-            # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
+            # The watcher sets should_exit directly, so only schedule it once binding succeeds.
+            # Older Uvicorn skips lifespan shutdown if should_exit is set when startup returns.
             holder_watcher = asyncio.create_task(
                 server.watch_api_socket_holder(borrowed.lease),
                 name="api_socket_holder_watch",

@@ -15,10 +15,10 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.constants import TURN_RESTRICTIONS_KEY
-from mindroom.event_sources import EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
+from mindroom.reactive_triggers.event_sources import EventSourceRegistry
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE

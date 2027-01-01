@@ -41,7 +41,7 @@ from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_visual_patch_version
-from mindroom.providers.openai.responses_wire import ConversationDigest, _responses_input, _responses_replay
+from mindroom.providers.openai.responses_wire import ConversationDigest, _responses_input, request_replay
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
@@ -63,7 +63,7 @@ _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 def _replayed_input(adapter: ResponsesAdapter, messages: list[Message]) -> list[Any]:
     """Return the ``input`` an explicitly replayed request on ``adapter`` sends for ``messages``."""
     return _responses_input(
-        _responses_replay(messages, store=False, portable_replay=True, native_compaction=None),
+        request_replay(adapter.wire, ModelRequest(messages=messages, portable_replay=True)),
         cache_system_prompt=adapter.settings.cache_system_prompt,
         explicit_breakpoint=adapter.wire.explicit_breakpoint,
         provider=adapter.identity.provider,
@@ -524,12 +524,7 @@ def test_a_chained_request_charges_the_reasoning_of_the_runs_own_answers(
     )
     follow_up = Message(role="user", content="Book it.")
     request = ModelRequest(messages=(question, answer, follow_up))
-    assert _responses_replay(
-        request.messages,
-        store=True,
-        portable_replay=False,
-        native_compaction=None,
-    ).previous_response_id
+    assert request_replay(adapter.wire, request).previous_response_id
 
     unreasoned = replace(answer, metrics=MessageMetrics())
     assert adapter.request_tokens(request) - _sized(adapter, question, unreasoned, follow_up) == charged

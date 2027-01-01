@@ -136,7 +136,7 @@ async def _view_file(
     file_access: FileAccess,
     raw_path: str,
 ) -> bool:
-    result = media_delivery_module.view_agent_image(raw_path, workspace=workspace, file_access=file_access)
+    result = media_delivery_module.view_agent_media(raw_path, workspace=workspace, file_access=file_access)
     return bool(result.images)
 
 

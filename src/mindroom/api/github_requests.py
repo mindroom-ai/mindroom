@@ -30,7 +30,6 @@ from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import authenticated_client_user_id, presented_session
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
-from mindroom.http_pool import LoopHttpPool, stateless_http_client
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_status,
@@ -38,6 +37,7 @@ from mindroom.oauth.credential_lifecycle import (
     oauth_verified_claim,
 )
 from mindroom.oauth.providers import OAuthProviderError
+from mindroom.outbound_http.pool import LoopHttpPool, stateless_http_client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine

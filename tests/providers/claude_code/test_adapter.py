@@ -29,7 +29,6 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.pricing import PricedModel
-from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -65,11 +64,13 @@ from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.claude_code.settings import ClaudeCodeTarget
+from mindroom.providers.claude_sdk_process import ClaudeProcess
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed as completed_turn
 from tests.providers.bare_adapter import drain, drain_into, turn_clock_origin
+from tests.providers.claude_code.fake_claude import option_value
 from tests.providers.claude_code.support import (
     CONVERSATION,
     LOOKUP,
@@ -236,23 +237,20 @@ async def test_claude_code_starts_isolated_with_mindroom_system_prompt_and_the_u
     [spawn] = cli.events("spawn")
     args = spawn["args"]
     assert spawn["system_prompt"] == "You are the test agent."
-    assert args[args.index("--model") : args.index("--model") + 2] == ["--model", "claude-invented-1"]
-    assert args[args.index("--tools") : args.index("--tools") + 2] == ["--tools", ""]
-    assert args[args.index("--permission-mode") : args.index("--permission-mode") + 2] == [
-        "--permission-mode",
-        "dontAsk",
-    ]
-    assert args[args.index("--effort") : args.index("--effort") + 2] == ["--effort", "low"]
-    assert json.loads(args[args.index("--settings") + 1]) == {"disableAllHooks": True}
+    assert option_value(args, "--model") == "claude-invented-1"
+    assert option_value(args, "--tools") == ""
+    assert option_value(args, "--permission-mode") == "dontAsk"
+    assert option_value(args, "--effort") == "low"
+    settings = option_value(args, "--settings")
+    assert settings is not None
+    assert json.loads(settings) == {"disableAllHooks": True}
     for flag in ("--strict-mcp-config", "--no-session-persistence", "--include-partial-messages"):
         assert flag in args
-    assert "--resume" not in args
-    assert "--mcp-config" not in args
-    assert "--allowedTools" not in args
-    assert args[args.index("--thinking") : args.index("--thinking") + 2] == ["--thinking", "adaptive"]
-    assert "--thinking-display" in args
-    assert "--setting-sources=" in args
-    assert not {"--add-dir", "--plugin-dir"} & set(args)
+    for flag in ("--resume", "--mcp-config", "--allowedTools", "--add-dir", "--plugin-dir"):
+        assert option_value(args, flag) is None
+    assert option_value(args, "--thinking") == "adaptive"
+    assert option_value(args, "--thinking-display") == "summarized"
+    assert option_value(args, "--setting-sources") == ""
     assert spawn["cwd"] == str(cli.storage_root / "claude_code" / "cwd")
     assert int(spawn["tool_timeout"]) > 30 * 60 * 1000
     # A call that waits long stays a call, which the model does not go on without.
@@ -317,7 +315,7 @@ async def test_a_tool_turn_parks_the_process_and_its_results_continue_the_same_t
     )
     assert tool["_meta"]["anthropic/alwaysLoad"] is True
     args = cli.events("spawn")[0]["args"]
-    assert args[args.index("--allowedTools") + 1] == "mcp__mindroom__*"
+    assert option_value(args, "--allowedTools") == "mcp__mindroom__*"
 
 
 async def test_a_failed_tool_result_reaches_claude_code_as_an_error(tmp_path: Path) -> None:
@@ -593,8 +591,8 @@ async def test_a_request_with_tools_disabled_offers_claude_code_no_tools(tmp_pat
     await _closed()
 
     args = cli.events("spawn")[0]["args"]
-    assert "--mcp-config" not in args
-    assert "--allowedTools" not in args
+    assert option_value(args, "--mcp-config") is None
+    assert option_value(args, "--allowedTools") is None
     # Such a request is a one-off, such as a summary: nothing continues its process.
     assert SESSIONS.resting == {}
     assert len(cli.events("exit")) == 1
@@ -609,7 +607,8 @@ async def test_a_summary_request_starts_claude_code_without_a_thinking_setting(t
     await complete(provider, summary)
 
     args = cli.events("spawn")[0]["args"]
-    assert not {"--thinking", "--thinking-display", "--max-thinking-tokens"} & set(args)
+    for flag in ("--thinking", "--thinking-display", "--max-thinking-tokens"):
+        assert option_value(args, flag) is None
     assert provider.context_key(plain) != provider.context_key(summary)
 
 

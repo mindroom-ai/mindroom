@@ -541,7 +541,7 @@
     "functions": [
       {
         "name": "attachment",
-        "description": "Manage conversation attachments.\n- `list`: list context attachments (optional `attachment_id` filter).\n- `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/video/document (<=20 MiB) into model context.\n- `register`: register a local file at `path` as a context `attachment_id`.\n- `inline_image`: upload an image by `attachment_id` or `path` (not both; optional `alt`) and return `markdown` for a reply or `matrix_message` (on refusal, use `matrix_message(action=\"send\", attachments=[...])`; never use placeholder URLs).",
+        "description": "Manage conversation attachments.\n- `list`: list context attachments (optional `attachment_id` filter).\n- `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/document (<=20 MiB) or original video (<=64 MiB) into model context.\n- `register`: register a local file at `path` as a context `attachment_id`.\n- `inline_image`: upload an image by `attachment_id` or `path` (not both; optional `alt`) and return `markdown` for a reply or `matrix_message` (on refusal, use `matrix_message(action=\"send\", attachments=[...])`; never use placeholder URLs).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -586,7 +586,7 @@
       },
       {
         "name": "view_file",
-        "description": "View an image in your own model context without posting or invoking another model.\nTo view an attachment ID, use attachment(action=\"get\", attachment_id=..., view=True) instead.\nPNG, JPEG, GIF and WebP images are supported, up to 20 MiB and 40 million pixels.\nLarge images are resized to 2048 pixels; animation uses its first frame, with disclosure.\nThe source path and a reusable attachment handle are retained when available.\nUse read_file for ordinary text/code; use matrix_message only when sharing is requested.",
+        "description": "View an image or video in model context without posting.\nTo view an attachment ID, use attachment(action=\"get\", attachment_id=..., view=True) instead.\nImages (PNG, JPEG, GIF, WebP) are limited to 20 MiB and 40 million pixels.\nLarge images shrink to 2048 pixels; animation shows only its first frame.\nVideo keeps the original bytes (up to 64 MiB, or 10 MiB when viewed in a worker) and needs a provider that can read it.\nReturns a reusable attachment handle where supported.\nUse read_file for ordinary text/code; use matrix_message only when sharing is requested.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2200,16 +2200,16 @@
               "type": "string"
             },
             "type": {
-              "default": "png",
-              "description": "Image format for the screenshot. Default is png.",
+              "description": "Image format for the screenshot. If unset, inferred from the filename extension, otherwise png.",
               "type": "string",
               "enum": [
                 "png",
-                "jpeg"
+                "jpeg",
+                "webp"
               ]
             },
             "filename": {
-              "description": "File name to save the screenshot to. Defaults to `page-{timestamp}.{png|jpeg}` if not specified. Prefer relative file names to stay within the output directory.",
+              "description": "File name to save the screenshot to. Defaults to `page-{timestamp}.{png|jpeg|webp}` if not specified. Prefer relative file names to stay within the output directory.",
               "type": "string"
             },
             "fullPage": {
@@ -2237,7 +2237,6 @@
             }
           },
           "required": [
-            "type",
             "scale"
           ],
           "additionalProperties": false
@@ -5560,10 +5559,14 @@
     "functions": [
       {
         "name": "list_egress_credentials",
-        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.",
+        "description": "List Agent Keys services, credential status and manage_url. Call with no arguments for status. For rule edits, managers can pass rules_for=<service ID> to read numbered rules.\nAfter credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.\nsource: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). Select separate_account with X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.",
         "parameters": {
           "type": "object",
-          "properties": {},
+          "properties": {
+            "rules_for": {
+              "type": "string"
+            }
+          },
           "required": []
         },
         "strict": false,
@@ -5612,7 +5615,7 @@
       },
       {
         "name": "edit_egress_service",
-        "description": "Propose an edit to a personal user-authored API-key service, keeping its key and rules.\nUse a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),\n`display_name`, and `description`. Propose at most two changes per card; changing the restriction needs\nits own card so the warning fits. A managed conversation job asks the user to approve the exact changes.",
+        "description": "Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.\nUse list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:\n{\"rule\":{\"action\":\"add\",\"host\":\"api.example.test\",\"path_prefix\":\"/v1\",\"auth\":{\"type\":\"bearer\"}}}\n{\"rule\":{\"action\":\"update\",\"number\":2,\"auth\":{\"type\":\"header\",\"name\":\"X-Key\"}}}\n{\"rule\":{\"action\":\"remove\",\"number\":2}}\nUpdate changed fields only (host, port, path_prefix, whole auth). Header/query require name.\nPersonal only: {\"display_name\":\"...\",\"description\":\"...\"} (either or both), or {\"restrict_to_rules\":true}.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -12300,7 +12303,7 @@
       },
       {
         "name": "script_write",
-        "description": "Start or cancel a background Python script.\n- `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools via `mindroom-agent tools call TOOLKIT FUNCTION '{...}'` or `mindroom.script_sdk.MindRoomTools().call(\"toolkit\", \"function\", ...)`.\n- `cancel`: revoke tool access and stop one owned run.",
+        "description": "Start or cancel a background Python script.\n- `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools from Python with `from mindroom.workflow import tool; tool(\"toolkit\", \"function\", ...)` or from shell with `mindroom-agent tools call TOOLKIT FUNCTION '{...}'`.\n- `cancel`: revoke tool access and stop one owned run.",
         "parameters": {
           "type": "object",
           "properties": {

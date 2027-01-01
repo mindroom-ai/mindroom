@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_rendering.templates import render_prompt_template
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config

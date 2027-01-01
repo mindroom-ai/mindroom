@@ -123,6 +123,7 @@ Each agent, room, and requester may make 12 calls per 30 seconds, and each attac
 Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, and `attachment_ids`, `filename`, and `has_tool_trace` when present.
 `reply_to_event_id` identifies a direct reply on an unedited message and is never inferred from a thread fallback or an edit.
 `sender` is the Matrix account that sent the event, while `original_sender` can name the requester behind a trusted send (including an ordinary agent send) or an automation owner without implying they wrote the text.
+For a verified named handoff, `sender` is the agent that wrote it and `handoff_requester` replaces `original_sender` to identify the human who requested the work.
 `automation_origin` identifies the kind of trusted automation, such as a schedule or trigger, even when relayed; `hook_source` identifies the hook when present.
 Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
 `read` omits raw event content and tool traces.

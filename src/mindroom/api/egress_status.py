@@ -32,6 +32,7 @@ from mindroom.egress_broker.oauth_source import (
     shared_worker_oauth,
     shared_worker_unavailable_status,
 )
+from mindroom.egress_broker.rule_summaries import EgressRuleLocation
 from mindroom.egress_broker.secrets import EgressServiceStatus, OAuthAccess, OAuthStatus, service_status
 from mindroom.egress_broker.user_services import (
     MAX_RULES_PER_SERVICE,
@@ -54,7 +55,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.api.config_lifecycle import ApiSnapshot
-    from mindroom.config.egress_broker import EgressAuth
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
@@ -70,8 +70,6 @@ __all__ = [
     "AuditRecordResponse",
     "EgressOAuthProviderOption",
     "EgressPresetResponse",
-    "EgressRuleLocation",
-    "EgressRuleSummary",
     "EgressSourceStatus",
     "EgressValidation",
     "GitHubAppRepositories",
@@ -93,7 +91,6 @@ __all__ = [
     "require_access_offered",
     "require_egress_broker_enabled",
     "resolve_agent_keys_scope",
-    "rule_summaries",
     "service_oauth_provider",
 ]
 
@@ -220,62 +217,19 @@ def agent_services(
     config: Config,
     manager: CredentialsManager,
     target: ResolvedWorkerTarget,
+    *,
+    strict: bool = False,
 ) -> dict[str, EgressService]:
-    """Return the services one agent's scope offers that agent: `effective_services`, less those its `agents` leave out.
+    """Return the effective services that serve this agent, optionally refusing unreadable stored services.
 
     The Connections page lists and accepts these; the dashboard, which an administrator uses, lists every service.
     """
-    return services_for_agent(effective_services(config, manager, target), target.routing_agent_name)
-
-
-class EgressRuleLocation(BaseModel):
-    """Where one rule applies: its host, port, and path prefix."""
-
-    host: str
-    port: int | None
-    path_prefix: str
-
-
-type _EgressAuthKind = Literal["bearer", "basic", "header", "query", "template"]
-
-
-class EgressRuleSummary(EgressRuleLocation):
-    """Where one rule applies and how it sends the key, for a client that shows what a service covers.
-
-    `auth_type` is `bearer`, `basic`, `header`, `query`, or `template` (a header whose value is a template other than
-    the bare key), and `auth_name` the header or query parameter name (null for `bearer` and `basic`). Both are null
-    for a `restrict_only` service, which sends nothing. Never the key, a template's text, or a basic username.
-    """
-
-    auth_type: _EgressAuthKind | None
-    auth_name: str | None
-
-
-def _auth_summary(service: EgressService, auth: EgressAuth | None) -> tuple[_EgressAuthKind | None, str | None]:
-    if service.restrict_only or auth is None:
-        return None, None
-    if auth.type in {"bearer", "basic"}:
-        return auth.type, None
-    if auth.type == "header" and auth.template != "{secret}":
-        return "template", auth.name
-    return auth.type, auth.name
-
-
-def rule_summaries(service: EgressService) -> list[EgressRuleSummary]:
-    """Describe where a service's rules apply and how each sends the key, in rule order."""
-    summaries = []
-    for rule in service.rules:
-        auth_type, auth_name = _auth_summary(service, rule.auth)
-        summaries.append(
-            EgressRuleSummary(
-                host=rule.host,
-                port=rule.port,
-                path_prefix=rule.path_prefix,
-                auth_type=auth_type,
-                auth_name=auth_name,
-            ),
-        )
-    return summaries
+    services = (
+        effective_config(config.egress_broker, manager, target, strict=True).services
+        if strict
+        else effective_services(config, manager, target)
+    )
+    return services_for_agent(services, target.routing_agent_name)
 
 
 class EgressPresetResponse(BaseModel):

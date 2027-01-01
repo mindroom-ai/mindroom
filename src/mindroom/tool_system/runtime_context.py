@@ -218,6 +218,9 @@ class ToolRuntimeContext:
     _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
+    _trusted_attachment_ids: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
+    # Only this session's incoming/runtime IDs were rechecked against the current fork cut at approval.
+    _attachment_approval_session_id: str | None = field(default=None, kw_only=True, repr=False)
     automation_origin: str | None = None
     # Only reply contexts collect contributions; member and delegated views share the reply's list.
     _memory_exposures: list[MemoryExposure] | None = field(default=None, kw_only=True, repr=False, compare=False)
@@ -593,6 +596,7 @@ class ToolRuntimeSupport:
             room=self.resolver.cached_room(target.room_id),
             storage_path=self.storage_path,
             attachment_ids=tuple(attachment_ids or ()),
+            _trusted_attachment_ids=source_envelope._trusted_attachment_ids if source_envelope is not None else (),
             fork_parent_scopes=frozenset(fork_parent_scopes),
             hooks=replace(self.hook_context.bindings(), registry=plugins.hooks),
             correlation_id=correlation_id,
@@ -726,7 +730,8 @@ class CallOutputStream:
         self.attached = self.closed = False
         # Set once the command's exit arrived. ``stopped`` says that the runner ended it for a cancel and saw its
         # whole process group gone; a command that ended on its own may have left processes running.
-        self.ended = asyncio.Event()
+        self._exit_seen = threading.Event()
+        self.ended = asyncio.Event()  # Wake an async stop waiter; this can lag behind the exit itself.
         self.stopped = False
         # Writes one chunk (its number, base64 bytes, and whether stdin ends after it) to the command's stdin and
         # returns whether stdin takes more; set once the call's worker request is on its way.
@@ -736,7 +741,7 @@ class CallOutputStream:
         """Queue one frame from the worker call's thread; the frames of a call nobody reads any more are dropped."""
         if frame.get("t") == "exit":
             self.stopped = bool(frame.get("cancelled"))
-            self._loop.call_soon_threadsafe(self.ended.set)
+            self.note_exit()
             if self.stopped:
                 return
         queued = asyncio.run_coroutine_threadsafe(self.frames.put(frame), self._loop)
@@ -747,6 +752,22 @@ class CallOutputStream:
                     queued.result(timeout=1.0)
             if queued.done():
                 queued.result()
+
+    @property
+    def exit_seen(self) -> bool:
+        """Whether the worker thread has already observed an exit, independently of the async wake."""
+        return self._exit_seen.is_set()
+
+    def note_exit(self) -> None:
+        """Record the runner's exit even when delivery of its frame must wait for output files."""
+        if not self.exit_seen:
+            self._exit_seen.set()
+            self._loop.call_soon_threadsafe(self.ended.set)
+
+    async def wait_for_exit(self) -> None:
+        """Wait until the worker observes an exit, without waiting on a queued wake if it already did."""
+        if not self.exit_seen:
+            await self.ended.wait()
 
     def close(self) -> None:
         """Drop the frames nobody reads any more, which also wakes the worker call's thread that waits to add one."""

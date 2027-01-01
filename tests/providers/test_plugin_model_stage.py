@@ -103,9 +103,13 @@ def test_selector_only_change_drains_responses(raw: tuple[dict[str, Any], Runtim
         assert plan.requires_response_drain
 
 
-def test_provider_repr_omits_stage_settings(raw: tuple[dict[str, Any], RuntimePaths]) -> None:
+@pytest.mark.parametrize("with_fallback", [False, True])
+def test_provider_repr_omits_stage_settings(raw: tuple[dict[str, Any], RuntimePaths], *, with_fallback: bool) -> None:
     """Do not expose free-form plugin settings in a provider diagnostic."""
     data, paths = raw
+    if with_fallback:
+        model = data["models"]["default"]
+        data["models"] = {"default": {**model, "fallbacks": ["backup"]}, "backup": model}
     settings = {"sample": "sample-setting-not-for-repr"}
     config = Config.model_validate({**data, "plugins": [{"path": data["plugins"][0], "settings": settings}]})
     generation = prepare_plugins(config, paths)

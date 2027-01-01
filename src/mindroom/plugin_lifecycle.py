@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
+    from mindroom.reactive_triggers.event_sources import EventSource, EventSourceEmitter, EventSourceRegistry
     from mindroom.tool_system.plugins import PluginRoutesApp
 
 __all__ = ["PluginLifecycle", "PluginLifespan", "PluginLifespans"]

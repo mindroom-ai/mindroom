@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import StrEnum
 from time import time
 from typing import TYPE_CHECKING, Any, Literal
@@ -205,6 +205,53 @@ _TOOL_FIELDS = {_STORED_TOOL_KEYS.get(item.name, item.name): item.name for item 
 # Each tool-execution field's default, ``MISSING`` for the call's id and name, which every stored dict holds.
 _TOOL_DEFAULTS = {item.name: item.default for item in _STORED_TOOL_FIELDS}
 
+
+@dataclass(frozen=True, slots=True)
+class SettledTool:
+    """An immutable tool row owned by a checkpointed loop, never by a dispatcher or a session reader.
+
+    A large result lives outside its row JSON, so the row can share the string held by the result message.
+    The digest describes the value, not whether it was written or which run owns its row.
+    """
+
+    row: str
+    digest: bytes
+    external_result: bool
+    tool_call_id: str
+    result: str | None
+    is_error: bool | None
+    stop_after_call: bool
+    owner_run_option: str | None
+    counts_as_tool_failure: bool
+    human_approved: bool
+    approved_worker_digest: str | None
+    # Only the first checkpoint snapshot carries a full encoding when PostgreSQL needs one for the digest.
+    checkpoint_row: str | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def is_paused(self) -> Literal[False]:
+        """Pending approvals never become settled values."""
+        return False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Decode an independent projection, reusing only the immutable payload."""
+        data = json.loads(self.row)
+        if self.external_result:
+            data["result"] = self.result
+        return data
+
+    def editable(self) -> ToolExecution:
+        """Return a working execution, including the live fields its durable row omits."""
+        return replace(
+            ToolExecution.from_dict(self.to_dict()),
+            tool_call_id=self.tool_call_id,
+            result=self.result,
+            counts_as_tool_failure=self.counts_as_tool_failure,
+            human_approved=self.human_approved,
+            approved_worker_digest=self.approved_worker_digest,
+        )
+
+
 _DENIED_WITHOUT_REASON = "Not approved by requester"
 
 
@@ -312,7 +359,7 @@ class _RunRecordCommon:
     model_provider: str | None = None
     model_name: str | None = None
     messages: list[Message] = field(default_factory=list)
-    tools: list[ToolExecution] | None = None
+    tools: list[ToolExecution | SettledTool] | None = None
     # How many of ``tools`` do not count toward the run's tool-call limit: e.g. calls naming no offered function,
     # calls from a cut-off response, or calls skipped because an earlier stage paused. A resume counts the rest.
     uncounted_tool_calls: int = 0
@@ -360,7 +407,27 @@ class _RunRecordCommon:
     @property
     def requirements(self) -> list[RunRequirement]:
         """Return what the run waits on: a requirement for each of its paused tool entries, in call order."""
-        return [RunRequirement(tool) for tool in self.tools or () if tool.is_paused]
+        return [RunRequirement(tool) for tool in self.tools or () if isinstance(tool, ToolExecution) and tool.is_paused]
+
+    def editable_tools(self) -> list[ToolExecution]:
+        """Project any settled entries; active entries keep their dispatcher identity."""
+        return [tool.editable() if isinstance(tool, SettledTool) else tool for tool in self.tools or ()]
+
+    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
+        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
+        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
+            return None
+        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
+        if latest is None:
+            return folded_answer
+        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
+            return text
+        # A peer continuation can deliberately end with a successful stop-after-call tool.
+        if folded_answer is not None and any(
+            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
+        ):
+            return folded_answer
+        return None
 
     @property
     def handover_content(self) -> str | None:
@@ -547,22 +614,6 @@ class RunRecord(_RunRecordCommon):
         detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
         return detail if isinstance(detail, str) else None
 
-    def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
-        """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""
-        if self.status is not RunStatus.completed or self.error is not None or self.loop_stop_reason is not None:
-            return None
-        latest = next((message for message in reversed(self.messages) if is_own_model_message(message)), None)
-        if latest is None:
-            return folded_answer
-        if not latest.tool_calls and latest.meta.cut_off_text is None and (text := latest.authored_text()).strip():
-            return text
-        # A peer continuation can deliberately end with a successful stop-after-call tool.
-        if folded_answer is not None and any(
-            tool.stop_after_call and tool.is_error is False for tool in self.tools or ()
-        ):
-            return folded_answer
-        return None
-
     def unfinished_handoff(self, cause: str | None = None) -> str:
         """Describe an unsuccessful handoff, distinguishing any visible partial text from the cause."""
         if (
@@ -690,7 +741,7 @@ def run_tool_executions(record: AnyRunRecord) -> list[ToolExecution]:
     leader almost always synthesizes text around a member's truncated call.
     """
     members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
-    return [*(record.tools or ()), *(tool for member in members for tool in member.tools or ())]
+    return [*record.editable_tools(), *(tool for member in members for tool in member.editable_tools())]
 
 
 __all__ = [
@@ -706,6 +757,7 @@ __all__ = [
     "RunRecord",
     "RunRequirement",
     "RunStatus",
+    "SettledTool",
     "TeamRunRecord",
     "ToolExecution",
     "decode_provider_calls",

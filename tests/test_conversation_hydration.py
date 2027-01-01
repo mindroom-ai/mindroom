@@ -208,6 +208,7 @@ class FakeClient:
     # Events the server refuses to this account, by event ID, with the errcode
     # it refuses them with.
     hidden_events: dict[str, str] = field(default_factory=dict)
+    event_failure_statuses: dict[str, list[int]] = field(default_factory=dict)
 
     def decrypt_event(self, event: nio.MegolmEvent) -> nio.Event:
         """Decrypt one event, or refuse the way nio refuses.
@@ -245,6 +246,10 @@ class FakeClient:
         """Return one stored event."""
         del room_id
         self.event_calls += 1
+        if statuses := self.event_failure_statuses.get(event_id):
+            error = nio.RoomGetEventError("Server unavailable")
+            error.http_status = statuses.pop(0)
+            return error
         if event_id in self.hidden_events:
             errcode = self.hidden_events[event_id]
             return nio.RoomGetEventError(f"{errcode}: Event not found.", errcode)
@@ -2062,6 +2067,187 @@ class DirectRelationsOnly(FakeClient):
 
 
 @dataclass
+class ConcurrentDirectRelations(DirectRelationsOnly):
+    """Record which fallback reads are live and let a test release them out of order."""
+
+    before_lookup: Callable[[str], Awaitable[None]] | None = None
+    started: list[str] = field(default_factory=list)
+    finished: list[str] = field(default_factory=list)
+    active: int = 0
+    peak: int = 0
+
+    async def room_get_event_relations(
+        self,
+        *,
+        room_id: str,
+        event_id: str,
+        rel_type: RelationshipType | None = None,
+        direction: nio.MessageDirection = nio.MessageDirection.back,
+        recurse: bool = False,
+        minimum_recursion_depth: int | None = None,
+    ) -> AsyncIterator[nio.Event]:
+        """Pause direct reply lookups without changing the recursive walk or depth probe."""
+        lookup = rel_type is not None and event_id != "$root"
+        if lookup:
+            self.started.append(event_id)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if lookup and self.before_lookup is not None:
+                await self.before_lookup(event_id)
+            async for event in super().room_get_event_relations(
+                room_id=room_id,
+                event_id=event_id,
+                rel_type=rel_type,
+                direction=direction,
+                recurse=recurse,
+                minimum_recursion_depth=minimum_recursion_depth,
+            ):
+                yield event
+        finally:
+            if lookup:
+                # Closing a transport may itself await I/O.
+                await asyncio.sleep(0)
+                self.active -= 1
+                self.finished.append(event_id)
+
+
+def concurrent_reply_edits(
+    count: int,
+    before_lookup: Callable[[str], Awaitable[None]] | None = None,
+) -> ConcurrentDirectRelations:
+    """Serve reply edits only from the direct fallback lookups."""
+    return ConcurrentDirectRelations(
+        before_lookup=before_lookup,
+        events={"$root": raw("$root", "the question")},
+        relations={
+            "$root": [raw(f"$reply{i}", f"reply {i}", ts=2_000 + i, thread_id="$root") for i in range(count)],
+            **{
+                f"$reply{i}": [raw(f"$edit{i}", f"edited {i}", ts=3_000 + i, replaces=f"$reply{i}")]
+                for i in range(count)
+            },
+        },
+    )
+
+
+class TestConcurrentReplyEditFallback:
+    """A shallower recursive walk still fetches and installs just the chosen edits."""
+
+    @pytest.mark.parametrize(("max_requests", "unreadable"), [(7, False), (9, False), (9, True)])
+    async def test_out_of_order_lookups_respect_priority_and_bounds(
+        self,
+        alice: PrincipalStore,
+        max_requests: int,
+        unreadable: bool,
+    ) -> None:
+        """An unfinished reply and explicitly requested edits come before the ordinary fallback."""
+        sixth_started = asyncio.Event()
+
+        async def before_lookup(event_id: str) -> None:
+            if event_id == "$reply0":
+                await sixth_started.wait()
+            elif event_id == "$reply5":
+                sixth_started.set()
+
+        client = concurrent_reply_edits(9, before_lookup)
+        client.relations["$root"][0] = stream_raw(
+            "$reply0",
+            "Thinking...",
+            STREAM_STATUS_PENDING,
+            ts=2_000,
+            thread_id="$root",
+        )
+        client.relations["$reply0"] = [completed_ending("$edit0", target="$reply0", ts=3_000)]
+        if unreadable:
+            client.relations["$reply5"] = [
+                encrypted("$hidden", ts=3_100, relates_to={"rel_type": "m.replace", "event_id": "$reply5"}),
+            ]
+
+        async with asyncio.timeout(3):
+            complete = await hydrator(alice, client, max_requests=max_requests).rewalk(
+                room_id=ROOM,
+                thread_id="$root",
+                edits_of={"$reply1"},
+                unreadable_is_missing=True,
+            )
+
+        chosen = [0, 1, 8, 7, 6, 5, 4, 3, 2][:max_requests]
+        assert client.started == [f"$reply{i}" for i in chosen]
+        assert client.finished[0] != client.started[0]
+        assert client.peak == 6
+        assert client.relation_calls == max_requests + 2  # The recursive walk and its depth probe.
+        assert await revisions(alice, "$root") == [
+            "$root",
+            *[f"$edit{i}" if i in chosen and not (unreadable and i == 5) else f"$reply{i}" for i in range(9)],
+        ]
+        assert complete is (max_requests == 9 and not unreadable)
+        assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root") is complete
+
+    async def test_strict_export_counts_unreadable_edits_across_batches(self, alice: PrincipalStore) -> None:
+        """Export refuses unreadable edits and counts each session only once across batches."""
+        client = concurrent_reply_edits(8)
+        for index, session in ((7, "shared"), (6, "other"), (1, "shared")):
+            reply = f"$reply{index}"
+            edit = encrypted(f"$hidden{index}", relates_to={"rel_type": "m.replace", "event_id": reply})
+            edit["content"]["session_id"] = f"private-session-{session}"
+            client.relations[reply] = [edit]
+
+        with pytest.raises(ConversationReadError, match="unreadable events remain") as failure:
+            await hydrator(alice, client, **EXPORT_CALLER).ensure_hydrated(room_id=ROOM, thread_id="$root")
+
+        diagnostic = str(failure.value)
+        assert "encrypted_events=3, encrypted_sessions=2, invalid_events=0" in diagnostic
+        assert "private-session-" not in diagnostic
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+    @pytest.mark.parametrize("cancel", [False, True], ids=["transport-failure", "parent-cancellation"])
+    async def test_aborted_lookup_drains_siblings_and_installs_nothing(
+        self,
+        alice: PrincipalStore,
+        cancel: bool,
+    ) -> None:
+        """A completed edit does not justify installing anything from an aborted batch."""
+        abort_ready = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def before_lookup(event_id: str) -> None:
+            if event_id == "$reply8":
+                return
+            if event_id == "$reply7":
+                if not cancel:
+                    await abort_ready.wait()
+                    raise aiohttp.ClientPayloadError
+                abort_ready.set()
+            if event_id == "$reply6" and not cancel:
+                # The later failure is ready before the first lookup fails.
+                abort_ready.set()
+                raise aiohttp.ClientConnectionError
+            await blocked.wait()
+
+        client = concurrent_reply_edits(9, before_lookup)
+        reader = conversation_reader(alice, client)
+        async with asyncio.timeout(3):
+            if cancel:
+                read = asyncio.create_task(refetched_thread_history(reader, ROOM, "$root", unreadable_is_missing=True))
+                try:
+                    await abort_ready.wait()
+                finally:
+                    read.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await read
+            else:
+                diagnostic = "could not be read from the homeserver: ClientPayloadError"
+                with pytest.raises(ConversationReadError, match=diagnostic):
+                    await refetched_thread_history(reader, ROOM, "$root", unreadable_is_missing=True)
+
+        assert client.active == 0
+        assert client.finished[0] == "$reply8"
+        assert sorted(client.started) == sorted(client.finished) == [f"$reply{i}" for i in range(3, 9)]
+        assert await bodies(alice, "$root") == []
+        assert not await alice.conversation_is_hydrated(room_id=ROOM, thread_id="$root")
+
+
+@dataclass
 class DeepestEventDepthPages(FakeClient):
     """A homeserver that reports each recursive page's depth as the depth of its deepest event.
 
@@ -2534,10 +2720,12 @@ class TestSidecarResolution:
 
         assert client.downloads == ["mxc://s/long"]
 
-    async def test_a_strict_read_refetches_no_more_than_its_page_holds(
+    @pytest.mark.parametrize("first_pass_fails", [False, True], ids=["available", "503-then-available"])
+    async def test_a_strict_read_bounds_refetches_to_its_page(
         self,
         alice: PrincipalStore,
         monkeypatch: pytest.MonkeyPatch,
+        first_pass_fails: bool,
     ) -> None:
         """A message waiting for its attachment costs a page nothing, so the refetch stops at the page's budget.
 
@@ -2554,18 +2742,82 @@ class TestSidecarResolution:
         await admit_all(alice, sources)
         client = FakeClient(
             events={source["event_id"]: source for source in sources},
+            event_failure_statuses={"$long9": [503]} if first_pass_fails else {},
             sidecars={"mxc://s/shared": self._payload("x" * 1_000)},
         )
         reader = await self._reader(alice, client)
 
         page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=50)
 
-        assert len(client.downloads) == 3
+        # The retry fetches only the newest debt still on the bounded page.
+        first_download_count = 4 if first_pass_fails else 3
+        assert len(client.downloads) == first_download_count
         assert [message.logical_event_id for message in page.messages] == ["$long8", "$long9"]
         assert page.next_cursor is not None
         older = await reader.read_strict(room_id=ROOM, thread_id=None, limit=50, before=page.next_cursor)
         assert [message.logical_event_id for message in older.messages] == ["$long6", "$long7"]
-        assert len(client.downloads) == 6
+        assert len(client.downloads) == first_download_count + 3
+
+    async def test_a_strict_read_retries_if_a_missing_event_may_fall_off_the_page(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An older 404 does not doom a changed page: the newest message may fill the page on retry."""
+        monkeypatch.setattr("mindroom.event_journal.reads.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        monkeypatch.setattr("mindroom.matrix.conversation_hydration.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        newest = self._sidecar_source("$newest", "preview", "mxc://s/newest", ts=3_000)
+        middle = self._sidecar_source("$middle", "preview", "mxc://s/middle", ts=2_000)
+        older = self._sidecar_source("$older", "preview", "mxc://s/older")
+        await admit_all(alice, [older, middle, newest])
+        client = FakeClient(
+            events={"$newest": newest, "$middle": middle},
+            event_failure_statuses={"$newest": [503], "$older": [404, 404]},
+            sidecars={"mxc://s/newest": self._payload("n" * 1_600), "mxc://s/middle": self._payload("m" * 1_200)},
+        )
+        reader = await self._reader(alice, client)
+
+        page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["n" * 1_600]
+        assert not page.refresh_pending
+        assert page.next_cursor is not None
+        assert client.event_calls == 5
+        assert client.downloads == ["mxc://s/middle", "mxc://s/newest"]
+
+    async def test_a_strict_read_refetches_a_skipped_debt_if_an_edit_makes_room(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A budget cutoff is not a fetch failure when the next page still includes that debt."""
+        monkeypatch.setattr("mindroom.event_journal.reads.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        monkeypatch.setattr("mindroom.matrix.conversation_hydration.PAGE_CONTENT_BUDGET_BYTES", 2_500)
+        sources = [
+            self._sidecar_source(f"$m{index}", "preview", f"mxc://s/{index}", ts=1_000 + index) for index in range(4)
+        ]
+        await admit_all(alice, sources)
+
+        class _ShorteningEditClient(FakeClient):
+            async def download(self, mxc: str) -> nio.DownloadResponse | nio.DownloadError:
+                if mxc == "mxc://s/1":
+                    await admit_all(alice, [raw("$short", "short edit", ts=2_000, replaces="$m3")])
+                return await super().download(mxc)
+
+        client = _ShorteningEditClient(
+            events={source["event_id"]: source for source in sources},
+            sidecars={f"mxc://s/{index}": self._payload(str(index) * 1_000) for index in range(4)},
+        )
+        reader = await self._reader(alice, client)
+
+        page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert [message.content["body"] for message in page.messages] == ["1" * 1_000, "2" * 1_000, "short edit"]
+        assert not page.refresh_pending
+        assert page.next_cursor is not None
+        assert client.downloads == ["mxc://s/3", "mxc://s/2", "mxc://s/1", "mxc://s/0"]
+        older = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10, before=page.next_cursor)
+        assert [message.content["body"] for message in older.messages] == ["0" * 1_000]
 
     async def test_an_unedited_message_whose_relations_fill_the_walk_reads_whole(
         self,
@@ -2642,9 +2894,11 @@ class TestSidecarResolution:
         assert [message.content["body"] for message in page.messages] == ["answer v3"]
         assert client.downloads == ["mxc://s/v3"]
 
+    @pytest.mark.parametrize("first_pass_fails", [False, True], ids=["available", "503-then-available"])
     async def test_a_strict_read_retries_when_a_streaming_edit_lands_during_refetch(
         self,
         alice: PrincipalStore,
+        first_pass_fails: bool,
     ) -> None:
         """A newer sidecar edit admitted mid-refetch moves the debt rather than failing the read."""
         original = self._sidecar_source("$m", "p0 [Message continues in attached file]", "mxc://s/v0", ts=1_000)
@@ -2664,6 +2918,7 @@ class TestSidecarResolution:
         client = _StreamingEditClient(
             events={"$m": original},
             relations={"$m": [edit_1]},
+            event_failure_statuses={"$m": [503]} if first_pass_fails else {},
             sidecars={
                 "mxc://s/v1": self._payload("answer v1"),
                 "mxc://s/v2": self._payload("answer v2"),
@@ -2675,7 +2930,62 @@ class TestSidecarResolution:
 
         assert [message.content["body"] for message in page.messages] == ["answer v2"]
         assert page.refresh_pending == ()
+        assert client.event_calls == (3 if first_pass_fails else 2)
         assert client.downloads == ["mxc://s/v1", "mxc://s/v2"]
+
+    @pytest.mark.parametrize(
+        "other_fetch_status",
+        [
+            pytest.param(None, id="no-other-debt"),
+            pytest.param(200, id="other-repaired"),
+            pytest.param(503, id="other-503"),
+        ],
+    )
+    async def test_a_strict_read_retries_a_rejected_fallback_only_after_page_progress(
+        self,
+        alice: PrincipalStore,
+        other_fetch_status: int | None,
+    ) -> None:
+        """A fallback redacted during download is rejected without moving the original refresh token."""
+        await redact_current_edit(alice)
+        fallback = self._sidecar_source("$fallback", "preview", "mxc://s/fallback", ts=1_500)
+        fallback["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": "$m"}
+        events = {"$m": raw("$m", "first")}
+        if other_fetch_status is not None:
+            events["$other"] = self._sidecar_source("$other", "preview", "mxc://s/other", ts=4_000)
+            await admit_all(alice, [events["$other"]])
+        debts = await refreshes(alice)
+
+        class _RedactingClient(FakeClient):
+            async def download(self, mxc: str) -> nio.DownloadResponse | nio.DownloadError:
+                if mxc == "mxc://s/fallback":
+                    deletion = parse(redaction("$remove_fallback", "$fallback", ts=5_000))
+                    await alice.admit(
+                        _inbound_event(ROOM, deletion, EventKind.REDACTION, EventClass.ACTIONABLE),
+                        projected_event(ROOM, deletion),
+                    )
+                    self.relations["$m"].clear()
+                return await super().download(mxc)
+
+        client = _RedactingClient(
+            events=events,
+            relations={"$m": [fallback]},
+            event_failure_statuses={"$other": [503]} if other_fetch_status == 503 else {},
+            sidecars={"mxc://s/fallback": self._payload("deleted fallback"), "mxc://s/other": self._payload("other")},
+        )
+        reader = await self._reader(alice, client)
+
+        if other_fetch_status == 200:
+            page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+            assert [message.content["body"] for message in page.messages] == ["first", "other"]
+            assert not page.refresh_pending
+            assert client.event_calls == 3
+        else:
+            with pytest.raises(ConversationReadError, match="awaiting a server refetch"):
+                await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+            assert await refreshes(alice) == debts
+            assert await bodies(alice) == []
+            assert client.event_calls == len(debts)
 
     @pytest.mark.parametrize(
         "sidecar",
@@ -3805,13 +4115,16 @@ class TestReadModes:
         assert page.messages == ()
         assert client.relation_calls == 0
 
+    @pytest.mark.parametrize("failures", [0, 1], ids=["available", "503-then-available"])
     async def test_a_strict_read_repairs_before_returning(
         self,
         alice: PrincipalStore,
+        failures: int,
     ) -> None:
         """A strict read repairs before returning."""
         await redact_current_edit(alice, edited_body="deleted")
-        client = FakeClient(events={"$m": raw("$m", "first")}, relations={"$m": []})
+        await admit_all(alice, [raw("$next", "next", ts=4_000)])
+        client = FakeClient(events={"$m": raw("$m", "first")}, event_failure_statuses={"$m": [503] * failures})
         await alice.install_hydrated_conversation(
             room_id=ROOM,
             thread_id=None,
@@ -3823,15 +4136,28 @@ class TestReadModes:
 
         page = await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
 
-        assert [m.content["body"] for m in page.messages] == ["first"]
+        assert [m.content["body"] for m in page.messages] == ["first", "next"]
+        assert page.refresh_pending == ()
+        assert client.event_calls == failures + 1
 
+    @pytest.mark.parametrize(
+        ("event", "failures", "attempts"),
+        [
+            pytest.param(None, 0, 1, id="missing"),
+            pytest.param(encrypted("$m"), 0, 1, id="unreadable"),
+            pytest.param(raw("$m", "first"), 3, 3, id="persistent-503"),
+        ],
+    )
     async def test_a_strict_read_fails_rather_than_omitting(
         self,
         alice: PrincipalStore,
+        event: dict[str, Any] | None,
+        failures: int,
+        attempts: int,
     ) -> None:
         """Prompt assembly cannot tell an omission from an absence."""
         await redact_current_edit(alice, edited_body="deleted")
-        client = FakeClient(events={}, relations={})
+        client = FakeClient(events={"$m": event} if event else {}, event_failure_statuses={"$m": [503] * failures})
         await alice.install_hydrated_conversation(
             room_id=ROOM,
             thread_id=None,
@@ -3843,7 +4169,31 @@ class TestReadModes:
 
         with pytest.raises(ConversationReadError, match="awaiting a server refetch"):
             await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
-        assert client.event_calls == 1
+        assert client.event_calls == attempts
+        assert [request.logical_event_id for request in await refreshes(alice)] == ["$m"]
+
+    @pytest.mark.parametrize("unreadable", [False, True], ids=["404", "unreadable"])
+    async def test_a_strict_read_stops_on_an_unchanged_page_with_mixed_failures(
+        self,
+        alice: PrincipalStore,
+        unreadable: bool,
+    ) -> None:
+        """One transient failure does not make an otherwise unchanged page worth retrying."""
+        await redact_current_edit(alice)
+        busy = TestSidecarResolution._sidecar_source("$busy", "preview", "mxc://s/busy")
+        await admit_all(alice, [busy])
+        debts = await refreshes(alice)
+        client = FakeClient(
+            events={"$m": encrypted("$m")} if unreadable else {},
+            event_failure_statuses={"$busy": [503]} if unreadable else {"$busy": [503], "$m": [404]},
+        )
+        reader = await TestSidecarResolution._reader(alice, client)
+
+        with pytest.raises(ConversationReadError, match=r"2 message\(s\) awaiting a server refetch"):
+            await reader.read_strict(room_id=ROOM, thread_id=None, limit=10)
+
+        assert client.event_calls == 2
+        assert await refreshes(alice) == debts
 
     @pytest.mark.parametrize(
         "read",

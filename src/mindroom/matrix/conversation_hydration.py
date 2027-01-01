@@ -53,6 +53,8 @@ import asyncio
 import contextlib
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
+from itertools import batched
 from typing import TYPE_CHECKING
 
 import nio
@@ -74,6 +76,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
+from mindroom.matrix.state_failures import is_transient_homeserver_status, response_http_status
 from mindroom.matrix.transport_progress import is_transport_progress_source, is_unfinished_reply
 from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
@@ -153,6 +156,7 @@ _MAX_FETCHED_EVENTS = 20_000
 # that follow the walk instead, each of which is at least one request. See
 # `_fetch_missed_edits`.
 _MAX_MESSAGES_REQUESTS = 400
+_MAX_CONCURRENT_EDIT_LOOKUPS = 6
 
 # Membership can move while a walk is in flight, refusing its install. Retrying
 # under the fresh epoch is almost always enough; a room whose membership keeps
@@ -490,6 +494,12 @@ def _reduce_current_revision(
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
     """Return whether the relations hold an eligible edit of one message by its sender."""
     return any(_is_replacement_of(relation, original) for relation in relations)
+
+
+class _OriginalFetchFailure(Enum):
+    """Distinguish a transient original fetch failure from other unsuccessful refetches."""
+
+    TRANSIENT = auto()
 
 
 @dataclass
@@ -1119,13 +1129,16 @@ class ConversationHydrator:
         Messages a caller names in ``edits_of`` are looked up on any server,
         right after the unfinished replies.
 
-        Lookups run unfinished replies first, then in walk order, newest first,
-        and stop at ``max_requests``, because each is at least one request and
-        a missing reply costs a prompt more than an older one. Each walks one
+        Batches take unfinished replies first, then named replies, then the
+        remaining replies in walk order, newest first, up to ``max_requests``.
+        Each lookup is at least one request and a missing reply costs a prompt
+        more than an older one. At most six lookups are in flight per walk,
+        and results are merged in selection order. Each lookup walks one
         message's direct edits only and is held to the event ceiling, like the
-        root's. On a server whose walk is whole, the only messages that qualify
-        are replies still running, waiting for an approval, or cut off for good,
-        and a lookup that finds no ending leaves them as the server holds them.
+        root's. On a server whose walk is whole, the only messages that
+        qualify are replies still running, waiting for an approval, or cut off
+        for good, and a lookup that finds no ending leaves them as the server
+        holds them.
         Stopping at the ceiling, or meeting an edit nobody can read, leaves the
         thread incomplete, because it still holds messages nothing vouched for.
         """
@@ -1158,20 +1171,14 @@ class ConversationHydrator:
         found: list[ProjectedEvent] = []
         complete = True
         stopped_early = len(lookups) > self.max_requests
-        for message in lookups[: self.max_requests]:
-            message_edits = await self._fetch_relations(
-                room_id,
-                message.event_id,
-                window_messages=None,
-                unreadable=unreadable,
-                edits_only=True,
-            )
-            complete = complete and message_edits.complete
-            stopped_early = stopped_early or message_edits.stopped_early
-            for edit in message_edits.events:
-                if edit.event_id not in seen:
-                    seen.add(edit.event_id)
-                    found.append(edit)
+        for batch in batched(lookups[: self.max_requests], _MAX_CONCURRENT_EDIT_LOOKUPS, strict=False):
+            for message_edits in await self._fetch_edit_batch(room_id, batch, unreadable=unreadable):
+                complete = complete and message_edits.complete
+                stopped_early = stopped_early or message_edits.stopped_early
+                for edit in message_edits.events:
+                    if edit.event_id not in seen:
+                        seen.add(edit.event_id)
+                        found.append(edit)
         if lookups:
             log = logger.info
             if len(lookups) > self.max_requests:
@@ -1187,6 +1194,46 @@ class ConversationHydrator:
                 edits_found=len(found),
             )
         return _Walk(events=tuple(found), complete=complete, unreadable=unreadable, stopped_early=stopped_early)
+
+    async def _fetch_edit_batch(
+        self,
+        room_id: str,
+        batch: Sequence[ProjectedEvent],
+        *,
+        unreadable: _UnreadableHistory,
+    ) -> list[_Walk]:
+        """Read direct edits together, but observe results and failures in lookup order."""
+
+        # Unreadable counts update synchronously on this loop and are discarded with a failed walk.
+        async def lookup(message: ProjectedEvent) -> _Walk | Exception:
+            try:
+                return await self._fetch_relations(
+                    room_id,
+                    message.event_id,
+                    window_messages=None,
+                    unreadable=unreadable,
+                    edits_only=True,
+                )
+            except Exception as error:
+                # A later lookup must not mask an earlier one's failure.
+                return error
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(lookup(message)) for message in batch]
+                results = []
+                for task in tasks:
+                    # The group, not this individual await, owns cancellation.
+                    result = await asyncio.shield(task)
+                    if isinstance(result, Exception):
+                        raise result
+                    results.append(result)
+        except ExceptionGroup as errors:
+            # Only the lookup observed above can raise; preserve its type and cause.
+            (failure,) = errors.exceptions
+        else:
+            return results
+        raise failure
 
     async def _walk_reached_reply_edits(
         self,
@@ -1472,13 +1519,22 @@ class ConversationHydrator:
         token durable, so the next strict read tries again rather than serving
         anything stale.
         """
+        result = await self._refresh(request)
+        return result if isinstance(result, int) else None
+
+    async def _refresh(self, request: RefreshRequest) -> int | _OriginalFetchFailure | None:
+        """Return stored bytes, a transient original fetch failure, or None otherwise."""
         original = await self._client().room_get_event(request.room_id, request.logical_event_id)
         if not isinstance(original, nio.RoomGetEventResponse):
+            status = response_http_status(original)
             logger.info(
                 "conversation_refresh_unavailable",
                 room_id=request.room_id,
                 logical_event_id=request.logical_event_id,
+                http_status=status,
             )
+            if is_transient_homeserver_status(status):
+                return _OriginalFetchFailure.TRANSIENT
             return None
         readable_original = readable_event(self._client(), original.event)
         if readable_original is None:
@@ -1598,8 +1654,8 @@ class ConversationHydrator:
         )
         return _with_notice(without_sidecar_reference(content), UNREADABLE_SIDECAR_NOTICE)
 
-    async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> None:
-        """Repair exactly the messages one read found missing.
+    async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> bool:
+        """Repair one page's debts and report whether every original fetch failed transiently.
 
         The caller passes the debts from its own page rather than naming a
         conversation, because those are not the same set. Re-selecting from the
@@ -1608,9 +1664,8 @@ class ConversationHydrator:
         enough newer unrepairable ones would retry the newer ones on every
         read and never once attempt the message it was actually asked for.
 
-        The next strict read is what runs this. There is no background refresh
-        worker, so an unreachable homeserver degrades reads instead of building
-        up retry state nobody is watching.
+        Each attempted debt is refetched once here. The strict reader decides
+        whether to retry; there is no background refresh worker.
 
         A page lists its debts newest first, and refetching stops once what it
         stored passes the page's content budget. Debts cost that budget nothing
@@ -1619,8 +1674,14 @@ class ConversationHydrator:
         The read that follows ends its page at or before the last message
         refetched here, leaving the rest as history behind its cursor.
         """
+        all_transient = bool(requests)
         stored_bytes = 0
         for request in requests:
             if stored_bytes > PAGE_CONTENT_BUDGET_BYTES:
-                return
-            stored_bytes += await self.refresh(request) or 0
+                return False
+            result = await self._refresh(request)
+            if result is _OriginalFetchFailure.TRANSIENT:
+                continue
+            all_transient = False
+            stored_bytes += result or 0
+        return all_transient

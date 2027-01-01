@@ -38,8 +38,8 @@ from mindroom.mcp.transports import (
     build_transport_handle,
 )
 from mindroom.oauth.providers import OAuthConnectionRequired
-from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.httpx2_transport import ServerFetchAsyncHTTPX2Transport
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
@@ -71,7 +71,7 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
 def _public_dns_for_mcp_transport_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep remote transport tests focused on URL policy instead of live DNS."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 443))],
     )
 
@@ -193,6 +193,7 @@ async def test_open_sse_interpolates_headers_and_passes_timeouts(
         "url": "https://mcp.example/sse",
         "headers": {"Authorization": "Bearer secret-token"},
         "timeout": 1.5,
+        "max_sse_event_size": None,
     }
 
 
@@ -479,7 +480,7 @@ async def test_sdk_http_client_refuses_rebound_dial_address(
         msg = "connection refused"
         raise httpcore2.ConnectError(msg)
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", rebinding_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", rebinding_getaddrinfo)
     monkeypatch.setattr(AnyIOBackend, "connect_tcp", record_connect)
     handle = build_transport_handle(
         "demo",
@@ -554,7 +555,7 @@ async def test_private_network_server_is_refused_unless_it_opts_in(
         raise httpcore2.ConnectError(msg)
 
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("10.0.0.5"),
     )
     monkeypatch.setattr(AnyIOBackend, "connect_tcp", record_connect)
@@ -613,7 +614,7 @@ async def test_loopback_opt_in_admits_loopback_at_open_and_dial_time(
         raise httpcore2.ConnectError(msg)
 
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("127.0.0.1"),
     )
     monkeypatch.setattr(AnyIOBackend, "connect_tcp", record_connect)
@@ -713,7 +714,7 @@ async def test_opted_in_server_still_refuses_unsafe_dns_answers(
         allow_loopback=allow_loopback,
     )
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo(unsafe_address),
     )
     with pytest.raises(ServerFetchUrlError) as open_error:
@@ -736,7 +737,7 @@ async def test_opted_in_server_still_refuses_unsafe_dns_answers(
         msg = "connection refused"
         raise httpcore2.ConnectError(msg)
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", rebinding_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", rebinding_getaddrinfo)
     monkeypatch.setattr(AnyIOBackend, "connect_tcp", record_connect)
     with pytest.raises(BaseException) as dial_error:  # noqa: PT011 - SSE raises directly, streamable HTTP in a group
         await _initialize_over(build_transport_handle("demo", server_config, _runtime_paths(tmp_path)))

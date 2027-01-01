@@ -22,7 +22,6 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _c
 from mindroom.contacts.turns import _ContactAdmission, contact_admission
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import SemanticConsumer
@@ -37,6 +36,7 @@ from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDep
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turns.replay_guard import has_newer_unresponded_in_thread
 from tests.bot_helpers import _hook_plugin
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime

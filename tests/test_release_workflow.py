@@ -181,6 +181,17 @@ def test_platform_images_keep_separate_build_caches() -> None:
     )
 
 
+def test_platform_image_build_does_not_upload_build_records() -> None:
+    """Build-push action upgrades must not start exporting platform build records to GitHub."""
+    platform_job = yaml.safe_load(BUILD_PLATFORM_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-push"]
+    [image_build] = [
+        step for step in platform_job["steps"] if step.get("uses", "").startswith("docker/build-push-action@")
+    ]
+
+    assert image_build["env"]["DOCKER_BUILD_SUMMARY"] == "false"
+    assert image_build["env"]["DOCKER_BUILD_RECORD_UPLOAD"] == "false"
+
+
 @pytest.mark.parametrize("include_matching_pr", [False, True])
 def test_release_metadata_pr_reuses_open_metadata_pr(release_workflow: str, include_matching_pr: bool) -> None:
     """Only the fixed branch in this repository can be selected."""

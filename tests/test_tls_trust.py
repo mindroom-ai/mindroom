@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import certifi
 import pytest
 
-from mindroom import tls_trust
+from mindroom.outbound_http import tls_trust
 
 if TYPE_CHECKING:
     from pathlib import Path

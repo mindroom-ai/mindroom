@@ -38,7 +38,6 @@ from mindroom.config.triggers import (
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools, _is_room_scoped
 from mindroom.event_journal.models import ConversationCursor
-from mindroom.event_sources import EventSource, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
@@ -46,6 +45,7 @@ from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_conten
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import store as trigger_store_module
+from mindroom.reactive_triggers.event_sources import EventSource, EventSourceRegistry
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,

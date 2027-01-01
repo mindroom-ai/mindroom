@@ -1916,30 +1916,27 @@ async def test_a_key_saved_for_new_rules_never_reaches_the_host_a_pending_reques
 
 
 @pytest.mark.asyncio
-async def test_a_key_saved_after_a_config_change_never_reaches_the_host_a_pending_request_was_routed_to(
+async def test_a_config_change_during_key_read_refuses_a_request_routed_to_the_old_host(
     tmp_runtime_paths: Callable[..., RuntimePaths],
     manager: CredentialsManager,
     tls_upstream: Upstream,
     get_through: GetThrough,
     paused_key_read: _PausedLookup,
 ) -> None:
-    """Worker code calling a config service's host while an administrator moves it to OpenAI and sets its key gets a 502.
+    """A config change does not wait for an in-flight key read; the broker must recheck after reading.
 
-    The lookup is already reading the store when the config changes, so only the check after the read can tell.
+    Key writes now wait for the read, so change only the config while the read is paused.
     """
     runtime_paths = tmp_runtime_paths(**_broker_env(free_port()))
     configs = [_config(vendor=_GITHUB)]
     target = _routable_target(scope="shared")
 
-    def move_to_openai() -> None:
-        configs.append(_config(vendor=_OPENAI))
-        save_secret(manager, target, "vendor", "openai-key")
+    save_secret(manager, target, "vendor", "github-key")
 
     async with serve_egress_broker(runtime_paths, config_provider=lambda: configs[-1], credentials_manager=manager):
         env = execution_env_for_worker(runtime_paths, config=configs[0], worker_target=target)
-        response = await paused_key_read.get_after(get_through, env, move_to_openai)
-    # The fake upstream echoes the request headers, so a sent key would show here.
-    assert "openai-key" not in response.text
+        response = await paused_key_read.get_after(get_through, env, lambda: configs.append(_config(vendor=_OPENAI)))
+    assert "github-key" not in response.text
     assert tls_upstream.hits == []
     assert response.status_code == 502
     assert response.json()["error"] == "broker_error"

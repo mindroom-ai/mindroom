@@ -191,6 +191,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
         refused_routes=None,
         _request_digest_memo=None,
         rejected_inline_files=None,
+        _reject_client_video_calls=True,
         retry_budget=None,
     )
 

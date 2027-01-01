@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, Request
 from fastapi.testclient import TestClient
 
 
@@ -290,7 +290,7 @@ class TestProvisionerIntegration:
 
                         result = asyncio.run(
                             provision_instance(
-                                None,  # request
+                                Request({"type": "http", "path": "/system/provision"}),
                                 {"subscription_id": "sub-bg", "account_id": "acc-bg", "tier": "byok"},
                                 "Bearer test-api-key",
                                 BackgroundTasks(),

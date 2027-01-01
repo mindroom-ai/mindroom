@@ -18,10 +18,17 @@ from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history import run_checkpoint
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunStatus, joined_texts
+from mindroom.llm.usage import Decoded
+from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.turn import predecessor_run_ids
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.crash_process import finish_script, launch_script, stop_at_barrier
 from tests.support.crash_process import hold_for_kill as _hold
@@ -30,6 +37,7 @@ from tests.test_api_run_service import (
     IDENTITY,
     PERSON,
     api_run_runtime,
+    api_run_storage,
     gated_run_config,
     run_config,
     wait_approvals,
@@ -209,6 +217,92 @@ async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
         await _finish_process(tmp_path, mode)
 
 
+async def _ledger_child(root: Path, stage: str, mode: str) -> None:
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
+    approval = mode == "ledger_approval"
+    config = gated_run_config("append_line") if approval else run_config()
+    caller = PERSON if approval else "caller"
+    if approval:
+        config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    config.agents["general"].tools = ["run_probe"]
+    _AppendTool.path = root / "lines"
+    first = answer("", usage(100, 20))
+    if mode == "ledger_unknown":
+        first = [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
+    if stage == "again":
+        first = calls(tool_call("append_line", "one", text="once"), metrics=usage(200, 30))
+    turns = [answer("Done.", usage(200, 30))] if stage == "restart" else [first, [Await(_hold)]]
+    model = ScriptedModel(turns, identity=IDENTITY)
+    with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+        async with api_run_runtime(root, paths, config=config) as (_, store, service):
+            install_model_providers(patch, {"default": pipeline_provider(model)})
+            if approval and stage == "again":
+                # Simulate an older owner reaching the pause without discovering the empty leg.
+                patch.setattr(ConversationStore, "ledger_only_run_usage", lambda *_: Decoded(({}, ())))
+            await service.start()
+            if stage == "start":
+                row, _ = await service.submit(
+                    caller,
+                    PERSON if approval else None,
+                    "restart-key",
+                    "general",
+                    "Answer this",
+                )
+                (root / "id").write_text(row.id)
+            if stage == "start" or (stage == "again" and not approval):
+                await asyncio.Event().wait()  # Killed on the first dispatch of the empty-answer retry.
+            row = await store.api_runs.get((root / "id").read_text(), caller)
+            assert row is not None
+            if approval:
+                (pending,) = await wait_approvals(store.api_runs, row)
+                if stage == "again":
+                    (paused,) = api_run_storage(row, config, paths).list_runs(row.session_id)
+                    assert not predecessor_run_ids(paused.metadata)
+                    await _hold()
+                assert await service.decide(row, pending["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(store.api_runs, row)
+            assert ended.output == "Done.", ended.error
+            assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "kills"),
+    [("ledger", 1), ("ledger", 2), ("ledger_unknown", 1), ("ledger_approval", 2)],
+)
+async def test_recovery_counts_a_ledger_only_empty_retry(tmp_path: Path, mode: str, kills: int) -> None:
+    """Count each recorded empty leg once, without guessing what the killed dispatch spent."""
+    approval = mode == "ledger_approval"
+    caller = PERSON if approval else "caller"
+    async with asyncio.timeout(90):
+        await _kill_at_barrier(tmp_path, mode, "start")
+        journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+        try:
+            run_id = (tmp_path / "id").read_text()
+            row = await journal.api_runs.get(run_id, caller)
+            assert row is not None
+            paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+            config = run_config()
+            assert not api_run_storage(row, config, paths).list_runs(row.session_id)
+            assert collect_admin_usage(config=config, runtime_paths=paths).totals.input_tokens == (
+                0 if mode == "ledger_unknown" else 100
+            )
+            if kills == 2:
+                await _kill_at_barrier(tmp_path, mode, "again")
+                assert (tmp_path / "lines").exists() is not approval
+            await _finish_process(tmp_path, mode)
+            ended = await journal.api_runs.get(run_id, caller)
+            assert ended is not None
+            assert (ended.state, ended.restarts) == ("completed", kills - int(approval))
+            assert ended.cost_usd == (
+                None if mode == "ledger_unknown" else pytest.approx(0.00040 if kills == 1 else 0.00066)
+            )
+            if kills == 2:
+                assert (tmp_path / "lines").read_text().splitlines() == ["once"]
+        finally:
+            await journal.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["before", "between", "during", "answer", "cancel"])
 async def test_a_fresh_process_recovers_the_run_after_sigkill(tmp_path: Path, mode: str) -> None:
@@ -374,7 +468,9 @@ async def test_restart_after_approved_final_answer_does_not_repeat_prose(tmp_pat
 if __name__ == "__main__":
     root, mode, stage = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     asyncio.run(
-        _approval_child(root, mode, stage)
+        _ledger_child(root, stage, mode)
+        if mode.startswith("ledger")
+        else _approval_child(root, mode, stage)
         if mode.startswith("approval_")
         else _child(root, mode, restart=stage == "restart"),
     )

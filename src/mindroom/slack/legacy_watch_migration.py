@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delivery_replay import DeliveryReplayStore
-    from mindroom.event_sources import ExternalMatchValue
+    from mindroom.reactive_triggers.event_sources import ExternalMatchValue
 
 __all__ = ["migrate_legacy_slack_watches", "migrate_startup_slack_watches"]
 

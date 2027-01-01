@@ -17,12 +17,12 @@ from mindroom.attachments.storage import (
     load_attachment,
     register_local_attachment,
 )
-from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.config.main import Config  # noqa: TC001 - resolved by tool contract introspection
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
 from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
-from mindroom.llm.media import Audio, File, Video, is_document_mime_type, named_mime_type
+from mindroom.llm.media import IMAGE_HEADER_BYTES, Audio, File, is_document_mime_type, named_mime_type
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -37,7 +37,7 @@ from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
-from mindroom.media_delivery import image_result, media_error, view_agent_image
+from mindroom.media_delivery import image_result, media_error, video_result, view_agent_media
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -65,6 +65,7 @@ from mindroom.tool_system.sandbox_proxy import (
     view_file_from_worker,
 )
 from mindroom.tool_system.tool_function import ToolValue, normalize_output_path_argument
+from mindroom.tool_system.video_snapshots import VideoSnapshotError, read_video_snapshot, reserve_video_snapshot
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -214,6 +215,7 @@ def _read_attachment_bytes(
     *,
     byte_limit: int,
     limit_label: str,
+    video_view: bool = False,
 ) -> bytes | AttachmentReadError:
     """Read attachment bytes with a bounded no-follow read and the selected destination cap."""
     try:
@@ -222,6 +224,13 @@ def _read_attachment_bytes(
             os.fdopen(descriptor, "rb", closefd=False) as attachment_file,
         ):
             size_bytes = os.fstat(descriptor).st_size
+            if video_view and size_bytes <= byte_limit:
+                # A mislabeled image uses the image source cap, not the video snapshot budget.
+                head = attachment_file.read(IMAGE_HEADER_BYTES)
+                attachment_file.seek(0)
+                if resolve_image_mime_type(head, attachment.mime_type).detected_mime_type is None:
+                    return read_video_snapshot(attachment_file, size_bytes)
+                byte_limit = min(byte_limit, MAX_IMAGE_SOURCE_BYTES)
             if size_bytes > byte_limit:
                 return AttachmentReadError(
                     "too_large",
@@ -229,6 +238,8 @@ def _read_attachment_bytes(
                     f"({size_bytes} bytes > {byte_limit} bytes).",
                 )
             payload = attachment_file.read(byte_limit + 1)
+    except VideoSnapshotError as exc:
+        return AttachmentReadError("too_large", str(exc))
     except (OSError, ValueError):
         return AttachmentReadError("unavailable", f"Attachment file is missing on disk: {attachment.attachment_id}")
     if len(payload) > byte_limit:
@@ -239,20 +250,38 @@ def _read_attachment_bytes(
     return payload
 
 
+def _attachment_view_is_scoped(context: ToolRuntimeContext, attachment: AttachmentRecord) -> bool:
+    """Check the recorded conversation against the already scoped turn and fork inputs."""
+    allowed, _ = filter_attachments_for_context(
+        [attachment],
+        room_id=context.room_id,
+        thread_id=context.resolved_thread_id,
+    )
+    # The turn's own attachments were scoped when it was given them, vetted fork parents included.
+    in_vetted_fork_parent = (attachment.room_id, attachment.thread_id) in context.fork_parent_scopes
+    given = attachment.attachment_id in context.attachment_ids and (
+        attachment.room_id == context.room_id or in_vetted_fork_parent
+    )
+    return bool(allowed or given)
+
+
 def _view_attachment(  # noqa: PLR0911
     context: ToolRuntimeContext,
     attachment_id: str,
     *,
     metadata: dict[str, object],
 ) -> ToolValue:
-    """Read authorized attachment bytes and use shared preparation for every image view."""
+    """Return authorized attachment bytes through the shared media viewers."""
     attachment = resolve_context_attachment_record(context, attachment_id)
     if isinstance(attachment, str):
         return media_error(attachment, metadata=metadata)
+    if attachment.kind in {"image", "video"} and not _attachment_view_is_scoped(context, attachment):
+        return media_error("Attachment is outside the authorized conversation context.", metadata=metadata)
     payload = _read_attachment_bytes(
         attachment,
-        byte_limit=MAX_IMAGE_SOURCE_BYTES,
+        byte_limit=RETAINED_MEDIA_MAX_BYTES if attachment.kind == "video" else MAX_IMAGE_SOURCE_BYTES,
         limit_label="media viewing",
+        video_view=attachment.kind == "video",
     )
     if isinstance(payload, AttachmentReadError):
         return media_error(payload.message, metadata=metadata)
@@ -260,21 +289,7 @@ def _view_attachment(  # noqa: PLR0911
         return media_error("Attachment file is empty.", metadata=metadata)
     mime_type = resolve_image_mime_type(payload, attachment.mime_type).detected_mime_type
     if attachment.kind == "image" or mime_type is not None:
-        allowed, _ = filter_attachments_for_context(
-            [attachment],
-            room_id=context.room_id,
-            thread_id=context.resolved_thread_id,
-        )
-        # The turn's own attachments were scoped when it was given them, vetted fork parents included.
-        in_vetted_fork_parent = (
-            attachment.room_id is not None
-            and attachment.thread_id is not None
-            and (attachment.room_id, attachment.thread_id) in context.fork_parent_scopes
-        )
-        given = attachment.attachment_id in context.attachment_ids and (
-            attachment.room_id == context.room_id or in_vetted_fork_parent
-        )
-        if not (allowed or given):
+        if attachment.kind not in {"image", "video"} and not _attachment_view_is_scoped(context, attachment):
             return media_error("Attachment is outside the authorized conversation context.", metadata=metadata)
         return image_result(payload, metadata=metadata)
     content = json.dumps(metadata, sort_keys=True)
@@ -284,7 +299,13 @@ def _view_attachment(  # noqa: PLR0911
     if attachment.kind == "audio":
         return ToolValue(content=content, audios=(Audio(content=payload, mime_type=mime_type, format=media_format),))
     if attachment.kind == "video":
-        return ToolValue(content=content, videos=(Video(content=payload, mime_type=mime_type, format=media_format),))
+        return video_result(
+            payload,
+            filename=filename,
+            metadata=metadata,
+            mime_type=mime_type,
+            attachment_id=attachment_id,
+        )
     if is_document_mime_type(mime_type):
         return ToolValue(
             content=content,
@@ -589,12 +610,13 @@ class AttachmentTools(Toolkit):
         return True
 
     async def view_file(self, path: str) -> ToolValue:
-        """View an image in your own model context without posting or invoking another model.
+        """View an image or video in model context without posting.
 
         To view an attachment ID, use attachment(action="get", attachment_id=..., view=True) instead.
-        PNG, JPEG, GIF and WebP images are supported, up to 20 MiB and 40 million pixels.
-        Large images are resized to 2048 pixels; animation uses its first frame, with disclosure.
-        The source path and a reusable attachment handle are retained when available.
+        Images (PNG, JPEG, GIF, WebP) are limited to 20 MiB and 40 million pixels.
+        Large images shrink to 2048 pixels; animation shows only its first frame.
+        Video keeps the original bytes (up to 64 MiB, or 10 MiB when viewed in a worker) and needs a provider that can read it.
+        Returns a reusable attachment handle where supported.
         Use read_file for ordinary text/code; use matrix_message only when sharing is requested.
         """
         if self._workspace_in_worker:
@@ -608,11 +630,19 @@ class AttachmentTools(Toolkit):
                     workspace_root=self._tool_output_workspace_root,
                     path=path,
                 )
+                if result.videos:
+                    # Only inline bytes cross this boundary; never use the worker's identity, path, or receipt.
+                    data = result.videos[0].content
+                    if len(result.videos) != 1 or not isinstance(data, bytes):
+                        return media_error("Invalid worker video view.", metadata={"path": path})
+                    # The transfer already has its own smaller cap; charge before retaining it in the run.
+                    with reserve_video_snapshot(len(data)):
+                        result = video_result(data, filename=path, metadata={"path": path})
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 result = media_error(str(exc), metadata={"tool": "view_file", "path": path})
         else:
             result = await asyncio.to_thread(
-                view_agent_image,
+                view_agent_media,
                 path,
                 workspace=self._view_root,
                 file_access=self._file_access,
@@ -692,7 +722,7 @@ class AttachmentTools(Toolkit):
         """Manage conversation attachments.
 
         - `list`: list context attachments (optional `attachment_id` filter).
-        - `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/video/document (<=20 MiB) into model context.
+        - `get`: inspect `attachment_id` metadata, save raw bytes to `mindroom_output_path`, or pass `view=True` to load image/audio/document (<=20 MiB) or original video (<=64 MiB) into model context.
         - `register`: register a local file at `path` as a context `attachment_id`.
         - `inline_image`: upload an image by `attachment_id` or `path` (not both; optional `alt`) and return `markdown` for a reply or `matrix_message` (on refusal, use `matrix_message(action="send", attachments=[...])`; never use placeholder URLs).
 

@@ -249,11 +249,11 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
             runner = _LiveDelegationRunner(media.options, cast("GPTLiveSession", sink))
             with capture_logs() as logs:
                 runner.user_spoke()
-                runner.submit(GPTLiveDelegation("one", "Where is it?"), ChatContext.empty())
+                runner.submit(GPTLiveDelegation(id="one", pending_transcript="Where is it?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
                 await manager.on_to_device_event(consent(active=False))
                 await manager.on_to_device_event(consent(active=True))
-                runner.submit(GPTLiveDelegation("two", "And now?"), ChatContext.empty())
+                runner.submit(GPTLiveDelegation(id="two", pending_transcript="And now?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
                 assert not media.closed
                 assert [c for c in media.calls if c[0] == "screen"] == [

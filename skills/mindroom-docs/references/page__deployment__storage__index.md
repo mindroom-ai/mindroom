@@ -48,6 +48,10 @@ The archive is kept intact for inspection or manual recovery; back it up and del
 
 ## PostgreSQL for sessions and workflows
 
+SQLite suits a single local runtime with light traffic.
+If many conversations write at once and replies slow down, try PostgreSQL for sessions.
+A remote database adds network round trips that can offset any gains, so test with your own database before switching.
+
 Install the `postgres` extra and set a PostgreSQL connection URL in `MINDROOM_DATABASE_URL` in the runtime environment or in the `.env` next to `config.yaml`.
 Selecting `postgres` without a usable URL prevents MindRoom from starting.
 Set `database.database_url_env` (string, default `MINDROOM_DATABASE_URL`) to use a different variable for both stores, or set `session_storage.database_url_env` or `workflow_runs.database_url_env` to override it for one store (both default to `null`, which inherits the shared setting).

@@ -7,22 +7,41 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from json import JSONDecodeError
+from json import JSONDecodeError, dumps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, override
 
+import httpx2
+
+from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.llm.errors import (
+    CLIENT_VIDEO_PROTOCOL_ERROR,
+    CLIENT_VIDEO_UNSUPPORTED,
     ENCRYPTED_REPLAY_REJECTED,
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     RateLimited,
+    incomplete_stream_error,
 )
-from mindroom.llm.provider import NativeCompactionReplay, TurnCompleted
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.provider import (
+    MissingRequestUsage,
+    NativeCompactionReplay,
+    SteerableCommit,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+    UsageReported,
+    VideoReadBudget,
+)
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
+from mindroom.llm.usage import add_usage
 from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
@@ -37,6 +56,13 @@ from mindroom.providers.openai.adapter_common import (
     with_large_fields_untyped,
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
+from mindroom.providers.openai.client_video import (
+    VideoExchangeBudget,
+    answer_video_batch,
+    client_video_protocol_error,
+    echoes_video_sample,
+    validate_video_batch,
+)
 from mindroom.providers.openai.codex_auth import (
     borrow_managed_codex_login,
     codex_account_id,
@@ -57,6 +83,7 @@ from mindroom.providers.openai.codex_usage import (
 )
 from mindroom.providers.openai.errors import (
     attribute_openrouter_file_rejection,
+    client_video_tool_rejection,
     codex_inline_file_rejection,
     provider_error,
     rejected_media,
@@ -67,9 +94,11 @@ from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
 )
+from mindroom.providers.openai.response_replay import replay_safe_compaction
 from mindroom.providers.openai.responses_wire import (
     ConversationDigest,
     ResponsesStream,
+    ResponsesTurnParts,
     ResponsesWire,
     is_heartbeat_event,
     replays_encrypted_state,
@@ -79,6 +108,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
+from mindroom.providers.pipeline.media import remember_media_rejection
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -90,6 +120,7 @@ if TYPE_CHECKING:
 
     from openai import AsyncOpenAI
 
+    from mindroom.attachments.video import VideoSource
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.llm.provider import (
         Capabilities,
@@ -99,6 +130,7 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
+    from mindroom.llm.usage import TokenCounts
     from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
@@ -127,6 +159,42 @@ _NON_CONTEXT_FIELDS = frozenset(
 
 class _RetryCodexLoginError(Exception):
     """Codex refused the access token before streaming, but there is a replacement to try."""
+
+
+class _VideoHttpClient(httpx2.AsyncClient):
+    """Admit each video POST at dispatch and again before releasing a private body."""
+
+    private_input = False  # Set before handing a body with private replay to the SDK.
+
+    def __init__(self, inner: httpx2.AsyncClient, check_dispatch: Callable[[], None] | None) -> None:
+        super().__init__(transport=httpx2.AsyncBaseTransport(), trust_env=False)
+        self._inner = inner
+        self._check_dispatch = check_dispatch
+
+    @override
+    async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+        check = self._check_dispatch
+        if check is not None:
+            check()
+        kwargs["follow_redirects"] = False
+        if not self.private_input or check is None:
+            return await self._inner.send(request, **kwargs)
+
+        async def guarded() -> AsyncIterator[bytes]:
+            # Pool admission and connection setup can stall after the dispatch check.
+            check()
+            yield request.content
+
+        wire = httpx2.Request(
+            request.method,
+            request.url,
+            headers=request.headers,
+            extensions=request.extensions,
+            content=guarded(),
+        )
+        response = await self._inner.send(wire, **kwargs)
+        response.request = request
+        return response
 
 
 async def _handle_codex_rejection(
@@ -387,7 +455,9 @@ class ResponsesAdapter:
 
     def context_key(self, request: ModelRequest) -> str | None:
         """Identify the instructions, tools, and settings the body ``stream`` sends for ``request``."""
-        if self.settings.has_body_overrides(("input",)):
+        if self.settings.has_body_overrides(("input",)) or (
+            self.wire.client_video and any(message.videos for message in request.messages)
+        ):
             return None
         if self.settings.effective_body_field("conversation") is not None:
             # The server prepends hidden conversation history even during portable replay.
@@ -476,17 +546,27 @@ class ResponsesAdapter:
         encrypted_owner: str | None,
         auth: CodexClientAuth | None = None,
         digest: ConversationDigest | None = None,
+        spend: VideoExchangeBudget | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
-        replay = request_replay(
-            self.wire,
-            request,
-            cache_route_key=route,
-            encrypted_owner=encrypted_owner,
-            digest=digest,
-        )
-        if route is not None:
-            replay = replace(replay, inline_file_ids={})
-        return self._request_kwargs(request, replay, auth=auth), replay
+        def prepare(*, omit_client_video: bool = False) -> tuple[dict[str, Any], ResponsesReplay]:
+            replay = request_replay(
+                self.wire,
+                request,
+                cache_route_key=route,
+                encrypted_owner=encrypted_owner,
+                digest=digest,
+                omit_client_video=omit_client_video,
+            )
+            if route is not None:
+                replay = replace(replay, inline_file_ids={})
+            return self._request_kwargs(request, replay, auth=auth), replay
+
+        kwargs, replay = prepare()
+        if spend is None or not replay.videos or spend.accept(kwargs["input"]):
+            return kwargs, replay
+        # Replan the ordinary continuation without retaining a second copy of the large prefix.
+        del kwargs
+        return prepare(omit_client_video=True)
 
     def _attribute_rejected_media(
         self,
@@ -494,8 +574,15 @@ class ResponsesAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         replay: ResponsesReplay,
-        learning_route: str | None,
+        dispatch_route: str,
+        *,
+        track_inline_files: bool,
     ) -> None:
+        if replay.videos and isinstance(failure, InvalidRequest) and client_video_tool_rejection(error):
+            failure.code = CLIENT_VIDEO_UNSUPPORTED
+            failure.client_video_rejection_route = dispatch_route
+            return
+        learning_route = dispatch_route if track_inline_files else None
         if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
             failure,
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
@@ -519,12 +606,13 @@ class ResponsesAdapter:
             error,
             failure,
             kwargs,
-            replay.history[replay.sent_from :],
+            replay.sent_messages,
             chat=False,
             inline_file_ids=replay.inline_file_ids or {},
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
             typed_content=not self.settings.has_body_overrides(("input",)),
+            video_reference_ids={ref: source.video.id for ref, source in (replay.videos or {}).items()},
         )
 
     def _request_kwargs(
@@ -633,6 +721,10 @@ class ResponsesAdapter:
                     yield usage
                 for delta in timer.chunk(accumulator.add(event)):
                     yield delta
+                if accumulator.client_video == "capture" and accumulator.ended:
+                    if accumulator.parts.usage is None:
+                        yield MissingRequestUsage()
+                    return
         finally:
             await sdk_stream.close()
 
@@ -652,28 +744,104 @@ class ResponsesAdapter:
             else:
                 return
 
-    async def _responses_stream_accumulator(
+    async def _stream_posts(  # noqa: C901, PLR0912, PLR0915 - one loop owns POST accounting and cleanup
         self,
+        kwargs: dict[str, Any],
         request: ModelRequest,
-        replay: ResponsesReplay,
+        sources: dict[str, VideoSource] | None,
+        timer: TurnTimer,
         *,
-        encrypted_owner: str | None,
-        digest: ConversationDigest | None,
-    ) -> ResponsesStream:
-        store = request_store(self.wire, request)
-        # Stored replay cannot project away a checkpoint, so the checked prefix is also the prefix of this stamp.
-        stamped = "" if digest is None else await asyncio.to_thread(digest.through, request.messages)
-        return ResponsesStream(
-            provider=self.identity.provider,
-            store=store,
-            portable_replay=request.portable_replay,
-            native_compaction=request.native_compaction,
-            compact_on_demand=request.compact_on_demand,
-            conversation_digest=stamped,
-            sent_messages=replay.history[replay.sent_from :],
-            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
-            encrypted_owner=encrypted_owner,
-        )
+        spend: VideoExchangeBudget,
+        transport: _VideoHttpClient | None,
+        accumulate: Callable[[], ResponsesStream],
+        send: Callable[[dict[str, Any], ResponsesStream], AsyncIterator[StreamEvent]],
+    ) -> AsyncIterator[StreamEvent | ResponsesTurnParts]:
+        """Fold a Responses stream, replaying and answering any native batches before releasing the turn."""
+        budget = request._video_budget
+        exchange: list[dict[str, Any]] = []
+        usage = None
+        request_tokens: list[TokenCounts] = []
+        provider = self.identity.provider
+        while True:
+            accumulator = accumulate()
+            body = {**kwargs, "input": [*kwargs["input"], *exchange]} if exchange else kwargs
+            if transport is not None:
+                transport.private_input = bool(exchange)
+            metered = False
+            events = send(body, accumulator)
+            try:
+                async with closing_async_stream(events):
+                    async for event in events:
+                        if sources and isinstance(event, UsageReported):
+                            metered = event.usage.reported
+                            request_tokens.append(event.usage.tokens)
+                            usage = add_usage(usage, replace(event.usage, context_unavailable=True))
+                            assert usage is not None
+                            yield replace(event, usage=usage, request_tokens=tuple(request_tokens))
+                        else:
+                            yield event
+            except ModelSafeguardRefusal as refusal:
+                if sources and usage is not None:
+                    refusal.usage = usage
+                raise
+            if not accumulator.ended:
+                if sources:
+                    raise incomplete_stream_error(provider=provider)
+                return
+            if not sources:
+                break
+            output = accumulator.video_output
+            calls = validate_video_batch(
+                output,
+                exchange,
+                sources,
+                provider,
+                completed=accumulator.parts.status == "completed",
+                cut_off=responses_stop_reason(accumulator.parts) == "output_limit",
+            )
+            if not calls:
+                break
+            replayed = [
+                replay_safe_compaction(item)
+                for item in output
+                if item.get("type") != "reasoning"
+                or (isinstance(item.get("encrypted_content"), str) and item["encrypted_content"])
+            ]
+            if not spend.accept(replayed):
+                raise client_video_protocol_error(provider, "The client video exchange exceeds the local limits.")
+            # Local work forbids replay without turning completed provider work into unmetered output.
+            yield SteerableCommit(produced_work=not metered)
+            if budget is None:
+                budget = VideoReadBudget()
+            paired = asyncio.create_task(answer_video_batch(calls, budget, spend, provider))
+            try:
+                while not (await asyncio.wait((paired,), timeout=0.5))[0]:
+                    yield StreamProgress()
+                results = paired.result()
+            finally:
+                if not paired.done():
+                    paired.cancel()
+                    await wait_for_future_until_complete(asyncio.gather(paired, return_exceptions=True))
+            exchange.extend(replayed)
+            exchange.extend(results)
+
+        parts = accumulator.finish()
+        if sources:
+            if echoes_video_sample(dumps((parts.content, parts.tool_calls)), exchange):
+                raise client_video_protocol_error(
+                    provider,
+                    "The provider returned private video input instead of an answer.",
+                )
+            # A rebuilt function needs only its canonical call and result, not private hosted discovery or reasoning.
+            parts.meta = MessageMeta(attempt_rewritten=True)
+            parts.usage = usage
+            parts.request_tokens = tuple(request_tokens)
+            timer.decode_unreliable = True
+            if parts.content:
+                yield timer.output(TextDelta(parts.content))
+            for call in parts.tool_calls:
+                yield timer.output(ToolCallReady(call))
+        yield parts
 
     async def _stream_once(  # noqa: C901, PLR0912, PLR0915 - own admission, SDK recovery and cleanup in one attempt
         self,
@@ -696,7 +864,14 @@ class ResponsesAdapter:
         # Even a preflight failure spends the image; login recovery and retries are text-only.
         current = request.live_vision.claim() if request.live_vision is not None else None
         live_client = None
+        video_client = None
         personal = self.settings.auth_scope == "user"
+
+        def private_input() -> bool:
+            return (video_client is not None and video_client.private_input) or (
+                live_client is not None and live_client.attempted
+            )
+
         try:
             client = await self.clients.client()
             auth = self.client_auth(client) if self.client_auth is not None else None
@@ -715,6 +890,7 @@ class ResponsesAdapter:
             if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             digest = None if request_store(self.wire, request) is False else ConversationDigest()
+            spend = VideoExchangeBudget()
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
                 request,
@@ -722,6 +898,7 @@ class ResponsesAdapter:
                 encrypted_owner=encrypted_owner,
                 auth=auth,
                 digest=digest,
+                spend=spend,
             )
             if self.wire.reset_scope is not None:
                 reject_native_tools(
@@ -733,24 +910,103 @@ class ResponsesAdapter:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if managed and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
                 kwargs["extra_headers"] = extra
-            accumulator = await self._responses_stream_accumulator(
-                request,
-                replay,
+            # Stored replay cannot project away a checkpoint, so its checked prefix is also the stamp's prefix.
+            stamped = (
+                ""
+                if replay.store is False or digest is None
+                else await asyncio.to_thread(digest.through, request.messages)
+            )
+            accumulate = partial(
+                ResponsesStream,
+                provider=self.identity.provider,
+                store=replay.store,
+                portable_replay=request.portable_replay,
+                native_compaction=request.native_compaction,
+                compact_on_demand=request.compact_on_demand,
+                conversation_digest=stamped,
+                sent_messages=replay.sent_messages,
+                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
                 encrypted_owner=encrypted_owner,
-                digest=digest,
+                client_video=(
+                    "capture"
+                    if replay.videos
+                    else "reject"
+                    if self.wire.client_video or request._reject_client_video_calls
+                    else None
+                ),
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
-            if current is not None and self.capabilities.live_screen:
-                live_client = LiveImageClient(client._client, current, self.identity.provider)
+            use_screen = current is not None and self.capabilities.live_screen
+            if replay.videos or use_screen:
+                http_client = client._client
+                if replay.videos:
+                    video_client = _VideoHttpClient(http_client, request.check_dispatch)
+                    http_client = video_client
+                if use_screen:
+                    live_client = LiveImageClient(
+                        http_client,
+                        current,
+                        self.identity.provider,
+                        client_video_messages=replay.sent_messages if replay.videos else None,
+                    )
+                    http_client = live_client
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
                 admitted_headers = client._custom_headers
-                client = client.with_options(http_client=live_client, max_retries=0)
+                client = client.with_options(http_client=http_client, max_retries=0)
                 client._custom_headers = admitted_headers
-            events = self._streamed(client, kwargs, accumulator, timer, auth, allowance_scope, generation)
+            send = partial(
+                self._streamed,
+                client,
+                timer=timer,
+                auth=auth,
+                allowance_scope=allowance_scope,
+                allowance_generation=generation,
+            )
+            events = self._stream_posts(
+                kwargs,
+                request,
+                replay.videos,
+                timer,
+                spend=spend,
+                transport=video_client,
+                accumulate=accumulate,
+                send=send,
+            )
             async with closing_async_stream(events):
                 async for event in events:
-                    yield event
+                    if not isinstance(event, ResponsesTurnParts):
+                        yield event
+                        continue
+                    parts = event
+                    stop = responses_stop_reason(parts)
+                    completed = stop in ("end", "tool_use")
+                    received = live_client is not None and live_client.sent
+                    for final in finished_turn(
+                        self.identity,
+                        timer,
+                        content=parts.content,
+                        reasoning=parts.reasoning,
+                        tool_calls=parts.tool_calls,
+                        provider_data=None if received else parts.provider_data,
+                        meta=replace(parts.meta, cache_routing=cache_routing)
+                        if cache_routing is not None
+                        else parts.meta,
+                        usage=parts.usage,
+                        stop_reason=stop,
+                        # Private video exchanges expose only the normalized stop, not server-supplied diagnostics.
+                        raw_stop_reason=(
+                            ("refusal" if stop == "refusal" else parts.incomplete_reason or parts.status)
+                            if not replay.videos and stop in ABNORMAL_STOP_REASONS
+                            else None
+                        ),
+                        request_tokens=parts.request_tokens,
+                    ):
+                        yield (
+                            replace(final, live_image_received=True)
+                            if received and completed and isinstance(final, TurnCompleted)
+                            else final
+                        )
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
             self._record_codex_failure(failure, auth, allowance_scope, error)
@@ -763,17 +1019,18 @@ class ResponsesAdapter:
                     user_scoped=personal,
                 )
             self._marked(failure, dashboard=managed and not personal)
-            if replay is not None:
+            if replay is not None and (video_client is None or not video_client.private_input):
                 self._attribute_rejected_media(
                     failure,
                     error,
                     kwargs,
                     replay,
-                    dispatched if request.rejected_inline_files is not None else None,
+                    dispatched,
+                    track_inline_files=request.rejected_inline_files is not None,
                 )
-            if live_client is None or not live_client.attempted:
+            if not private_input():
                 raise failure from (None if managed else error)
-            screen_failure = failure
+            private_failure = failure
         except ProviderError as failure:
             if isinstance(failure, CodexUsageUnauthorized) and client is not None and auth is not None:
                 # The usage probe already demoted passive readings for the rejected login.
@@ -781,53 +1038,40 @@ class ResponsesAdapter:
             else:
                 self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
-            if live_client is None or not live_client.attempted:
+            if (
+                isinstance(failure, InvalidRequest)
+                and failure.code == CLIENT_VIDEO_UNSUPPORTED
+                and video_client is not None
+                and not video_client.private_input
+            ):
+                failure.client_video_rejection_route = dispatched
+            if not private_input() and failure.code != CLIENT_VIDEO_PROTOCOL_ERROR:
                 raise
-            screen_failure = failure
+            private_failure = failure
         except (JSONDecodeError, UnicodeDecodeError):
             # The SDK's SSE decoder retains the undecodable frame on the exception itself.
-            if live_client is None or not live_client.attempted:
+            if not private_input():
                 raise
-            screen_failure = None
+            private_failure = None
         else:
-            if not accumulator.ended:
-                # The stream stopped before the response ended, so the turn did not finish.
-                return
-            parts = accumulator.finish()
-            stop_reason = responses_stop_reason(parts)
-            completed = parts.status == "completed" and stop_reason not in ABNORMAL_STOP_REASONS
-            received = live_client is not None and live_client.sent
-            for event in finished_turn(
-                self.identity,
-                timer,
-                content=parts.content,
-                reasoning=parts.reasoning,
-                tool_calls=parts.tool_calls,
-                # Do not keep opaque provider replay state from a turn containing a screen.
-                provider_data=None if received else parts.provider_data,
-                meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
-                usage=parts.usage,
-                stop_reason=stop_reason,
-                raw_stop_reason=(
-                    ("refusal" if stop_reason == "refusal" else parts.incomplete_reason or parts.status)
-                    if stop_reason in ABNORMAL_STOP_REASONS
-                    else None
-                ),
-            ):
-                if received and completed and isinstance(event, TurnCompleted):
-                    yield replace(event, live_image_received=True)
-                else:
-                    yield event
             return
         finally:
             if allowance_scope is not None and not completed:
                 invalidate_included_usage(allowance_scope)
         # Keep the failure class and status, not provider echoes or transport frames. Raising inside
         # the handler, even with `from None`, would retain the original request via __context__.
-        msg = "The live screen request failed."
-        if screen_failure is None:
+        msg = "The client video request failed." if video_client is not None else "The live screen request failed."
+        if private_failure is None:
             raise ProviderError(msg, provider=self.identity.provider)
-        screen_failure.args = (msg,)
-        screen_failure.provider_code = None
-        screen_failure.__cause__ = screen_failure.__context__ = None
-        raise screen_failure.with_traceback(None)
+        if private_failure.code != CLIENT_VIDEO_PROTOCOL_ERROR:
+            if (
+                private_failure.media_rejection is None
+                and video_client is not None
+                and not video_client.private_input
+                and replay is not None
+            ):
+                remember_media_rejection(private_failure, replay.sent_messages)
+            private_failure.args = (msg,)
+        private_failure.provider_code = None
+        private_failure.__cause__ = private_failure.__context__ = None
+        raise private_failure.with_traceback(None)

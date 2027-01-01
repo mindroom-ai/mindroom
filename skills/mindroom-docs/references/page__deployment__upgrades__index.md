@@ -4,6 +4,42 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## OpenAI audio model retirements in early 2027
+
+Update explicit OpenAI pins in the speech settings below before the shutdown dates in the [OpenAI deprecation calendar](https://developers.openai.com/api/docs/deprecations); upgrading MindRoom does not replace those pins.
+Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if a proxy forwards an alias to OpenAI, check the model it maps to upstream.
+
+### Where to check
+
+- In the dashboard's [Tools tab](https://docs.mindroom.chat/dashboard/#tools), check saved settings in each applicable scope, then check inline overrides in [`defaults.tools` and `agents.<name>.tools`](https://docs.mindroom.chat/tools/#how-settings-combine): [`matrix_voice_message`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message) `model`, and [`openai`](https://docs.mindroom.chat/tools/ai-and-generation/#openai) `text_to_speech_model` and `transcription_model`.
+  The dashboard edits those inline settings under [Settings → Tools and workers](https://docs.mindroom.chat/dashboard/#settings) for defaults and under [Agents → Tools](https://docs.mindroom.chat/dashboard/#agents) for individual agents.
+- For generated personal agents, check [`personal_agents.<template>.agent.tools` and `personal_agents.<template>.users.<user>.tools`](https://docs.mindroom.chat/personal-agents/#configuration) in [Settings → Personal rooms](https://docs.mindroom.chat/dashboard/#settings) or YAML.
+  A per-user `tools` list replaces the template's entire list; generated agents are read-only in the dashboard.
+- In the dashboard's [Voice tab](https://docs.mindroom.chat/dashboard/#voice) or YAML, check [`voice.stt.model`](https://docs.mindroom.chat/voice/#configuration-reference) and `calls.profiles.<name>`: `model` on [Realtime profiles](https://docs.mindroom.chat/voice-calls/#realtime-profile-fields), and `stt.model` and `tts.model` on [cascaded profiles](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields), not the cascaded profile's top-level `model` (the chat model alias).
+
+### What to replace
+
+| OpenAI shutdown | Use | Retiring OpenAI IDs | Recommended destination |
+| --- | --- | --- | --- |
+| Jan 6, 2027 | Text-to-speech | `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-03-20`, `gpt-4o-mini-tts-2025-12-15` | `gpt-realtime-2.1-mini` |
+| Jan 20, 2027 | Realtime | `gpt-realtime`, `gpt-realtime-2025-08-28`, `gpt-4o-realtime` | `gpt-realtime-2.1` |
+| Jan 20, 2027 | Realtime | `gpt-realtime-mini`, `gpt-realtime-mini-2025-12-15`, `gpt-4o-mini-realtime` | `gpt-realtime-2.1-mini` |
+| Jan 20, 2027 | Transcription | `gpt-4o-mini-transcribe-2025-03-20` | `gpt-transcribe` |
+| Feb 26, 2027 | Transcription | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe-diarize` | `gpt-transcribe` |
+
+These are migration destinations for the speech settings above, not necessarily OpenAI's direct replacements: the published replacement for `gpt-4o-mini-transcribe-2025-03-20` is `gpt-4o-mini-transcribe-2025-12-15`, which also retires on February 26, 2027.
+
+When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
+
+### Transcription compatibility
+
+- **OpenAI toolkit:** The toolkit requests `response_format="text"`, but the [OpenAI transcription endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create) documents `json` for `gpt-transcribe`, so verify compatibility before changing or clearing `transcription_model`.
+- **`voice.stt`:** MindRoom expects JSON and passes the `extra_kwargs` options below through as request fields.
+  When switching to `gpt-transcribe`, remove any `extra_kwargs.response_format` override or set it to `json`, and remove legacy fields such as `timestamp_granularities`, `known_speaker_names`, and `known_speaker_references`.
+- **Cascaded call STT:** Set only options supported by the LiveKit adapter in `stt.extra_kwargs`, not raw API fields such as `response_format` or `known_speaker_names`.
+
+`gpt-transcribe` does not return diarized speaker labels or word- or segment-level timestamps, so use a separate transcription workflow if you need them.
+
 ## Requester-only goal waits
 
 On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
@@ -170,10 +206,11 @@ The stores rebuild from conversations active within `knowledge_graph.ingest.back
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
 
-## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+## Upgrading embedded RelateDB
 
 Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
-RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+RelateDB 1.5 upgrades 1.0 stores on the first writable open, even if no graph data is written.
+RelateDB 1.7 opens existing 1.5 stores without rebuilding graphs, but after 1.7 writes new records, 1.5 cannot reopen them.
 To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
 Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 

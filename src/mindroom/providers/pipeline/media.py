@@ -26,6 +26,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import (
+    CLIENT_VIDEO_PROTOCOL_ERROR,
+    CLIENT_VIDEO_UNSUPPORTED,
     CODEX_INCLUDED_USAGE_BLOCKED,
     CODEX_INCLUDED_USAGE_EXHAUSTED,
     DLP_BLOCKED,
@@ -37,10 +39,11 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    MediaRejection,
     ProviderError,
     ToolFreeRequestUnsupported,
 )
-from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, rendered_label
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, File, ready_view_receipt, rendered_label
 from mindroom.llm.messages import media_items
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_context import has_bound_request_headers
@@ -60,23 +63,22 @@ if TYPE_CHECKING:
 
     type _Media = Image | Audio | Video | File
 
-__all__ = ["media_fallback_projection", "media_fallback_stream"]
+__all__ = ["media_fallback_projection", "media_fallback_stream", "remember_media_rejection", "with_media_omission"]
 
 logger = get_logger(__name__)
 
 _FALLBACK_MARKER = "[Inline media unavailable for this model]"
 _ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
 _ANSWERED_AUDIO_PROMPT = 'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
-_UNSUPPORTED_VIEW_MESSAGE = (
-    "The active model rejected the viewed image input; the retained attachment is still available."
-)
 # The ids of stored attachments, which ``attachment(action="get", ...)`` takes, so the note names them beside their labels.
 _ATTACHMENT_ID_PREFIX = "att_"
 _FILES: frozenset[MediaKind] = frozenset({"file"})
 _IMAGES: frozenset[MediaKind] = frozenset({"image"})
+_VIDEOS: frozenset[MediaKind] = frozenset({"video"})
 # A retried media-free request must not repeat a failure the media cannot have caused.
 _NOT_MEDIA_RELATED_CODES = frozenset(
     {
+        CLIENT_VIDEO_PROTOCOL_ERROR,
         CODEX_INCLUDED_USAGE_BLOCKED,
         CODEX_INCLUDED_USAGE_EXHAUSTED,
         DLP_BLOCKED,
@@ -124,19 +126,6 @@ def _label(kind: MediaKind, item: _Media) -> str:
     return f"{label} ({item.id})" if item.id.startswith(_ATTACHMENT_ID_PREFIX) else label
 
 
-def _note(
-    named: Sequence[tuple[MediaKind, _Media]],
-    prompt: str,
-    *,
-    marker: str = _FALLBACK_MARKER,
-) -> str:
-    """Return a media-omission note, which names the ``named`` items when there are any."""
-    if not named:
-        return f"{marker}\n{prompt}"
-    labels = ", ".join(_label(kind, item) for kind, item in named)
-    return f"{marker}\nNot sent: {labels}.\n{prompt}"
-
-
 def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
     """Replace audio in history or before an assistant message with a stable note."""
     last_assistant = max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
@@ -144,13 +133,11 @@ def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
         replace(
             message,
             audio=None,
-            content=_with_note(
+            content=with_media_omission(
                 message.content,
-                _note(
-                    [("audio", clip) for clip in message.audio],
-                    _ANSWERED_AUDIO_PROMPT,
-                    marker=_ANSWERED_AUDIO_MARKER,
-                ),
+                [("audio", clip) for clip in message.audio],
+                _ANSWERED_AUDIO_PROMPT,
+                marker=_ANSWERED_AUDIO_MARKER,
             ),
         )
         if message.audio and (message.from_history or index < last_assistant)
@@ -192,22 +179,37 @@ def _kept[T: (Image, Audio, Video, File)](
     return [item for item in items if item.id not in ids] or None
 
 
-def _mark_view_unsupported(content: str | list[Any] | None) -> str | list[Any] | None:
-    """Turn one ready ``attachment(action="get", ..., view=True)`` receipt into an explicit unsupported result."""
-    if not isinstance(content, str):
+def _mark_view_unsupported(
+    content: str | list[Any] | None,
+    removed: frozenset[MediaKind],
+    ids: frozenset[str],
+) -> str | list[Any] | None:
+    """Update only receipts for media the retry will no longer send."""
+    if (receipt := ready_view_receipt(content)) is None:
         return content
-    try:
-        receipt = json.loads(content)
-    except (TypeError, ValueError):
-        return content
-    if not isinstance(receipt, dict) or receipt.get("view_status") != "ready":
+    kind = "video" if receipt.get("view_kind") == "video" else "image"
+    view_id = receipt.get("attachment_id") or receipt.get("view_id")
+    if kind not in removed and not (kind == "video" and isinstance(view_id, str) and view_id in ids):
         return content
     receipt["view_status"] = "unsupported"
-    receipt["message"] = _UNSUPPORTED_VIEW_MESSAGE
+    message = f"The active model rejected the viewed {kind} input"
+    receipt["message"] = message + (
+        "; the retained attachment is still available." if receipt.get("attachment_id") else "."
+    )
     return json.dumps(receipt, sort_keys=True)
 
 
-def _with_note(content: str | list[Any] | None, note: str) -> str | list[Any]:
+def with_media_omission(
+    content: str | list[Any] | None,
+    items: Sequence[tuple[MediaKind, _Media]],
+    fallback_prompt: str,
+    *,
+    marker: str = _FALLBACK_MARKER,
+) -> str | list[Any]:
+    """Append the media fallback's note, naming selectively omitted items when known."""
+    labels = ", ".join(_label(kind, item) for kind, item in items)
+    omitted = f"Not sent: {labels}.\n" if labels else ""
+    note = f"{marker}\n{omitted}{fallback_prompt}"
     if isinstance(content, list):
         return [*content, {"type": "text", "text": note}]
     return f"{content}\n\n{note}" if content else note
@@ -230,9 +232,9 @@ def _without_media(
     stripped: list[Message] = []
     for message in messages:
         content = message.content
-        if "image" in removed:
-            # Every ready view receipt, also one whose image follows its tool results as a separate message.
-            content = _mark_view_unsupported(content)
+        if message.role == "tool" and (removed & (_IMAGES | _VIDEOS) or ids):
+            # The viewed media follows the tool results on a separate message.
+            content = _mark_view_unsupported(content, removed, ids)
         lost = [(kind, item) for kind, item in media_items(message) if kind in removed or item.id in ids]
         named = lost if any(item.id in ids for _kind, item in lost) else []
         stripped.append(
@@ -242,7 +244,7 @@ def _without_media(
                 images=_kept(message.images, "image", removed, ids),
                 files=_kept(message.files, "file", removed, ids),
                 videos=_kept(message.videos, "video", removed, ids),
-                content=_with_note(content, _note(named, fallback_prompt)) if lost else content,
+                content=with_media_omission(content, named, fallback_prompt) if lost else content,
             ),
         )
     return stripped
@@ -278,7 +280,6 @@ def _named_media_kinds(error: ProviderError) -> frozenset[MediaKind]:
 
 def _names_capability_gap(
     error: ProviderError,
-    removed: frozenset[MediaKind],
     *,
     for_learning: bool = False,
 ) -> frozenset[MediaKind]:
@@ -290,7 +291,7 @@ def _names_capability_gap(
     text = str(error).lower()
     if any(marker in text for marker in _INPUT_SPECIFIC_ERROR_MARKERS):
         return frozenset()
-    return _named_capability_gaps(text, for_learning=for_learning) & removed
+    return _named_capability_gaps(text, for_learning=for_learning)
 
 
 def _unsupported_kinds(inner: ModelProvider) -> frozenset[MediaKind]:
@@ -331,25 +332,54 @@ def _sent_media(messages: Sequence[Message]) -> dict[str, MediaKind]:
     return {item.id: kind for message in messages for kind, item in media_items(message)}
 
 
+def _classify_media_rejection(
+    error: ProviderError,
+    sent: dict[str, MediaKind],
+    local_images: frozenset[str],
+) -> MediaRejection:
+    named = _named_media_kinds(error)
+    transcode = webp.is_webp_transcode_candidate(
+        error,
+        sent,
+        local_images,
+        is_image_capability_gap=bool(_names_capability_gap(error) & _IMAGES),
+        names_image_kind="image" in named,
+    )
+    return MediaRejection(
+        named_kinds=named,
+        learnable_kinds=_names_capability_gap(error, for_learning=True) & frozenset(sent.values()),
+        transcode_webp=transcode,
+        learn_webp=transcode and webp.should_learn_webp_unsupported(error),
+    )
+
+
+def remember_media_rejection(error: ProviderError, messages: Sequence[Message]) -> None:
+    """Keep only the media fallback's structured verdict before discarding private error text and codes."""
+    error.media_rejection = _classify_media_rejection(error, _sent_media(messages), webp.local_image_ids(messages))
+
+
 def _narrowed_removal(
     error: ProviderError,
     sent: dict[str, MediaKind],
     remaining: frozenset[MediaKind],
+    named_kinds: frozenset[MediaKind],
     *,
     transcoded_webp: bool,
 ) -> tuple[frozenset[MediaKind], frozenset[str]]:
     """Return the kinds and IDs to remove next; every remaining kind is the media-free backstop."""
     everything = (remaining, frozenset[str]())
     if isinstance(error, InvalidRequest):
+        if error.code == CLIENT_VIDEO_UNSUPPORTED and "video" in remaining:
+            return _VIDEOS, frozenset()
         inline = error.inline_file_rejection
         if inline is not None and inline.ids and inline.ids <= sent.keys():
             return frozenset(), inline.ids
-        if ids := error.rejected_media & sent.keys():
+        if ids := error.rejected_media.intersection(sent):
             # A ready view receipt cannot be matched to one image, so rejecting one removes them all.
             removed = _IMAGES if any(mid.startswith(VIEWED_IMAGE_ID_PREFIX) for mid in ids) else frozenset()
             keeps = any(mid not in ids and kind not in removed for mid, kind in sent.items())
             return (removed, ids) if keeps else everything
-        kinds = (_FILES if inline is not None else _named_media_kinds(error)) & remaining
+        kinds = (_FILES if inline is not None else named_kinds) & remaining
         if kinds and kinds != remaining:
             return kinds, frozenset()
     if (
@@ -386,7 +416,7 @@ async def _wait_for_rejected_session(error: ProviderError) -> None:
         await asyncio.gather(retirement, return_exceptions=True)
 
 
-async def media_fallback_stream(
+async def media_fallback_stream(  # noqa: C901, PLR0915 - keep one selective retry owner
     inner: ModelProvider,
     request: ModelRequest,
     *,
@@ -408,9 +438,11 @@ async def media_fallback_stream(
     learn_webp = False
     learned: set[MediaKind] = set()
     inline_retry: InlineFileRejection | None = None
+    video_retry_route: str | None = None
 
     async def without_rejected_media(error: ProviderError) -> Retry | None:
-        nonlocal base, checked_webp, transcoded_webp, learn_webp, sent, ids, removed, inline_retry
+        nonlocal base, checked_webp, transcoded_webp, learn_webp, sent, ids, removed, inline_retry, video_retry_route
+        video_retry_route = None
         if (
             request.overrides.transient_retries != "pipeline"
             or not sent
@@ -430,22 +462,23 @@ async def media_fallback_stream(
             error=redact_sensitive_text(str(error), max_length=500),
         )
         remaining_local_images = local_images.intersection(sent)
-        if not checked_webp and webp.is_webp_transcode_candidate(
-            error,
-            sent,
-            remaining_local_images,
-            is_image_capability_gap="image" in _names_capability_gap(error, _IMAGES),
-            names_image_kind="image" in _named_media_kinds(error),
-        ):
+        rejection = error.media_rejection or _classify_media_rejection(error, sent, remaining_local_images)
+        if not checked_webp and rejection.transcode_webp:
             checked_webp = True
             base, transcoded_webp = await webp.transcode_webp_if(True, base, image_ids=remaining_local_images)
             if transcoded_webp:
                 inline_retry = None
-                learn_webp = webp.should_learn_webp_unsupported(error)
+                learn_webp = rejection.learn_webp
                 log("Retrying model request after transcoding WebP images")
                 return Retry(replace(request, messages=_without_media(base, removed, ids, fallback_prompt)))
         # Every subsequent retry must remove something the latest attempt still carried.
-        kinds, rejected = _narrowed_removal(error, sent, remaining, transcoded_webp=transcoded_webp)
+        kinds, rejected = _narrowed_removal(
+            error,
+            sent,
+            remaining,
+            rejection.named_kinds,
+            transcoded_webp=transcoded_webp,
+        )
         learn_webp &= "image" not in kinds and all(sent[mid] != "image" for mid in rejected)
         removed |= kinds
         ids |= rejected
@@ -462,18 +495,32 @@ async def media_fallback_stream(
         inline_retry = (
             inline if inline is not None and inline.route is not None and rejected and rejected == inline.ids else None
         )
-        learned.update(_names_capability_gap(error, remaining.difference(sent.values()), for_learning=True))
-        return Retry(replace(request, messages=messages, stamp_inline_retry_route=inline_retry is not None))
+        learned.update(rejection.learnable_kinds & remaining.difference(sent.values()))
+        if inner.capabilities.native_client_video:
+            learned.discard("video")
+        if route is not None and isinstance(error, InvalidRequest) and error.code == CLIENT_VIDEO_UNSUPPORTED:
+            video_retry_route = error.client_video_rejection_route
+        return Retry(
+            replace(
+                request,
+                messages=messages,
+                stamp_inline_retry_route=inline_retry is not None or video_retry_route is not None,
+            ),
+        )
 
     events = attempts(inner, first, without_rejected_media)
     answered_route = None
+    video_recovered = False
     async with closing_async_stream(events):
         async for event in events:
             if isinstance(event, TurnCompleted):
                 answered_route = event.message.meta.cache_routing
+                video_recovered = event.stop_reason in ("end", "tool_use")
             yield event
     _remember_inline_retry(request, inline_retry, answered_route)
     if route is not None:
+        if video_recovered and video_retry_route is not None and answered_route == video_retry_route:
+            learned.add("video")
         if learned:
             _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
         if learn_webp:

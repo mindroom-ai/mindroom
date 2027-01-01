@@ -12,6 +12,7 @@ import pytest
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.placement import scratch_approval_digest
+from mindroom.attachments.storage import load_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig
@@ -21,13 +22,16 @@ from mindroom.delegation.state import child_execution_identity
 from mindroom.event_journal.approval_calls import tool_job_run_id
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunStatus, ToolExecution
+from mindroom.media_delivery import video_result
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import parent_channel, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolValue  # noqa: TC001 - toolkit annotations are read at runtime.
 from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
 from mindroom.workers import named
 from mindroom.workers.runtime import idle_worker_cleanup_owner
@@ -154,6 +158,68 @@ class _OtherNotes(_Notes):
     """A different toolkit with the same function name."""
 
     toolkit_name = "other_notes"
+
+
+class _ClipNotes(_Notes):
+    def __init__(self) -> None:
+        Toolkit.__init__(self, name=self.toolkit_name, tools=[self.view_clip, self.write_note])
+
+    async def view_clip(self) -> ToolValue:
+        """Return a ready view of the clip."""
+        return finalize_tool_media(video_result(b"retained clip", filename="clip.mp4", metadata={}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record_state", ["retained", "deleted", "changed"])
+async def test_child_approval_rechecks_its_retained_video_view(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_state: str,
+) -> None:
+    """The actual managed child restores its own grant, not a deleted or modified copy of the paused view."""
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(
+        child_tools=["notes"],
+        rules=[ApprovalRuleConfig(match="write_note", action="require_approval")],
+    )
+    child_model = ScriptedModel(
+        [
+            calls(tool_call("view_clip", "view")),
+            calls(tool_call("write_note", "note", text="approved note")),
+            answer("Child done."),
+        ],
+    )
+    agents = ScriptedAgents({"code": child_model})
+    agents.install(monkeypatch)
+    with registered_toolkit("notes", _ClipNotes):
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            context = get_tool_runtime_context()
+            assert context is not None
+            with tool_runtime_context(replace(context, storage_path=paths.storage_root)):
+                leader = DelegatingLeader(config, paths, jobs.owner, agents)
+                parent = tasks.create_task(
+                    leader.reply(
+                        calls(tool_call("run_subagent", "delegate", agent_name="code", task="View the clip")),
+                        answer("Done."),
+                    ),
+                )
+                waiting = tasks.create_task(jobs.next_card())
+                done, _ = await asyncio.wait((parent, waiting), return_when=asyncio.FIRST_COMPLETED)
+                assert waiting in done, answer_of(parent.result(), "delegate")
+                _, card = waiting.result()
+                [video] = [video for message in child_model.requests[-1].messages for video in message.videos or ()]
+                record = load_attachment(paths.storage_root, video.id)
+                assert record is not None
+                assert video.content == record.local_path.read_bytes() == b"retained clip"
+                if record_state == "deleted":
+                    record.local_path.unlink()
+                elif record_state == "changed":
+                    record.local_path.write_bytes(b"changed bytes")
+                await jobs.decide(card)
+                assert not answer_of(await parent, "delegate").tool_call_error
+    assert [video for message in child_model.requests[-1].messages for video in message.videos or ()] == (
+        [video] if record_state == "retained" else []
+    )
 
 
 def _add_unpresented_note(child: DelegationChild, config: Config, paths: RuntimePaths) -> None:
