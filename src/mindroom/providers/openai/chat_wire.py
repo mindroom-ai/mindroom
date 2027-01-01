@@ -1,9 +1,8 @@
 # Adapted from Agno (https://github.com/agno-agi/agno), Copyright 2025-2026 Agno Inc., Apache License 2.0; modified by MindRoom.
 """Chat Completions request bodies and response parsing for every OpenAI-compatible route.
 
-Every route shapes its requests and reads its replies by the same rules, plus the few its API differs by, which the
-route name selects. Functions here are pure: they build the SDK call from canonical messages and fold SDK chunks into
-one finished turn.
+Every route shapes its requests and reads its replies by the same rules, except where the route or endpoint's API
+differs. Functions here are pure: they build the SDK call from canonical messages and fold SDK chunks into one turn.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
@@ -31,6 +31,7 @@ from mindroom.llm.provider import (
     structured_output_tools,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.model_defaults import CEREBRAS_HOST_DEFAULT, GROQ_HOST_DEFAULT
 from mindroom.providers.assistant_turn import ThinkTagSplitter
 from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_FUNCTION_CALL_FINISH_REASON
 from mindroom.providers.names import (
@@ -79,8 +80,9 @@ type _SDKEndpoint = Literal["chat", "responses"]
 
 # Cerebras rejects parallel tool calls on this model.
 _CEREBRAS_SERIAL_TOOL_MODEL = "llama-4-scout-17b-16e-instruct"
-# Routes that stream usage in the last chunk unasked; Cerebras does not take the ``stream_options`` that ask for it.
+# Both APIs stream usage unasked, including via the generic OpenAI route; Cerebras rejects ``stream_options``.
 _UNASKED_STREAM_USAGE_ROUTES = frozenset({"groq", "cerebras"})
+_UNASKED_STREAM_USAGE_HOSTS = frozenset(urlsplit(url).hostname for url in (GROQ_HOST_DEFAULT, CEREBRAS_HOST_DEFAULT))
 # Routes that replay assistant ``reasoning_content`` by default.
 _REASONING_CONTENT_ROUTES = frozenset({"deepseek", "kimi", "llama_cpp"})
 # The ``create`` arguments that are request options, not body fields; ``extra_body`` merges into the body.
@@ -630,7 +632,8 @@ def chat_request_kwargs(
         **disable_tool_selection(params, tool_choice),
     }
     params["stream"] = True
-    if wire.route not in _UNASKED_STREAM_USAGE_ROUTES:
+    hostname = urlsplit(wire.endpoint or "").hostname
+    if wire.route not in _UNASKED_STREAM_USAGE_ROUTES and hostname not in _UNASKED_STREAM_USAGE_HOSTS:
         params["stream_options"] = {"include_usage": True}
     return sdk_call_kwargs(params, "chat")
 

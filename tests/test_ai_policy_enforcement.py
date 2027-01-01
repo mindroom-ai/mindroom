@@ -21,6 +21,7 @@ from mindroom.ai_policy import (
     _narrow_ai_policy_scope,
     agent_ai_policy_scope,
     require_memory_llm_allowed,
+    require_vector_embedder_allowed,
     team_ai_policy_scope,
 )
 from mindroom.budgets.monitor import budget_model
@@ -55,6 +56,7 @@ from mindroom.llm.media import File
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ModelSelected, TurnCompleted
 from mindroom.matrix_rtc import call_backends
+from mindroom.memory.functions import allows_completed_conversation_write
 from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
@@ -583,6 +585,35 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
                 route.load()
             assert built == ["primary"]
             assert not backup.requests
+
+
+@pytest.mark.parametrize("target", ["embedder", "llm"])
+def test_completed_vector_preflight_and_dispatch_honor_reloaded_agent_cap(target: str) -> None:
+    """A retained scope must not admit a destination removed by the live agent cap."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "allow_ai_tags": ["cloud", "local"]}},
+            "ai_policy": {"default": ["cloud", "local"]},
+            "memory": {
+                "embedder": {"tags": ["cloud" if target == "embedder" else "local"]},
+                "llm": {"provider": "openai", "tags": ["cloud" if target == "llm" else "local"]},
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    require_allowed = require_vector_embedder_allowed if target == "embedder" else require_memory_llm_allowed
+
+    with agent_ai_policy_scope(config, "agent"), capture_logs() as logs:
+        assert allows_completed_conversation_write("vector", config, config)
+        assert not allows_completed_conversation_write("vector", config, live)
+        assert not logs
+        with pytest.raises(AIPolicyError) as blocked:
+            require_allowed(config, live=live)
+
+    assert blocked.value.destination == f"memory.{target}"
+    assert blocked.value.allowed_tags == ("local",)
+    assert [log["destination"] for log in logs if log["event"] == "ai_policy_blocked"] == [f"memory.{target}"]
 
 
 @pytest.mark.asyncio

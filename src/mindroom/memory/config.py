@@ -77,11 +77,16 @@ class _MemoryLLMBinding:
     key_source: str
 
 
+def _exported_openrouter_key(runtime_paths: RuntimePaths) -> str | None:
+    """Only a process export selected Mem0's OpenRouter request branch."""
+    return runtime_paths.process_env.get("OPENROUTER_API_KEY")
+
+
 def resolve_memory_llm_binding(llm: _MemoryLLMConfig, runtime_paths: RuntimePaths) -> _MemoryLLMBinding:
     """Resolve the same cloud endpoint and key for extraction and doctor."""
     provider, settings = llm.provider, llm.config
     process = runtime_paths.process_env
-    exported = process.get("OPENROUTER_API_KEY")
+    exported = _exported_openrouter_key(runtime_paths)
     if provider == "openai" and exported:
         msg = (
             "An exported OpenRouter credential redirected this memory configuration in earlier releases. "
@@ -191,6 +196,8 @@ def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelCon
         if anthropic
         else _chat_extraction_parameters(model, settings)
     )
+    if not anthropic and (store := settings.get("store")) is not None and not _exported_openrouter_key(runtime_paths):
+        wire["store"] = store
     return ModelConfig(
         provider=provider,
         id=model,

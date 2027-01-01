@@ -13,8 +13,8 @@ from mindroom.ai_policy import (
     agent_ai_policy_scope,
     entity_ai_policy_scope,
     is_vector_extraction_allowed,
-    require_embedder_allowed,
     require_memory_llm_allowed,
+    require_vector_embedder_allowed,
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
@@ -134,7 +134,7 @@ def prepare_tool_memory_add(config: Config, agent_name: str) -> bool:
     behavior = memory_provider_behavior(caller_memory_backend(config, agent_name))
     if behavior.enforces_vector_policy:
         # A rejected add must not send its content in the similar-memory lookup either.
-        require_embedder_allowed(config)
+        require_vector_embedder_allowed(config, None)
         require_memory_llm_allowed(config)
     return behavior.uses_host_similar_lookup
 

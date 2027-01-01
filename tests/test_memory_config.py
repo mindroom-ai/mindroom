@@ -35,7 +35,12 @@ from mindroom.llm.errors import ProviderError
 from mindroom.memory._vector_backend import _ExtractedFacts
 from mindroom.memory.config import memory_model_config, open_memory_embedder, vector_collection_name
 from mindroom.memory.vector_store import vector_memory_path
-from mindroom.model_defaults import MEMORY_OLLAMA_LLM, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import (
+    CEREBRAS_HOST_DEFAULT,
+    GROQ_HOST_DEFAULT,
+    MEMORY_OLLAMA_LLM,
+    OPENROUTER_BASE_URL_DEFAULT,
+)
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
 from mindroom.providers import registry as provider_registry
@@ -617,16 +622,29 @@ def test_old_selector_round_trips_as_vector() -> None:
 
 _CUSTOM_ENDPOINT = "https://extraction.example.test/v1"
 _OTHER_ENDPOINT = "https://other.example.test/v1"
+_CEREBRAS_ENDPOINT = f"{CEREBRAS_HOST_DEFAULT}/v1"
+_GROQ_ENDPOINT = f"{GROQ_HOST_DEFAULT}/openai/v1"
 
 
 @pytest.mark.parametrize(
     ("provider", "exported", "settings", "endpoint", "key", "token_field"),
     [
-        ("openai", {}, {"model": "gpt-6-luna", "openai_base_url": _CUSTOM_ENDPOINT}, _CUSTOM_ENDPOINT, "inline", None),
+        (
+            "openai",
+            {},
+            {"model": "gpt-6-luna", "openai_base_url": _CUSTOM_ENDPOINT, "store": None},
+            _CUSTOM_ENDPOINT,
+            "inline",
+            None,
+        ),
         ("openai", {}, {"model": "o3-mini"}, _DOTENV_URL, "inline", None),
         ("openai", {"OTHER_KEY": "do-not-send"}, {"api_key": None}, _DOTENV_URL, "${OTHER_KEY}", "max_tokens"),
         ("openai", {}, {"model": "o1-preview", "reasoning_effort": "low"}, _DOTENV_URL, "inline", None),
         ("openai", {}, {"model": "o3-mini", "is_reasoning_model": False}, _DOTENV_URL, "inline", "max_tokens"),
+        ("openai", {}, {"openai_base_url": _CEREBRAS_ENDPOINT}, _CEREBRAS_ENDPOINT, "inline", "max_tokens"),
+        ("openai", {}, {"openai_base_url": _GROQ_ENDPOINT}, _GROQ_ENDPOINT, "inline", "max_tokens"),
+        ("openai", {}, {"store": False}, _DOTENV_URL, "inline", "max_tokens"),
+        ("openai", {}, {"model": "o3-mini", "store": True}, _DOTENV_URL, "inline", None),
         (
             "openrouter",
             {},
@@ -638,7 +656,7 @@ _OTHER_ENDPOINT = "https://other.example.test/v1"
         (
             "openrouter",
             {"OPENROUTER_API_KEY": "exported"},
-            {"openai_base_url": _OTHER_ENDPOINT},
+            {"openai_base_url": _OTHER_ENDPOINT, "store": True},
             OPENROUTER_BASE_URL_DEFAULT,
             "exported",
             "max_tokens",
@@ -654,7 +672,7 @@ _OTHER_ENDPOINT = "https://other.example.test/v1"
         (
             "openrouter",
             {},
-            {"openai_base_url": _CUSTOM_ENDPOINT, "openrouter_base_url": _OTHER_ENDPOINT},
+            {"openai_base_url": _CUSTOM_ENDPOINT, "openrouter_base_url": _OTHER_ENDPOINT, "store": False},
             _CUSTOM_ENDPOINT,
             "inline",
             "max_tokens",
@@ -718,6 +736,14 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
     assert request.headers["Authorization"] == f"Bearer {key}"
     body = wire.body()
     assert body["response_format"] == {"type": "json_object"}
+    if endpoint in {_CEREBRAS_ENDPOINT, _GROQ_ENDPOINT}:
+        assert "stream_options" not in body
+    else:
+        assert body["stream_options"] == {"include_usage": True}
+    if settings.get("store") is None or (provider == "openrouter" and exported):
+        assert "store" not in body
+    else:
+        assert body["store"] is settings["store"]
     controls = {
         name: body[name] for name in ("temperature", "top_p", "max_tokens", "max_completion_tokens") if name in body
     }

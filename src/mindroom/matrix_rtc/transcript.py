@@ -12,20 +12,12 @@ import math
 import os
 import re
 import time
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.ai_policy import (
-    AIPolicyError,
-    agent_ai_policy_scope,
-    is_vector_extraction_allowed,
-    require_memory_llm_allowed,
-    require_vector_embedder_allowed,
-    retained_destination,
-)
+from mindroom.ai_policy import agent_ai_policy_scope, is_vector_extraction_allowed, retained_destination
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
@@ -52,13 +44,6 @@ __all__ = ["CallTranscript"]
 logger = get_logger(__name__)
 
 _TRANSCRIPT_DIRNAME = "calls"
-
-
-def _report_vector_extraction_denial(config: Config, effective_config: Config) -> None:
-    """Report the first refused destination as vector memory would, using live trust for the call's pinned endpoints."""
-    with suppress(AIPolicyError):
-        require_vector_embedder_allowed(config, effective_config)
-        require_memory_llm_allowed(config, live=effective_config)
 
 
 def _new_call_transcript_path(base: Path, *, room_id: str, started_at: datetime) -> Path:
@@ -317,8 +302,11 @@ class CallTranscript:
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
             effective_config = policy_config_provider() if policy_config_provider is not None else config
             with live_config_context(policy_config_provider), agent_ai_policy_scope(effective_config, self.agent_name):
-                if memory_backend == "vector" and not is_vector_extraction_allowed(config, effective_config):
-                    _report_vector_extraction_denial(config, effective_config)
+                if memory_backend == "vector" and not is_vector_extraction_allowed(
+                    config,
+                    effective_config,
+                    report=True,
+                ):
                     return
                 if memory_backend == "file" and effective_config is not config:
                     # Keep the active call's workspace and embedder route, but check live permissions.
