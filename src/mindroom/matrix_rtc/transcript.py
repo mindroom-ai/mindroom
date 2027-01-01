@@ -17,7 +17,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.ai_policy import agent_ai_policy_scope, is_vector_extraction_allowed, retained_destination
+from mindroom.ai_policy import (
+    agent_ai_policy_scope,
+    is_vector_extraction_allowed,
+    retained_destination,
+    vector_reload_policy_scope,
+)
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
@@ -262,6 +267,7 @@ class CallTranscript:
         config: Config,
         runtime_paths: RuntimePaths,
         policy_config_provider: Callable[[], Config] | None = None,
+        published_config_provider: Callable[[], Config] | None = None,
         plugins: ConfigPlugins | None = None,
         room_state_events_querier: HookRoomStateEventsQuerier | None = None,
         room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None,
@@ -300,8 +306,13 @@ class CallTranscript:
                     truncate=True,
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
-            effective_config = policy_config_provider() if policy_config_provider is not None else config
-            with live_config_context(policy_config_provider), agent_ai_policy_scope(effective_config, self.agent_name):
+            read_live = (published_config_provider if memory_backend == "vector" else None) or policy_config_provider
+            effective_config = read_live() if read_live is not None else config
+            with (
+                live_config_context(read_live),
+                agent_ai_policy_scope(effective_config, self.agent_name),
+                vector_reload_policy_scope(policy_config_provider if memory_backend == "vector" else None),
+            ):
                 if memory_backend == "vector" and not is_vector_extraction_allowed(
                     config,
                     effective_config,

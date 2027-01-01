@@ -4811,6 +4811,9 @@ def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
         return None
     if reload == "deny-all":
         return config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    if reload == "relaxation":
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        return config.model_copy(update={"ai_policy": None})
     config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"], "embedding": ["trusted"]})
     config.memory = MemoryConfig.model_validate(
         {
@@ -4882,13 +4885,16 @@ async def test_bot_reconciles_call_manager_before_registering_callbacks(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("reload", ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust"])
+@pytest.mark.parametrize(
+    "reload",
+    ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust", "relaxation"],
+)
 async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     reload: str,
 ) -> None:
-    """Shutdown saves the transcript, but incoming trust cannot authorize extraction at a replaced endpoint."""
+    """Shutdown saves the transcript, but incoming trust cannot authorize extraction the published policy forbids."""
     allow_mem0 = reload in {"none", "unchanged-trust"}
     post, _ = _patch_call_writeback(monkeypatch)
     add_memory = AsyncMock()

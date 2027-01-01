@@ -9321,6 +9321,7 @@ async def test_queued_mixed_team_memory_keeps_mem0_but_rechecks_live_policy(*, t
     )
     locked = LockedTurns(MagicMock())
     locked.deps.runtime.config = config
+    locked.deps.runtime.orchestrator.effective_policy_config.side_effect = lambda: locked.deps.runtime.config
     queue = locked.memory_persistence(
         config=config,
         plugins=MagicMock(),

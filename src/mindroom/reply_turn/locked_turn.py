@@ -14,7 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
-from mindroom.ai_policy import entity_ai_policy_scope
+from mindroom.ai_policy import entity_ai_policy_scope, vector_reload_policy_scope
 from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
 from mindroom.automations.steps import is_automation_hook_source
@@ -363,7 +363,13 @@ class LockedTurns:
         async def save(source: MemorySource) -> None:
             # Pin the turn's destination, not permission to send data to it.
             live = self.deps.runtime.config
-            with live_config_context(lambda: self.deps.runtime.config), entity_ai_policy_scope(live, agent_name):
+            with (
+                live_config_context(lambda: self.deps.runtime.config),
+                entity_ai_policy_scope(live, agent_name),
+                vector_reload_policy_scope(
+                    self.deps.runtime.orchestrator.effective_policy_config if selector == "vector" else None,
+                ),
+            ):
                 if not allows_completed_conversation_write(selector, config, live):
                     return
                 try:

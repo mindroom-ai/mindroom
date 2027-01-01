@@ -216,7 +216,7 @@ def _chat_extraction_parameters(model: str, settings: dict[str, Any]) -> dict[st
     if reasoning is None:
         reasoning = (
             openai_rejects_sampling_controls(model)
-            or base_model in {"o1", "o3"}
+            or base_model in {"o1", "o3", "gpt-5o", "gpt-5o-mini", "gpt-5o-micro"}
             or base_model.startswith(("o1-", "o1.", "o3-", "o3."))
         )
     if reasoning:

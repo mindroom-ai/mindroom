@@ -720,6 +720,7 @@ async def maybe_build_call_manager(
         is_accepting_work=is_accepting_work,
         observes_call_room=observes_call_room,
         policy_config_provider=policy_config_provider,
+        published_config_provider=lambda: tool_support.runtime.config,
         retitle_thread=retitle_thread,
     )
 
@@ -772,12 +773,14 @@ class CallManager:
         is_accepting_work: Callable[[], bool] = lambda: True,
         observes_call_room: Callable[[str], bool] = lambda _room_id: True,
         policy_config_provider: Callable[[], Config] | None = None,
+        published_config_provider: Callable[[], Config] | None = None,
         retitle_thread: Callable[[str, str, str, str], None] | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
     ) -> None:
         self._agent_name = agent_name
         self._config = config
         self._policy_config_provider = policy_config_provider
+        self._published_config_provider = published_config_provider
         self._call_config: CallProfile = config.calls.resolve_agent_config(agent_name)
         self._client = client
         self._runtime_paths = runtime_paths
@@ -2541,6 +2544,7 @@ class CallManager:
                 room_state_snapshot_querier=build_hook_room_state_snapshot_querier(self._client),
                 runtime_paths=self._runtime_paths,
                 policy_config_provider=self._policy_config_provider or (lambda: self._config),
+                published_config_provider=self._published_config_provider or (lambda: self._config),
             )
         turns = transcript.spoken_turns
         if (
