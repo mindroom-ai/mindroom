@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING, Never
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,7 +14,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import _prepare_persistent_storage
 from mindroom.knowledge.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
-from mindroom.memory import legacy_vector_memory
+from mindroom.memory import legacy_team_memory, legacy_vector_memory
 from mindroom.memory.functions import delete_agent_memory, get_agent_memory, list_all_agent_memories
 from mindroom.memory.vector_store import VectorStore, encode_vector, vector_memory_path
 from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
@@ -230,6 +231,28 @@ async def test_malformed_root_holds_startup_and_resume_never_replays_committed_f
     await prepare_configured_storage(paths, config)
     rows = await list_all_agent_memories("aaa", config, paths)
     assert [(row["id"], row["memory"]) for row in rows] == [("edited", "Corrected fact.")]
+
+
+@pytest.mark.asyncio
+async def test_persistent_headless_upgrade_skips_empty_chroma_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty directory left by a failed Chroma install must not block headless startup."""
+    paths = _runtime_paths(tmp_path)
+    config = Config(agents={"general": AgentConfig(display_name="General")})
+    (tmp_path / "agent_state" / "agents" / "general" / "chroma").mkdir(parents=True)
+    receipts = [tmp_path / "tracking" / name for name in ("team_memory_merged.json", "vector_memory_imported.json")]
+    ensure_chroma = Mock(side_effect=ImportError("Chroma is unavailable"))
+    monkeypatch.setattr(legacy_team_memory, "ensure_optional_deps", ensure_chroma)
+    monkeypatch.setattr(legacy_vector_memory, "ensure_optional_deps", ensure_chroma)
+
+    assert not any(receipt.exists() for receipt in receipts)
+    await _prepare_persistent_storage(paths, config)
+
+    assert all(receipt.is_file() for receipt in receipts)
+    ensure_chroma.assert_not_called()
+    assert not list(tmp_path.rglob("*.sqlite3"))
 
 
 @pytest.mark.asyncio

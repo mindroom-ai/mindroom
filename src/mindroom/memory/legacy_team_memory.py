@@ -125,7 +125,7 @@ def _read_mem0_copies(
     stores = [
         (member, storage_root / store)
         for member, store in _mem0_member_stores(config, runtime_paths)
-        if legacy_chroma_tree_is_safe(storage_root, store, pending)
+        if legacy_chroma_tree_is_safe(storage_root, store, pending) and legacy_chroma_store_exists(storage_root / store)
     ]
     if not stores:
         return []
