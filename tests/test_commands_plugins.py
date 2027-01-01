@@ -406,8 +406,6 @@ async def record(ctx: CommandContext) -> str:
     publish_plugins(prepare_plugins(config, paths))
     restarted = _build_harness(config, tmp_path)
     restarted.runtime.orchestrator.journal_store = restarted.journal_store
-    assert await restarted.journal_principal.is_pending(older.event_id)
-    assert await restarted.journal_principal.is_pending(event.event_id)
     assert await restarted.journal_store.room_event_owner(room.room_id, event.event_id, "command") is not None
     if history_degraded:
         _serve_degraded_history(restarted)
@@ -426,13 +424,19 @@ async def record(ctx: CommandContext) -> str:
         )
 
     dispatcher = _obligation_runner(restarted, matrix_user_id=room.own_user_id, entity_name="general", room=room)
-    await dispatcher.drain_once()
+    dispatcher.release_turn_replay()
+    pending_older = await restarted.journal_principal.load_event(older.event_id)
+    assert pending_older is not None
+    await dispatcher._run_event(pending_older)
     await restarted.gate.drain_all()
     await restarted.runner.settle_inbox_responses()
+    assert await restarted.journal_principal.is_pending(event.event_id)
+    assert [request.prompt for request in restarted.runner.requests] == [older.body]
+
+    await dispatcher.drain_once()
 
     [batch] = restarted.gate_batches
     assert batch.handled_turn.source_event_ids == (older.event_id,)
-    assert [request.prompt for request in restarted.runner.requests] == [older.body]
     assert restarted.ignored_dispatch_sources == []
     assert [sent.response_text for sent in restarted.gateway.sent] == ["record this: saved"]
     assert (paths.storage_root / "plugins" / "counter" / "calls").read_text().splitlines() == [_SENDER]
