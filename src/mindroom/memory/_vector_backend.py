@@ -116,6 +116,12 @@ def _check_cancellation() -> None:
         raise asyncio.CancelledError
 
 
+def _validate_limit(limit: int) -> None:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        msg = "limit must be a non-negative integer"
+        raise ValueError(msg)
+
+
 async def _embeddings(
     ctx: MemoryCallContext,
     texts: Sequence[str],
@@ -128,7 +134,8 @@ async def _embeddings(
 
     check_policy()
     try:
-        await run_blocking_until_complete(ensure_vector_dependencies, ctx.runtime_paths)
+        # Dependency setup can finish under its own locks without holding up a cancelled turn.
+        await asyncio.to_thread(ensure_vector_dependencies, ctx.runtime_paths)
         if ctx.config.memory.embedder.provider == "openai":
             texts = [text.replace("\n", " ") for text in texts]
         async with open_memory_embedder(ctx.config, ctx.runtime_paths, before_request=check_policy) as embedder:
@@ -262,6 +269,7 @@ class VectorMemoryBackend:
         recall: bool = False,  # noqa: ARG002 - automatic recall takes the same top hits
     ) -> MemorySearchOutcome:
         """Embed once, then rank the agent's and its teams' hits on the same score scale."""
+        _validate_limit(limit)
         health = capture_embedder_health_recorder(ctx.config)
         results: list[MemoryResult] = []
         degraded_reason = None
@@ -278,6 +286,7 @@ class VectorMemoryBackend:
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List only the agent's own scope."""
+        _validate_limit(limit)
         require_vector_embedder_allowed(ctx.config, live_runtime_config())
         return await run_blocking_until_complete(_own_store(ctx).list_all, limit)
 

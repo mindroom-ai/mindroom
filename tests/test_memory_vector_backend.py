@@ -416,6 +416,31 @@ async def test_concurrent_adds_of_the_same_fact_deduplicate_at_commit(config: Co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "search"])
+@pytest.mark.parametrize("limit", [-1, True, 1.5])
+async def test_vector_list_and_search_reject_invalid_limits_before_io(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    limit: int,
+) -> None:
+    """Only non-negative integer result bounds are admitted to the built-in vector backend."""
+    paths = runtime_paths_for(config)
+    monkeypatch.setattr(
+        "mindroom.memory._vector_backend.ensure_vector_dependencies",
+        lambda *_: pytest.fail("preflight"),
+    )
+    monkeypatch.setattr("mindroom.memory._vector_backend._visible_stores", lambda *_: pytest.fail("store resolution"))
+    call = (
+        list_all_agent_memories("one", config, paths, limit=limit)
+        if operation == "list"
+        else search_agent_memories("Launch", "one", config, paths, limit=limit)
+    )
+    with pytest.raises(ValueError, match="limit must be a non-negative integer"):
+        await call
+
+
+@pytest.mark.asyncio
 async def test_recall_keeps_three_hits_but_explicit_search_respects_five(config: Config) -> None:
     """Automatic prompt recall stays smaller than an explicit memory search."""
     paths = runtime_paths_for(config)
@@ -424,6 +449,8 @@ async def test_recall_keeps_three_hits_but_explicit_search_respects_five(config:
             await add_agent_memory(f"Launch fact {i}", "one", config, paths)
         prompt = await build_memory_prompt_parts("Launch", "one", config, paths)
         explicit = await search_agent_memories("Launch", "one", config, paths, limit=5)
+        assert not (await search_agent_memories("Launch", "one", config, paths, limit=0)).results
+        assert not await list_all_agent_memories("one", config, paths, limit=0)
     assert prompt.transient_turn_context.count("Launch fact ") == 3
     assert len(explicit.results) == 5
 

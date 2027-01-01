@@ -57,7 +57,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.history_helpers import _completed_run
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
-from tests.memory_test_support import offline_vector_memory
+from tests.memory_test_support import TestMemoryEmbedder, offline_vector_memory
 from tests.runtime_fakes import ReadyRuntime
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import message_origin
@@ -69,7 +69,7 @@ from tests.threading_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
     from unittest.mock import Mock
 
@@ -370,13 +370,8 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 
         assert cleanup.await_count == 1
 
-    @pytest.mark.asyncio
-    async def test_bot_stop_waits_for_admitted_vector_memory_write_and_usage(
-        self,
-        bot: AgentBot,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The real completed-turn handoff and bot stop cannot leave a blocked SQLite writer behind."""
+    @staticmethod
+    def _completed_vector_save(bot: AgentBot) -> tuple[Callable[[], None], Path]:
         config, paths = bot._runtime_view.config, bot._runtime_view.runtime_paths
         agent, session_id = "general", "completed"
         identity = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id="@a:test")
@@ -387,18 +382,6 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         )
         state = resolve_agent_storage(agent, config, paths, identity).state_root
         path = vector_store.vector_memory_path(state)
-        vector_store.VectorStore(path, vector_collection_name(config), ("agent_general",)).add({}, {}, [])
-        entered = threading.Event()
-        original = vector_store.open_vector_memory
-
-        @contextmanager
-        def observe_write(path: Path, *, write: bool) -> Iterator[sqlite3.Connection | None]:
-            if write:
-                entered.set()
-            with original(path, write=write) as db:
-                yield db
-
-        monkeypatch.setattr(vector_store, "open_vector_memory", observe_write)
         queue = bot._response_runner.locked.memory_persistence(
             agent_name=agent,
             config=config,
@@ -414,6 +397,29 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
             origin=message_origin(),
         )
         assert queue is not None
+        return queue, path
+
+    @pytest.mark.asyncio
+    async def test_bot_stop_waits_for_admitted_vector_memory_write_and_usage(
+        self,
+        bot: AgentBot,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The real completed-turn handoff and bot stop cannot leave a blocked SQLite writer behind."""
+        config, paths = bot._runtime_view.config, bot._runtime_view.runtime_paths
+        queue, path = self._completed_vector_save(bot)
+        vector_store.VectorStore(path, vector_collection_name(config), ("agent_general",)).add({}, {}, [])
+        entered = threading.Event()
+        original = vector_store.open_vector_memory
+
+        @contextmanager
+        def observe_write(path: Path, *, write: bool) -> Iterator[sqlite3.Connection | None]:
+            if write:
+                entered.set()
+            with original(path, write=write) as db:
+                yield db
+
+        monkeypatch.setattr(vector_store, "open_vector_memory", observe_write)
         model = ScriptedModel([answer('{"facts":["The launch is Friday."]}', usage(50, 20))])
         async with offline_vector_memory(model):
             try:
@@ -432,10 +438,55 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 assert breakdown is not None
                 [record] = [entry for entry in breakdown if entry.kind == "memory_extraction"]
                 assert record.totals.total_tokens == 70
-                rows = await list_all_agent_memories(agent, config, paths)
+                rows = await list_all_agent_memories("general", config, paths)
                 assert [row["memory"] for row in rows] == ["The launch is Friday."]
             finally:
                 await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("preflight", ["numpy", "sentence_transformers", "huggingface"])
+    async def test_bot_restart_does_not_drain_vector_memory_preflight(
+        self,
+        bot: AgentBot,
+        monkeypatch: pytest.MonkeyPatch,
+        preflight: str,
+    ) -> None:
+        """A completed turn blocked before admission can be cancelled without waiting for cache work."""
+        config, paths = bot._runtime_view.config, bot._runtime_view.runtime_paths
+        queue, path = self._completed_vector_save(bot)
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        embedder, model = TestMemoryEmbedder(), ScriptedModel([])
+
+        def pause(*_args: object, **_kwargs: object) -> TestMemoryEmbedder:
+            entered.set()
+            assert release.wait(8)
+            finished.set()
+            return embedder
+
+        async with offline_vector_memory(model, embedder=embedder):
+            with monkeypatch.context() as patches:
+                if preflight == "numpy":
+                    patches.setattr("mindroom.memory._vector_backend.ensure_vector_dependencies", pause)
+                else:
+                    config.memory.embedder.provider = preflight
+                    patches.setattr("mindroom.memory.config.create_configured_embedder", pause)
+                queue()
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    bot._sync_shutdown_budget = ShutdownBudget.start(0)
+                    stopping = asyncio.create_task(bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN))
+                    done, _ = await asyncio.wait({stopping}, timeout=1.2)
+                    assert not finished.is_set()
+                finally:
+                    release.set()
+                    assert await asyncio.to_thread(finished.wait, 5)
+                await asyncio.wait_for(stopping, timeout=5)
+        assert done, "cache preflight held the bot restart until release"
+        assert not model.requests
+        assert not embedder.calls
+        assert not path.exists()
+        breakdown = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).request_breakdown
+        assert not any(record.kind == "memory_extraction" for record in breakdown or ())
 
     @pytest.mark.asyncio
     async def test_wait_for_background_tasks_owner_scope_isolated(self, bot: AgentBot) -> None:

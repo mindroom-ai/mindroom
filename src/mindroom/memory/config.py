@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -225,16 +226,19 @@ async def open_memory_embedder(
     before_request: Callable[[], None] | None = None,
 ) -> AsyncIterator[Embedder]:
     """Use shared model transports or close the Ollama SDK transport before returning."""
-    embedder = await run_blocking_until_complete(
-        partial(
-            create_configured_embedder,
-            config,
-            runtime_paths,
-            health_recorder=INERT_EMBEDDER_HEALTH_RECORDER,
-            vector_memory=True,
-            before_memory_request=before_request,
-        ),
+    build = partial(
+        create_configured_embedder,
+        config,
+        runtime_paths,
+        health_recorder=INERT_EMBEDDER_HEALTH_RECORDER,
+        vector_memory=True,
+        before_memory_request=before_request,
     )
+    # Local model/cache setup owns no client to close if the caller is cancelled.
+    if config.memory.embedder.provider in {"sentence_transformers", "huggingface"}:
+        embedder = await asyncio.to_thread(build)
+    else:
+        embedder = await run_blocking_until_complete(build)
     try:
         yield embedder
     finally:
