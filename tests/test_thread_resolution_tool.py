@@ -13,6 +13,7 @@ from nio import (
     JoinedMembersResponse,
     RoomGetEventError,
     RoomGetEventResponse,
+    RoomGetStateError,
     RoomGetStateEventError,
     RoomGetStateEventResponse,
     RoomGetStateResponse,
@@ -29,6 +30,9 @@ from mindroom.custom_tools.thread_tags import ThreadTagsTools
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers.models import GitHubPRSourceSpec
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
+from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
@@ -49,6 +53,13 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
+)
+from tests.scheduling_helpers import persist_schedule_writer, scheduled_task_state_event
+from tests.trigger_store_helpers import (
+    external_room_trigger,
+    reactive_room_trigger,
+    registered_room_trigger,
+    save_external_triggers,
 )
 
 if TYPE_CHECKING:
@@ -150,6 +161,137 @@ async def test_resolve_thread_sets_lifecycle_tag(tmp_path: Path) -> None:
     )
 
 
+_AUTOMATED_ROOT = "$automation-root:localhost"
+_ONE_OFF_AT = datetime(2099, 1, 1, tzinfo=UTC)
+
+
+def _store_resolution_watches(context: ToolRuntimeContext, *, corrupt_reactive: bool) -> None:
+    paths = context.runtime_paths
+    hook = external_room_trigger("private-webhook-id", ROOM_ID, _AUTOMATED_ROOT)
+    silent = hook.target.model_copy(update={"silent": True, "reopen_on_fire": True})
+    save_external_triggers(paths, hook.model_copy(update={"target": silent}))
+    if corrupt_reactive:
+        assert paths.control_state_root is not None
+        reactive_trigger_db_path(paths.control_state_root).write_text("not a trigger database", encoding="utf-8")
+        return
+    ci = reactive_room_trigger("private-ci-id", ROOM_ID, _AUTOMATED_ROOT)
+    ci = ci.model_copy(
+        update={
+            "source": GitHubPRSourceSpec(repo="private/repository", number=739),
+            "target": ci.target.model_copy(update={"prompt": "private text", "reopen_on_fire": True}),
+        },
+    )
+    store = ReactiveTriggerStore(paths)
+    for record in (
+        ci,
+        reactive_room_trigger("ordinary", ROOM_ID, _AUTOMATED_ROOT),
+        reactive_room_trigger("expired", ROOM_ID, _AUTOMATED_ROOT, expires_at=1.0),
+        reactive_room_trigger("disabled", ROOM_ID, _AUTOMATED_ROOT, enabled=False),
+        reactive_room_trigger("different_root", ROOM_ID, THREAD_ID, watch_thread=_AUTOMATED_ROOT),
+        reactive_room_trigger("different_room", "!different:localhost", _AUTOMATED_ROOT),
+        reactive_room_trigger("new_thread", ROOM_ID, None, new_thread=True, watch_thread=_AUTOMATED_ROOT),
+        reactive_room_trigger("origin", ROOM_ID, "origin", watch_thread=_AUTOMATED_ROOT),
+        registered_room_trigger(
+            "private",
+            "personal",
+            ROOM_ID,
+            _AUTOMATED_ROOT,
+            owner_user_id=context.requester_id,
+            private_room_only=True,
+        ),
+        registered_room_trigger("ambiguous", "unknown", ROOM_ID, _AUTOMATED_ROOT, owner_user_id=context.requester_id),
+    ):
+        store.create_trigger(record)
+
+
+def _resolution_schedule_state() -> RoomGetStateResponse:
+    once = ScheduledWorkflow(
+        schedule_type="once",
+        execute_at=_ONE_OFF_AT,
+        room_id=ROOM_ID,
+        thread_id=_AUTOMATED_ROOT,
+        message="private schedule message",
+        description="private schedule description",
+        created_by="@user:localhost",
+    )
+    recurring = once.model_copy(
+        update={
+            "schedule_type": "cron",
+            "cron_schedule": CronSchedule(minute="*/5"),
+            "execute_at": None,
+            "silent": True,
+        },
+    )
+    events = [
+        scheduled_task_state_event(
+            task_id,
+            {"workflow": workflow.model_dump_json(), "status": status},
+            room_id=ROOM_ID,
+            **author,
+        )
+        for task_id, workflow, status, author in (
+            ("private-once-id", once, "pending", {}),
+            ("private-cron-id", recurring, "pending", {}),
+            ("settled", once, "completed", {}),
+            ("different_root", once.model_copy(update={"thread_id": THREAD_ID}), "pending", {}),
+            ("different_room", once.model_copy(update={"room_id": "!different:localhost"}), "pending", {}),
+            ("untrusted", once, "pending", {"sender": "@user:localhost"}),
+        )
+    ]
+    return RoomGetStateResponse(events=events, room_id=ROOM_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["healthy", "schedule_unreadable", "reactive_corrupt", "triggers_off"])
+async def test_resolve_reports_only_room_safe_configured_automations(tmp_path: Path, scenario: str) -> None:
+    """The shared receipt reports only aggregate configuration for the canonical target, even for the owner."""
+    reply_id = "$automation-reply:localhost"
+    context = _context(tmp_path)
+    context.client.room_get_event = AsyncMock(return_value=RoomGetEventError("missing", status_code="M_NOT_FOUND"))
+    context = replace(
+        context,
+        relations=make_relation_lookup(threads={reply_id: _AUTOMATED_ROOT}, client=context.client),
+    )
+    persist_schedule_writer(context.runtime_paths)
+    _store_resolution_watches(context, corrupt_reactive=scenario == "reactive_corrupt")
+    if scenario == "triggers_off":
+        context.config.triggers.enabled = context.config.triggers.reactive_enabled = False
+    context.client.room_get_state = AsyncMock(
+        return_value=RoomGetStateError("read failed")
+        if scenario == "schedule_unreadable"
+        else _resolution_schedule_state(),
+    )
+
+    with (
+        patch("mindroom.custom_tools.thread_resolution.set_thread_tag", new=AsyncMock()),
+        tool_runtime_context(context),
+    ):
+        payload = json.loads(await ThreadResolutionTools().thread_resolution("resolve", thread_id=reply_id))
+
+    expected: dict[str, object] = {"note": "Resolving does not cancel these automations."}
+    if scenario not in {"triggers_off", "reactive_corrupt"}:
+        expected["triggers"] = {"github_pr": {"reopen_on_fire": 1}, "other": {"ordinary": 1, "silent": 1}}
+    elif scenario == "reactive_corrupt":
+        expected["triggers"] = {"other": {"silent": 1}}
+    if scenario != "schedule_unreadable":
+        expected["schedules"] = {
+            "one_off": {"ordinary": 1},
+            "recurring": {"silent": 1},
+            "earliest_one_off_at": _ONE_OFF_AT.isoformat(),
+        }
+    assert payload == {
+        "action": "resolve",
+        "configured_automations": expected,
+        "resolved": True,
+        "room_id": ROOM_ID,
+        "status": "ok",
+        "thread_id": _AUTOMATED_ROOT,
+        "tool": "thread_resolution",
+    }
+    assert context.resolved_thread_ids == {_AUTOMATED_ROOT}
+    context.client.room_put_state.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_reopen_thread_removes_lifecycle_tag(tmp_path: Path) -> None:
     """Reopen should remove fixed lifecycle state from current canonical thread."""
@@ -229,6 +371,7 @@ async def test_reopen_already_open_thread_succeeds_idempotently(
     }
     assert THREAD_ID not in context.resolved_thread_ids
     mock_remove.assert_not_awaited()
+    context.client.room_get_state.assert_not_awaited()
     context.client.room_put_state.assert_not_awaited()
 
 
