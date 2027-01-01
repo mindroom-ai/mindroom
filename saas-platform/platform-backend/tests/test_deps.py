@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 import jwt
 import pytest
 from fastapi import HTTPException
-from fastapi.routing import iter_route_contexts
+from fastapi.routing import APIRoute, iter_route_contexts
 from supabase import AuthApiError, AuthRetryableError
 
 from backend import auth_monitor
@@ -650,10 +650,12 @@ async def test_verify_admin_rejects_inactive_admin_accounts(auth_backend, accoun
 
 
 def _route_auth_dependencies() -> dict[tuple[str, str], set[object]]:
-
     auth_dependencies = {verify_user, verify_user_allow_deleted, verify_admin}
     routes: dict[tuple[str, str], set[object]] = {}
     for route in iter_route_contexts(app.routes):
+        if not isinstance(route.original_route, APIRoute):
+            continue
+        assert route.methods is not None and route.path is not None
         calls = {dependency.call for dependency in route.dependant.dependencies} & auth_dependencies
         for method in route.methods:
             routes[(method, route.path)] = calls

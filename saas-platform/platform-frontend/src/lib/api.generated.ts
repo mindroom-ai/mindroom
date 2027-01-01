@@ -1771,9 +1771,9 @@ export interface components {
         /** ValidationError */
         ValidationError: {
             /** Context */
-            ctx?: Record<string, never>;
-            /** Input */
-            input?: unknown;
+            ctx?: {
+                [key: string]: unknown;
+            };
             /** Location */
             loc: (string | number)[];
             /** Message */

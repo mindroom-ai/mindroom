@@ -48,6 +48,7 @@ from backend.tasks.cleanup import run_cleanup_job
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from typing import Any
 
     from starlette.responses import Response as StarletteResponse
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -129,9 +130,20 @@ class RequestSizeLimitMiddleware:
         await self.app(scope, bounded_receive, send)
 
 
-# FastAPI app
+class _PlatformAPI(FastAPI):
+    def openapi(self) -> dict[str, Any]:
+        """Describe the sanitized 422 body returned by `_validation_error_response`."""
+        schema = super().openapi()
+        validation_error = schema.get("components", {}).get("schemas", {}).get("ValidationError")
+        if validation_error is not None:
+            properties = validation_error["properties"]
+            properties.pop("input", None)
+            properties["ctx"] = {"title": "Context", "type": "object", "additionalProperties": True}
+        return schema
+
+
 production_docs_disabled = ENVIRONMENT == "production"
-app = FastAPI(
+app = _PlatformAPI(
     title="MindRoom Backend",
     lifespan=lifespan,
     docs_url=None if production_docs_disabled else "/docs",

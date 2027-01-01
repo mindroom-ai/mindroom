@@ -2064,11 +2064,9 @@
       "ValidationError": {
         "properties": {
           "ctx": {
+            "additionalProperties": true,
             "title": "Context",
             "type": "object"
-          },
-          "input": {
-            "title": "Input"
           },
           "loc": {
             "items": {
