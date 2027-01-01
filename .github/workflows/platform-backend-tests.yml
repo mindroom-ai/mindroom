@@ -88,5 +88,11 @@ jobs:
           done
           exit 1
 
+      - name: Type-check
+        run: bun run type-check
+
+      - name: Check generated API types
+        run: bun run check:api
+
       - name: Run tests
         run: bun run test
