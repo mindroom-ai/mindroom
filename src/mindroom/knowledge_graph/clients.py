@@ -388,7 +388,8 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
     """Run BM25 in a physically scoped store without re-matching fact edges."""
 
     # Graphiti emits Lucene syntax that RelateDB rejects or interprets as phrases.
-    # See the pin's TODO in pyproject.toml for when to remove this adaptation.
+    # Remove this helper once upstream Relate search preserves BM25 term matching
+    # and keeps vector hits when full-text queries exceed the clause limit.
     @staticmethod
     async def _bm25_records(executor: QueryExecutor, cypher: str, query: str, **params: object) -> list[dict[str, Any]]:
         if len(query.split()) >= MAX_QUERY_LENGTH or not any(char.isalnum() for char in query):

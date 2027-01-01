@@ -2340,7 +2340,8 @@ async def _run_api_server(  # noqa: C901, PLR0915
         script_runtime.bind_api(gateway_url)
         orchestrator.matrix_http_target = target
         if borrowed is not None:
-            # Watch the holder only after binding; stop requests go through on_tick.
+            # The watcher sets should_exit directly, so only schedule it once binding succeeds.
+            # Older Uvicorn skips lifespan shutdown if should_exit is set when startup returns.
             holder_watcher = asyncio.create_task(
                 server.watch_api_socket_holder(borrowed.lease),
                 name="api_socket_holder_watch",
