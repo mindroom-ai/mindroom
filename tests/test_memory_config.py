@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, require_vector_embedder_allowed
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config, config_validation_issues
@@ -26,13 +26,13 @@ from mindroom.config.resolution import memory_plugin_selectors, memory_search
 from mindroom.constants import RuntimePaths, env_key_for_provider, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
-from mindroom.embeddings import ollama_embedder
+from mindroom.embeddings import ollama_embedder, openai_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, resolve_embedder_settings
 from mindroom.memory._vector_backend import _ExtractedFacts
 from mindroom.memory.config import memory_model_config, open_memory_embedder, vector_collection_name
 from mindroom.memory.vector_store import vector_memory_path
-from mindroom.model_defaults import MEMORY_OLLAMA_LLM
+from mindroom.model_defaults import MEMORY_OLLAMA_LLM, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
 from mindroom.providers import registry as provider_registry
@@ -41,7 +41,7 @@ from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.tool_system.runtime_context import live_config_context
 from tests.providers.family_support import chat_chunk
-from tests.providers.golden_support import Wire, ndjson_response, sse_response
+from tests.providers.golden_support import SentRequest, Wire, ndjson_response, sse_response
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
@@ -614,30 +614,81 @@ def test_old_selector_round_trips_as_vector() -> None:
     assert Config.model_validate(data).memory.backend == "vector"
 
 
-@pytest.mark.parametrize("provider", ["openai", "openrouter"])
-@pytest.mark.parametrize("reasoning", [None, False, True])
+_CUSTOM_ENDPOINT = "https://extraction.example.test/v1"
+_OTHER_ENDPOINT = "https://other.example.test/v1"
+
+
+@pytest.mark.parametrize(
+    ("provider", "exported", "settings", "endpoint", "key", "token_field"),
+    [
+        ("openai", {}, {"model": "gpt-6-luna", "openai_base_url": _CUSTOM_ENDPOINT}, _CUSTOM_ENDPOINT, "inline", None),
+        ("openai", {}, {"model": "o3-mini"}, _DOTENV_URL, "inline", None),
+        ("openai", {}, {"model": "o1-preview", "reasoning_effort": "low"}, _DOTENV_URL, "inline", None),
+        ("openai", {}, {"model": "o3-mini", "is_reasoning_model": False}, _DOTENV_URL, "inline", "max_tokens"),
+        (
+            "openrouter",
+            {},
+            {"model": "openai/gpt-5-mini", "is_reasoning_model": False},
+            OPENROUTER_BASE_URL_DEFAULT,
+            "inline",
+            "max_completion_tokens",
+        ),
+        (
+            "openrouter",
+            {"OPENROUTER_API_KEY": "exported"},
+            {"openai_base_url": _OTHER_ENDPOINT},
+            OPENROUTER_BASE_URL_DEFAULT,
+            "exported",
+            "max_tokens",
+        ),
+        (
+            "openrouter",
+            {"OPENROUTER_API_KEY": "exported"},
+            {"openai_base_url": _OTHER_ENDPOINT, "openrouter_base_url": _CUSTOM_ENDPOINT},
+            _CUSTOM_ENDPOINT,
+            "exported",
+            "max_tokens",
+        ),
+        (
+            "openrouter",
+            {},
+            {"openai_base_url": _CUSTOM_ENDPOINT, "openrouter_base_url": _OTHER_ENDPOINT},
+            _CUSTOM_ENDPOINT,
+            "inline",
+            "max_tokens",
+        ),
+        (
+            "openrouter",
+            {},
+            {"api_key": None, "openrouter_base_url": _OTHER_ENDPOINT},
+            OPENROUTER_BASE_URL_DEFAULT,
+            "shared",
+            "max_tokens",
+        ),
+    ],
+)
 @pytest.mark.asyncio
 async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
-    reasoning: bool | None,
+    exported: dict[str, str],
+    settings: dict[str, Any],
+    endpoint: str,
+    key: str,
+    token_field: str | None,
 ) -> None:
-    """Both compatible adapters preserve the configured route, JSON mode, and reasoning controls."""
-    paths = _runtime_paths(tmp_path, {"OPENAI_BASE_URL": _DOTENV_URL})
-    credentials = get_runtime_shared_credentials_manager(paths)
-    credentials.save_credentials(provider, {"api_key": "test-shared-key"})
-    route = "openai/" if provider == "openrouter" else ""
+    """The adapters send the released endpoint, credential and sampling controls with JSON object mode."""
+    paths = _runtime_paths(tmp_path, {"OPENAI_BASE_URL": _DOTENV_URL, **exported})
+    get_runtime_shared_credentials_manager(paths).save_credentials(provider, {"api_key": "shared"})
     llm_config = {
-        "model": route + "gpt-6-luna",
-        "api_key": "test-own-key",
-        f"{provider}_base_url": "https://extraction.example.test/v1",
+        "model": "gateway/model",
+        "api_key": "inline",
         "temperature": 0.25,
         "top_p": 0.7,
         "max_tokens": 321,
+        **settings,
     }
-    if reasoning is not None:
-        llm_config.update(is_reasoning_model=reasoning, reasoning_effort="low")
     config = Config(memory=MemoryConfig(llm=_MemoryLLMConfig(provider=provider, config=llm_config)))
     wire = Wire(
         sse_response(
@@ -663,20 +714,15 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
     assert extracted.content == _ExtractedFacts(facts=["A saved fact"])
     assert extracted.usage.metrics.tokens.total_tokens == 49
     [request] = wire.requests
-    assert str(request.url) == "https://extraction.example.test/v1/chat/completions"
-    assert request.headers["Authorization"] == "Bearer test-own-key"
+    assert str(request.url) == f"{endpoint}/chat/completions"
+    assert request.headers["Authorization"] == f"Bearer {key}"
     body = wire.body()
     assert body["response_format"] == {"type": "json_object"}
-    if reasoning is False:
-        assert {key: body[key] for key in ("temperature", "top_p", "max_tokens")} == {
-            "temperature": 0.25,
-            "top_p": 0.7,
-            "max_tokens": 321,
-        }
-    else:
-        assert not {"temperature", "top_p", "max_tokens", "max_completion_tokens"} & body.keys()
-        if reasoning is True:
-            assert body["reasoning_effort"] == "low"
+    controls = {
+        name: body[name] for name in ("temperature", "top_p", "max_tokens", "max_completion_tokens") if name in body
+    }
+    assert controls == ({"temperature": 0.25, "top_p": 0.7, token_field: 321} if token_field else {})
+    assert body.get("reasoning_effort") == settings.get("reasoning_effort")
 
 
 @pytest.mark.asyncio
@@ -748,6 +794,24 @@ def test_upgraded_openai_memory_binding_requires_explicit_openrouter(tmp_path: P
         memory_model_config(config, paths)
     config.memory.llm = _MemoryLLMConfig(provider="openrouter", config={"model": "legacy-model"})
     assert memory_model_config(config, paths).provider == "openrouter"
+
+
+@pytest.mark.parametrize(
+    ("exported", "message"),
+    [
+        ({"OPENAI_API_KEY": "test-openai"}, "set memory.llm.config.api_key or a shared OpenRouter key"),
+        ({"OPENROUTER_API_KEY": "  "}, "Set OPENROUTER_API_KEY to a non-blank literal key"),
+    ],
+)
+def test_openrouter_memory_rejects_ambiguous_credentials(
+    tmp_path: Path,
+    exported: dict[str, str],
+    message: str,
+) -> None:
+    """Extraction must not send an ambient OpenAI key or replace a nonempty OpenRouter export."""
+    config = Config(memory={"llm": {"provider": "openrouter", "config": {"openrouter_base_url": _CUSTOM_ENDPOINT}}})
+    with pytest.raises(ValueError, match=re.escape(message)):
+        memory_model_config(config, _runtime_paths(tmp_path, exported))
 
 
 def test_extraction_defaults_and_ollama_endpoint_precedence(tmp_path: Path) -> None:
@@ -854,3 +918,30 @@ async def test_ollama_vector_embedder_only_pulls_a_missing_model_and_closes_tran
     assert all(request.headers["Authorization"] == "Bearer test-ollama-key" for request in wire.requests)
     [opened] = clients
     assert opened._client.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_embedder_clients")
+async def test_openai_vector_embedder_rechecks_policy_before_the_next_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A revocation while the first embedding request is in flight stops the second at dispatch."""
+    config = Config(memory={"embedder": {"provider": "openai", "config": {"model": "test", "api_key": "test-key"}}})
+    paths = _runtime_paths(tmp_path, {})
+
+    def check() -> None:
+        require_vector_embedder_allowed(config, config)
+
+    def respond(_request: SentRequest) -> httpx.Response:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})
+
+    wire = Wire(respond)
+    monkeypatch.setattr(openai_embedder, "MODEL_HTTP_CLIENT", wire.client)
+    monkeypatch.setattr(openai_embedder, "_MAX_TEXTS_PER_REQUEST", 1)
+    async with wire.client, open_memory_embedder(config, paths, before_request=check) as embedder:
+        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+            await embedder.aembed(["first", "must not send"], purpose="document")
+    assert len(wire.requests) == 1
+    assert wire.body()["input"] == "first"

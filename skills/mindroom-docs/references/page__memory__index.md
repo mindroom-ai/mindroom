@@ -206,7 +206,9 @@ With `provider: openai`, use `gpt-6-luna`; other GPT-5 and GPT-6 models that sup
 With `provider: openai`, `config.openai_base_url` sets the server; without it, extraction uses [`OPENAI_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else OpenAI's API.
 With `provider: anthropic`, `config.anthropic_base_url` sets the server; without it, extraction uses [`ANTHROPIC_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else Anthropic's API.
 With `provider: anthropic`, memory extraction sends no `temperature`, `top_p`, or `top_k`, which Claude API version `2026-10-21` rejects on every model, so `config` sampling values have no effect.
-For GPT-5 and GPT-6 models, with `provider: openai` or as `openai/<model>` with `provider: openrouter`, memory extraction sends no `temperature`, `top_p`, or `max_tokens` from `config` unless `config.is_reasoning_model` is `false`; set `config.reasoning_effort`, for example `low`, to choose their reasoning effort.
+For the o1, o3, GPT-5 and GPT-6 model families on `openai` or `openrouter`, extraction omits sampling and the token cap unless `config.is_reasoning_model` is `false`.
+Set `config.reasoning_effort`, for example `low`, for reasoning requests.
+For a non-reasoning GPT-5 request, `config.max_tokens` sets the Chat Completions `max_completion_tokens` limit.
 
 ```yaml
 memory:
@@ -233,8 +235,12 @@ memory:
       model: openai/gpt-6-luna
 ```
 
-The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise uses the configured provider’s shared credential.
-Select `memory.llm.provider: openrouter` for OpenRouter; an exported OpenRouter credential no longer redirects an `openai` memory LLM.
+For explicit `provider: openrouter` with a process-exported `OPENROUTER_API_KEY`, extraction uses that key and `config.openrouter_base_url`, defaulting to `https://openrouter.ai/api/v1` when the field is omitted.
+Without that process export, it uses `config.openai_base_url` with the same default, and `config.api_key` if set, otherwise the shared OpenRouter credential.
+Keep the active endpoint field non-empty when overriding the default.
+A key loaded from the dashboard, `.env` or a secret file is not a process export.
+For `openai` and `anthropic`, extraction uses `config.api_key` when set, otherwise the configured provider's shared credential.
+If an exported OpenRouter key previously redirected an `openai` memory LLM, follow the [upgrade instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-built-in-vector-memory).
 
 ## Backend: `file`
 

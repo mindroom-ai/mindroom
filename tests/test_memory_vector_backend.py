@@ -132,7 +132,7 @@ async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not
     paths = runtime_paths_for(config)
     model = ScriptedModel([answer('{"facts":[]}'), answer('{"facts":[2]}'), answer('{"facts":["Launch is Thursday"]}')])
     async with offline_vector_memory(model):
-        assert (await add_agent_memory("Discuss the launch", "one", config, paths)).status == "unchanged"
+        assert await add_agent_memory("Discuss the launch", "one", config, paths) is None
         with pytest.raises(ValueError, match="invalid or incomplete facts"):
             await add_agent_memory("Malformed extraction", "one", config, paths)
         assert await _agent_facts(config) == []

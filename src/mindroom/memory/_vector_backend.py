@@ -140,7 +140,7 @@ async def _extract(
     messages: list[dict[str, str]],
     metadata: dict[str, Any],
     owner: HelperUsageOwner | None,
-) -> MemoryAddResult:
+) -> MemoryAddResult | None:
     # Retain roles and speaker names from transcript and turn handoffs, not tool metadata supplied by a caller.
     from mindroom.providers.registry import open_extraction_provider  # noqa: PLC0415 - only writes need a model
 
@@ -189,7 +189,7 @@ async def _extract(
             await run_coroutine_until_complete(_record_usage(ctx, spent, owner))
     if count:
         return MemoryAddResult("created")
-    return MemoryAddResult("duplicate" if result.content.facts else "unchanged")
+    return MemoryAddResult("duplicate") if facts else None
 
 
 class VectorMemoryBackend:
@@ -212,7 +212,7 @@ class VectorMemoryBackend:
         content: str,
         *,
         metadata: dict[str, Any] | None = None,
-    ) -> MemoryAddResult:
+    ) -> MemoryAddResult | None:
         """Extract one or more new facts into the agent's own scope."""
         safe = {
             key: value

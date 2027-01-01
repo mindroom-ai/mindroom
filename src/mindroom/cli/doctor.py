@@ -869,53 +869,45 @@ def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tup
     return 0, 0, 1
 
 
-def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: C901, PLR0911
+def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: PLR0911
     """Check memory LLM configuration. Returns (passed, failed, warnings)."""
     from mindroom.memory.config import (  # noqa: PLC0415 - only check when vector memory is selected
         LegacyMemoryLLMBindingError,
-        check_legacy_memory_llm_binding,
+        resolve_memory_llm_binding,
     )
 
     llm = config.memory.llm
     if _probe_skipped(config, "memory", "memory.llm", llm.tags if llm else ()):
         return 0, 0, 0
-    try:
-        check_legacy_memory_llm_binding(config, runtime_paths)
-    except LegacyMemoryLLMBindingError as exc:
-        print_literal("[red]✗[/red] ", str(exc))
-        return 0, 1, 0
     if llm is None or llm.provider == "ollama":
         return _check_ollama_memory_llm(config, runtime_paths)
 
     subject = f"Memory LLM ({llm.provider}/{llm.config.get('model', 'default')})"
-    if llm.provider == "gemini" and llm.config.get("vertexai"):
-        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
+    if llm.provider not in {"openai", "openrouter", "anthropic"}:
+        print_literal("[yellow]![/yellow] ", f"{subject}: could not validate API key (no key check for this provider)")
         return 0, 0, 1
-    route = provider_route(llm.provider)
-    if route == "anthropic" and (variable := env_auth_header_override(route, runtime_paths)):
+    try:
+        binding = resolve_memory_llm_binding(llm, runtime_paths)
+    except LegacyMemoryLLMBindingError as exc:
+        print_literal("[red]✗[/red] ", str(exc))
+        return 0, 1, 0
+    except (OSError, ValueError):
+        return _skip_unbound_shared_key(subject)
+    variable = env_auth_header_override(llm.provider, runtime_paths)
+    if llm.provider == "anthropic" and variable:
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
-    env_key = env_key_for_provider(llm.provider)
-    api_key = llm.config.get("api_key")
-    key_name = "memory.llm.config.api_key" if api_key else "API key"
-    if not api_key and env_key:
-        require_binding = config.ai_policy is not None and route in PROVIDER_KEY_CHECKS
-        if (require_binding and not llm.uses_shared_provider_key) or (
-            shared := _shared_key(llm.provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
-        ) is None:
-            return _skip_unbound_shared_key(subject)
-        api_key, key_name = shared
-    if env_key and not api_key:
-        print_literal("[yellow]![/yellow] ", f"{subject}: {env_key} not set")
+    if not binding.api_key:
+        print_literal("[yellow]![/yellow] ", f"{subject}: {env_key_for_provider(llm.provider)} not set")
         return 0, 0, 1
-    if env_key:
-        reasons = _endpoint_settings(llm.config, "memory.llm.config")
-        reasons += _endpoint_variables(env_key, runtime_paths)
-        if route in {"openai", "openrouter"} and (variable := env_auth_header_override(route, runtime_paths)):
-            reasons.append(variable)
-        if _report_key_not_checked(subject, llm.provider, key_name, reasons):
-            return 0, 0, 1
-    return _check_api_key(subject, llm.provider, api_key or "", key_name)
+    if _report_key_not_checked(
+        subject,
+        llm.provider,
+        binding.key_source,
+        [reason for reason in (binding.endpoint_override, variable) if reason],
+    ):
+        return 0, 0, 1
+    return _check_api_key(subject, llm.provider, binding.api_key, binding.key_source)
 
 
 def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: PLR0911

@@ -143,7 +143,12 @@ def create_configured_embedder(
     settings = resolve_embedder_settings(config, runtime_paths)
 
     if settings.provider == "openai":
-        return _create_openai_embedder(settings, health_recorder=health_recorder, caller_retries=caller_retries)
+        return _create_openai_embedder(
+            settings,
+            health_recorder=health_recorder,
+            caller_retries=caller_retries,
+            before_memory_request=before_memory_request,
+        )
 
     # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
     if settings.provider == "ollama":
@@ -198,6 +203,7 @@ def _create_openai_embedder(
     health_recorder: EmbedderHealthRecorder,
     caller_retries: bool = False,
     pinned_destination: bool = False,
+    before_memory_request: Callable[[], None] | None = None,
 ) -> Embedder:
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
@@ -211,6 +217,7 @@ def _create_openai_embedder(
         max_retries=0 if caller_retries else None,
         health_recorder=health_recorder,
         pinned_destination=pinned_destination,
+        before_memory_request=before_memory_request,
     )
 
 

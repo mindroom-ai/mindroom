@@ -249,14 +249,18 @@ Helm leaves behind the CA ConfigMap (`workers.kubernetes.agentVault.workerCaConf
 
 MindRoom replaces the embedded Mem0 backend with `vector`, and treats existing `mem0` selectors as aliases.
 On startup, after the older team-memory merge, it imports compatible facts with their original IDs and vectors, without paid re-embedding or extraction.
-Install `mindroom[chromadb]` before upgrading a volume with legacy memory if automatic dependency installation is disabled.
-If a legacy source cannot be read, repair or restore the source and restart; MindRoom does not run with a partially imported store.
-The old Chroma files are retained for recovery but are not updated, so an older release cannot see later edits, additions, or deletions.
+Back up the storage volume before the first upgraded start, and install `mindroom[chromadb]` if automatic dependency installation is disabled and the volume holds legacy memory.
+Missing Chroma, unsafe or unreadable sources, and malformed records in an owned scope can block startup even for retired agents, inactive embedding collections and verified private stores.
+Fix the reported prerequisite or restore a known-good pre-upgrade backup and restart; MindRoom does not serve a partial import.
+Foreign rows and unsupported member copies are not imported and do not by themselves block startup.
+`vector_memory` is reserved as the first component of `private.root`; rename that component before upgrading if you use it.
+The retained Chroma files are not updated, so an older release cannot see native additions, edits, or deletions.
+To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; deleting migration receipts does not recover native changes.
 The standalone `mem0` toolkit is unchanged.
 
 If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
 Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI.
-Set `memory.llm.provider: openrouter` and review the model, endpoint, and credential to keep the same destination, or stop exporting the OpenRouter credential if you intend to use OpenAI for extraction.
+Review the model, endpoint and API key before explicitly setting `memory.llm.provider: openrouter` to keep the same destination, or stop exporting the OpenRouter credential if you intend to use OpenAI for extraction.
 `mindroom doctor` reports this configuration before probing the memory LLM.
 
 ## Upgrading to shared team memory
@@ -265,13 +269,13 @@ Earlier releases kept a copy of each team's memory in every member's storage dir
 Each member had extracted every team turn on its own, so each turn keeps the member's extraction that holds the most facts, as a team turn now writes one; a turn only one member stored stays, and file team memory keeps every `MEMORY.md` entry once.
 Mem0 copies merge from the agents the config lists with Mem0 memory, the only stores they were read from; to keep the team memories of an agent you switched to `file` or `none` for now, switch it back to `mem0` before upgrading.
 A member's team file copy holding anything MindRoom did not write, such as a hand-written line or another file, stays where it is, no longer read, and startup logs a warning starting with `Left` with its path; to keep a note from it, add it to the team's `MEMORY.md` as a `- [id=<unique id>] <note>` line, since team memory finds only such entries.
-A member's Mem0 store holding a link or special file, or one Chroma cannot read, is not merged either, and its warning also starts with `Left`; its team memories stay there, no longer read.
+A member's Mem0 store holding a link or special file, or one Chroma cannot read, is not merged; a `Left` warning identifies the source, which can still block the native import.
 Only Mem0 team memories of the configured embedder merge; those an earlier embedder wrote, which the runtime no longer read, stay with a `Left` warning, as does a memory whose embedding size the configured embedder never gives.
 A storage error while writing team memory stops startup before any member's Mem0 copy is removed, and the next start merges the rest.
-The first start installs Chroma for this when any agent the config lists has a Mem0 store; with `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` and no `chromadb` extra, the Mem0 copies stay until the first start with Chroma.
-With any embedder other than OpenAI's own API, such as a local or Ollama embedder or an OpenAI-compatible server set as `host` or through `OPENAI_BASE_URL`, the first start asks the embedder once for the size of its embeddings, and the Mem0 copies wait for a start whose embedder answers; after fixing the embedder, restart MindRoom to merge them.
-An older release does not read `team_memory/`; after going back and upgrading again, delete `tracking/team_memory_merged.json` before the start so the copies that release wrote merge too.
-That start also checks again every copy a `Left` warning named, so first remove any of them whose memories you do not want back.
+If the [native import](#upgrading-to-built-in-vector-memory) needs a pending team merge, first run a configured MindRoom startup with the original members and embedder, not standalone headless mode.
+Startup waits for unresolved merge prerequisites, such as missing Chroma or a configured embedder that cannot supply a needed embedding size.
+Fix the reported prerequisite and restart; unsupported copies left behind by a completed merge are not retried as native facts.
+Releases from before the shared-team upgrade do not read `team_memory/`; use the pre-upgrade backup to roll back rather than deleting migration receipts.
 
 ## Upgrading to progress kept in conversation order
 

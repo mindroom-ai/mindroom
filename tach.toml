@@ -2239,6 +2239,7 @@ visibility = [
     "mindroom.embeddings.factory",
     "mindroom.judgment.evaluator",
     "mindroom.knowledge.rerank",
+    "mindroom.memory.config",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.credentials",
     "mindroom.providers.gemini",
@@ -7821,7 +7822,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.memory.vector_store"
-depends_on = ["mindroom.embeddings.errors", "mindroom.sqlite_utils", "mindroom.tool_system.dependencies"]
+depends_on = ["mindroom.constants", "mindroom.embeddings.errors", "mindroom.sqlite_utils", "mindroom.tool_system.dependencies"]
 visibility = ["mindroom.memory._vector_backend", "mindroom.memory.legacy_vector_memory"]
 
 [[modules]]
@@ -7964,14 +7965,15 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
-    "mindroom.constants",
-    "mindroom.embeddings.health_state",
-    "mindroom.credentials.sync",
-    "mindroom.embeddings.factory",
-    "mindroom.embeddings.signatures",
-    "mindroom.model_defaults",
     "mindroom.background_tasks",
     "mindroom.config.models",
+    "mindroom.config.schema_hints",
+    "mindroom.credentials.environment",
+    "mindroom.credentials.sync",
+    "mindroom.embeddings.factory",
+    "mindroom.embeddings.health_state",
+    "mindroom.embeddings.signatures",
+    "mindroom.model_defaults",
 ]
 visibility = [
     "mindroom.cli.doctor",
@@ -22298,6 +22300,7 @@ depends_on = [
     "mindroom.config.skill_learning",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",
+    "mindroom.constants",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.worker_routing",
 ]

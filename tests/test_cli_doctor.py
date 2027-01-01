@@ -1517,8 +1517,8 @@ def test_doctor_checks_the_environment_variable_when_the_credential_store_is_unr
             {"openrouter": "sk-dashboard"},
             {"OPENROUTER_API_KEY": "or-key"},
             (1, 0, 0),
-            [("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer sk-dashboard"})],
-            f"Memory LLM (openrouter/m): {_DASHBOARD} valid",
+            [("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer or-key"})],
+            "Memory LLM (openrouter/m): OPENROUTER_API_KEY valid",
         ),
     ],
 )
@@ -1533,7 +1533,7 @@ def test_memory_llm_shared_key_saved_in_the_dashboard_is_checked_like_one_from_t
     sent_request: list[tuple[str, dict[str, str]]],
     line: str,
 ) -> None:
-    """The resolver checks the same dashboard key that the runtime uses, even when an environment key exists."""
+    """Doctor checks the credential that extraction actually sends."""
     runtime_paths = _runtime_with_env(tmp_path, {}, exported, dashboard=dashboard)
     sent = _record_key_checks(monkeypatch)
     config = Config(
@@ -1555,12 +1555,12 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
         pytest.param(
             "sk-seed",
             {},
-            {"OPENROUTER_API_KEY": "or-key"},
+            {},
             {},
             (1, 0, 0),
             [(_OPENROUTER_KEY_CHECK, {"Authorization": "Bearer sk-seed"})],
             "Memory LLM (openrouter/m): MINDROOM_CREDENTIAL_SEEDS_FILE valid",
-            id="seed-wins-over-exported-variable",
+            id="seed-without-exported-variable",
         ),
         pytest.param(
             None,
@@ -1747,9 +1747,16 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
         (
             "openrouter",
             {"model": "m", "api_key": "gateway-key", "openrouter_base_url": "https://gateway.example/v1"},
-            {"OPENROUTER_API_KEY": "gateway-key"},
-            "memory.llm.config.api_key",
+            {"OPENROUTER_API_KEY": "exported-key"},
+            "OPENROUTER_API_KEY",
             "memory.llm.config.openrouter_base_url",
+        ),
+        (
+            "openrouter",
+            {"model": "m", "api_key": "gateway-key", "openai_base_url": "https://gateway.example/v1"},
+            {},
+            "memory.llm.config.api_key",
+            "memory.llm.config.openai_base_url",
         ),
     ],
 )
@@ -1793,7 +1800,7 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
         ),
         (
             "openrouter",
-            {"model": "m"},
+            {"model": "m", "api_key": "ignored-key", "openai_base_url": "https://unused.example/v1"},
             {"OPENROUTER_API_KEY": "or-key"},
             ("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer or-key"}),
         ),

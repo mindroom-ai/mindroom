@@ -194,11 +194,6 @@ class _MemoryLLMConfig(BaseModel):
         json_schema_extra=dashboard_hint(secret=True),
     )
 
-    @property
-    def uses_shared_provider_key(self) -> bool:
-        """Whether MindRoom supplies the provider's shared credential to the extraction model."""
-        return self.provider in {"openai", "openrouter", "anthropic"}
-
     @field_validator("provider")
     @classmethod
     def _canonical_provider(cls, value: str) -> str:

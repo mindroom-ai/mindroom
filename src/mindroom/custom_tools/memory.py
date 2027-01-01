@@ -317,7 +317,6 @@ class MemoryTools(Toolkit):
             "updated": f"Updated memory: {content}",
             "duplicate": "Memory already present.",
             "similar": "Similar memory found; nothing stored.",
-            "unchanged": "Nothing stored.",
         }[result.status]
         if result.status != "created" or not related:
             return _with_matches(message, result.similar[:_SIMILAR_MEMORY_LIMIT])

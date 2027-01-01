@@ -53,8 +53,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from ._backend import PromptMemoryOverlap
-    from .contracts import MemoryExposure, MemoryOperation, MemoryProvider
+    from ._backend import PromptMemoryOverlap, ResolvedMemoryProvider
+    from .contracts import MemoryExposure, MemoryOperation
     from .entrypoint_snapshots import ConversationRef
     from .runtime import MemoryRuntime
     from .shared import MemoryEntrypointContext, MemoryResult
@@ -167,7 +167,7 @@ def _resolve(
     config: Config,
     runtime_paths: RuntimePaths,
     plugins: ConfigPlugins | None,
-) -> tuple[str, MemoryProvider | None, MemoryRuntime | None]:
+) -> tuple[str, ResolvedMemoryProvider | None, MemoryRuntime | None]:
     selector = caller_memory_backend(config, caller)
     view = None
     if selector.startswith("plugin:"):
@@ -277,7 +277,7 @@ async def _memory_call(
     team_name: str | None = None,
     scope: str | None = None,
     source: MemorySource | None = None,
-) -> AsyncIterator[tuple[MemoryProvider, MemoryCallContext] | None]:
+) -> AsyncIterator[tuple[ResolvedMemoryProvider, MemoryCallContext] | None]:
     """Borrow before suspension; keep only provider calls inside the failure boundary."""
     selector, backend, owner = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
     borrow = owner.borrow(selector.removeprefix("plugin:")) if owner is not None else nullcontext()
@@ -364,7 +364,7 @@ def append_agent_daily_memory(
 
 @timed("system_prompt_assembly.memory_search")
 async def _search(
-    backend: MemoryProvider,
+    backend: ResolvedMemoryProvider,
     ctx: MemoryCallContext,
     query: str,
     *,

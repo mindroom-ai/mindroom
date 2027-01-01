@@ -52,6 +52,7 @@ from mindroom.config.validation import (
     validate_matrix_localpart,
     validate_unique_entries,
 )
+from mindroom.constants import VECTOR_MEMORY_DIR
 from mindroom.matrix_identifiers import has_agent_username, validate_matrix_user_id
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
 
@@ -64,7 +65,6 @@ __all__ = [
     "RoomReplyMode",
     "TeamConfig",
     "is_legacy_private_state_part",
-    "is_reserved_private_root_part",
 ]
 
 _PrivateWorkerScope = Literal["user", "user_agent"]
@@ -108,11 +108,6 @@ _LEGACY_PRIVATE_STATE_FIRST_PARTS = frozenset(
 def is_legacy_private_state_part(name: str) -> bool:
     """Check names reserved by released writers beside pre-v2 private workspaces."""
     return name in _LEGACY_PRIVATE_STATE_FIRST_PARTS
-
-
-def is_reserved_private_root_part(name: str) -> bool:
-    """Check if the first component of a private workspace is a reserved name."""
-    return name == "vector_memory" or is_legacy_private_state_part(name)
 
 
 def _validate_safe_relative_path(
@@ -226,7 +221,7 @@ class AgentPrivateConfig(BaseModel):
             return None
         root = _validate_safe_relative_path(value, field_name="private.root")
         first = Path(root).parts[0]
-        if is_reserved_private_root_part(first):
+        if first == VECTOR_MEMORY_DIR or is_legacy_private_state_part(first):
             msg = f"private.root must not use reserved runtime directory '{first}'"
             raise ValueError(msg)
         return root

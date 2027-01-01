@@ -13,6 +13,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.constants import VECTOR_MEMORY_DIR
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.sqlite_utils import begun
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
@@ -35,7 +36,6 @@ __all__ = [
     "vector_memory_path",
 ]
 
-_VECTOR_MEMORY_DIR = "vector_memory"
 _CONTEXT_LIMIT = 10
 _MAX_DISTANCE = 1.8
 _PAGE_SIZE = 256
@@ -126,7 +126,7 @@ def _check_width(expected: int, actual: int) -> None:
 
 def vector_memory_path(root: Path) -> Path:
     """Return the primary-owned database below one agent or team state root."""
-    return root / _VECTOR_MEMORY_DIR / "facts.sqlite3"
+    return root / VECTOR_MEMORY_DIR / "facts.sqlite3"
 
 
 @contextmanager

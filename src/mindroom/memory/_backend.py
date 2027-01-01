@@ -17,7 +17,10 @@ if TYPE_CHECKING:
 
     from .contracts import MemoryProvider
 
-__all__ = ["PromptMemoryOverlap", "memory_provider_behavior", "resolve_memory_backend"]
+__all__ = ["PromptMemoryOverlap", "ResolvedMemoryProvider", "memory_provider_behavior", "resolve_memory_backend"]
+
+# Native extraction may produce no durable fact; plugins keep their existing non-optional write result.
+type ResolvedMemoryProvider = MemoryProvider | VectorMemoryBackend
 
 
 class PromptMemoryOverlap(Enum):
@@ -79,7 +82,7 @@ def resolve_memory_backend(
     runtime_paths: RuntimePaths,
     *,
     plugins: ConfigPlugins | None = None,
-) -> MemoryProvider | None:
+) -> ResolvedMemoryProvider | None:
     """Resolve the backend of an agent, or of the team its members form; None disables memory."""
     if backend == "none":
         return None

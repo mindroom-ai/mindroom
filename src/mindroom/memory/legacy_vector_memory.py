@@ -185,8 +185,11 @@ def _import_memory(runtime_paths: RuntimePaths) -> None:
             _import_root(root, source, owns_scope)
         except Exception as exc:
             relative = source.relative_to(runtime_paths.storage_root)
-            msg = f"Legacy vector memory import failed at {relative} ({type(exc).__name__}); the source was retained"
-            raise StorageFormatError(msg) from exc
+            msg = (
+                f"Legacy vector memory import failed at {relative} ({type(exc).__name__}); the source was retained. "
+                "Check the Chroma installation and source, or restore a known-good pre-upgrade backup before restarting."
+            )
+            raise StorageFormatError(msg) from None
     write_json_file_durable(tracking_dir(runtime_paths) / _RECEIPT, {"version": 1}, strict_atomic_replace=True)
 
 

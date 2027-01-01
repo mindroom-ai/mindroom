@@ -33,7 +33,7 @@ from mindroom.providers.errors import retry_after_seconds
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from openai.types import CreateEmbeddingResponse, Embedding
 
@@ -156,6 +156,7 @@ class OpenAIEmbedder:
     client: OpenAI | None = field(default=None, repr=False)
     async_client: AsyncOpenAI | None = field(default=None, repr=False)
     pinned_destination: bool = False
+    before_memory_request: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def sends_batches(self) -> bool:
@@ -232,6 +233,8 @@ class OpenAIEmbedder:
             return await self._aembed_pinned(texts, purpose=purpose)
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
+            if self.before_memory_request is not None:
+                self.before_memory_request()
             try:
                 response = await self._async_sdk_client().embeddings.create(
                     **self._request_parameters(batch, purpose=purpose),
