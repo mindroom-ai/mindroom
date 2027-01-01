@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.config.agent import _RESERVED_PRIVATE_ROOT_FIRST_PARTS, AgentConfig
+from mindroom.config.agent import AgentConfig, is_reserved_private_root_part
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -45,4 +45,4 @@ def test_primary_state_written_beside_a_private_workspace_is_reserved(tmp_path: 
     browser._publish_browser_artifact(browser._next_output_path("png"), b"capture")
 
     written = {entry.name for entry in state_root.iterdir()} | {transcript_module._TRANSCRIPT_DIRNAME}
-    assert written <= _RESERVED_PRIVATE_ROOT_FIRST_PARTS
+    assert {name for name in written if not is_reserved_private_root_part(name)} == set()

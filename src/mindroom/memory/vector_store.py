@@ -197,6 +197,11 @@ def _recent(db: sqlite3.Connection, collection: str, scope: str) -> list[dict[st
     return cast("list[dict[str, str]]", json.loads(row[0])) if row is not None else []
 
 
+def _clear_recent(db: sqlite3.Connection, collection: str, scope: str) -> None:
+    # Pre-edit messages can still contain the old fact; don't feed them back into the next extraction.
+    db.execute("DELETE FROM recent WHERE collection = ? AND scope = ?", (collection, scope))
+
+
 @dataclass(frozen=True, slots=True)
 class VectorStore:
     """A view of one root, one vector space, and only the caller's authorized scopes."""
@@ -322,22 +327,28 @@ class VectorStore:
         with open_vector_memory(self.path, write=True) as db:
             assert db is not None
             row = db.execute(
-                f"SELECT length(vector) FROM facts WHERE {self._where} AND id = ?",  # noqa: S608
+                f"SELECT scope, length(vector) AS width FROM facts WHERE {self._where} AND id = ?",  # noqa: S608
                 (*self._params, memory_id),
             ).fetchone()
             if row is None:
                 return False
-            _check_width(row[0], len(vector))
+            _check_width(row["width"], len(vector))
             db.execute(
                 f"UPDATE facts SET text = ?, hash = ?, vector = ?, updated_at = ? WHERE {self._where} AND id = ?",  # noqa: S608
                 (text, _hash(text), vector, _now(), *self._params, memory_id),
             )
+            _clear_recent(db, self.collection, row["scope"])
             return True
 
     def delete(self, memory_id: str) -> bool:
         """Delete one visible fact, without keeping an operation history."""
         with open_vector_memory(self.path, write=True) as db:
             assert db is not None
-            return bool(
-                db.execute(f"DELETE FROM facts WHERE {self._where} AND id = ?", (*self._params, memory_id)).rowcount,  # noqa: S608
-            )
+            row = db.execute(
+                f"DELETE FROM facts WHERE {self._where} AND id = ? RETURNING scope",  # noqa: S608
+                (*self._params, memory_id),
+            ).fetchone()
+            if row is None:
+                return False
+            _clear_recent(db, self.collection, row["scope"])
+            return True

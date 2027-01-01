@@ -389,6 +389,30 @@ def test_team_collection_rejects_different_width_in_a_new_scope(tmp_path: Path) 
     assert [row["memory"] for row in visible.search(vector, 5)] == ["Original fact"]
 
 
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_direct_team_mutation_clears_only_the_affected_scope_and_collection(tmp_path: Path, operation: str) -> None:
+    """A member may see several teams, but a direct change clears context only for the target record's team."""
+    path = vector_store.vector_memory_path(tmp_path)
+    first, second = "team_calculator+general", "team_general+helper"
+    unrelated = vector_store.VectorStore(path, "active", (first,))
+    target = vector_store.VectorStore(path, "active", (second,))
+    inactive = vector_store.VectorStore(path, "inactive", (second,))
+    visible = vector_store.VectorStore(path, "active", (first, second))
+    vector = vector_store.encode_vector([1, 0])
+    recent = [{"role": "user", "content": "Original facts"}]
+    for store in (unrelated, target, inactive):
+        store.add({"Original fact": vector}, {}, recent)
+    [fact] = target.list_all(5)
+    if operation == "update":
+        assert visible.update(fact["id"], "Corrected fact", vector)
+    else:
+        assert visible.delete(fact["id"])
+
+    assert target.extraction_context(vector)[1] == []
+    assert unrelated.extraction_context(vector)[1] == recent
+    assert inactive.extraction_context(vector)[1] == recent
+
+
 @pytest.mark.asyncio
 async def test_first_recall_after_restart_rolls_back_a_hot_journal(
     config: Config,

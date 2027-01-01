@@ -76,7 +76,7 @@ def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelCon
             id=settings.get("model") or (MEMORY_OLLAMA_LLM if llm is None else "llama3.1:70b"),
             api_key=settings.get("api_key"),
             host=_memory_ollama_host(config, runtime_paths),
-            extra_kwargs={"options": options, "format": "json"},
+            extra_kwargs={"options": options},
         )
     if provider not in {"openai", "openrouter", "anthropic"}:
         msg = f"Unsupported memory extraction provider: {provider}"

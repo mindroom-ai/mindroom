@@ -63,6 +63,7 @@ __all__ = [
     "RoomConfig",
     "RoomReplyMode",
     "TeamConfig",
+    "is_legacy_private_state_part",
     "is_reserved_private_root_part",
 ]
 
@@ -82,7 +83,7 @@ RoomReplyMode = Literal["auto", "mentions"]
 # Last legacy release: v2026.10.732; replacement: unreleased; file memory lives only in workspaces and team roots.
 # Handling: Storage v2 relocates these files; `memory_files` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
-_RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
+_LEGACY_PRIVATE_STATE_FIRST_PARTS = frozenset(
     {
         # Session schema and recovery, before and after the Agno bridge.
         ".sessions-recovery.lock",
@@ -97,7 +98,6 @@ _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
         # Mem0 vectors and history, and historical private knowledge, Learning and file memory.
         "chroma",
         "mem0",
-        "vector_memory",
         "knowledge_db",
         "learning",
         "memory_files",
@@ -105,9 +105,14 @@ _RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
 )
 
 
+def is_legacy_private_state_part(name: str) -> bool:
+    """Check names reserved by released writers beside pre-v2 private workspaces."""
+    return name in _LEGACY_PRIVATE_STATE_FIRST_PARTS
+
+
 def is_reserved_private_root_part(name: str) -> bool:
     """Check if the first component of a private workspace is a reserved name."""
-    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS
+    return name == "vector_memory" or is_legacy_private_state_part(name)
 
 
 def _validate_safe_relative_path(

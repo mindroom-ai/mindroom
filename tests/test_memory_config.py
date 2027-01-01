@@ -688,7 +688,7 @@ def test_extraction_defaults_and_ollama_endpoint_precedence(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_default_ollama_extraction_uses_json_and_closes_its_client(
+async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -727,7 +727,7 @@ async def test_default_ollama_extraction_uses_json_and_closes_its_client(
     [request] = wire.requests
     assert str(request.url) == f"{_SAVED_OLLAMA}/api/chat"
     assert request.headers["Authorization"] == "Bearer test-ollama-key"
-    assert wire.body()["format"] == "json"
+    assert wire.body()["format"] == _ExtractedFacts.model_json_schema()
     assert wire.body()["model"] == MEMORY_OLLAMA_LLM
     assert wire.body()["options"] == {"temperature": 0.1, "top_p": 1, "num_predict": 2000}
     [opened] = clients

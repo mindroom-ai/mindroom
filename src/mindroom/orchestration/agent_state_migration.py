@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.browser.profile_locks import CHROMIUM_SINGLETON_LOCK_NAMES
-from mindroom.config.agent import is_reserved_private_root_part
+from mindroom.config.agent import is_legacy_private_state_part
 from mindroom.constants import AGENT_STATE_MIGRATION_RECEIPT, AGENT_STATE_MIGRATION_STAGING
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
@@ -263,7 +263,7 @@ def _is_chromium_lock(relative: Path, info: os.stat_result) -> bool:
 
 
 def _is_legacy_agent_state(source: int, name: str) -> bool:
-    if is_reserved_private_root_part(name):
+    if is_legacy_private_state_part(name):
         return name not in _LEGACY_AUTHORITY_ENTRIES
     if not _SESSION_ARCHIVE_NAME.fullmatch(name):
         return False

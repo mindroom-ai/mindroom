@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -31,8 +34,12 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix_rtc.call_manager import _RoomCall
+from mindroom.memory import vector_store
+from mindroom.memory.config import vector_collection_name
+from mindroom.memory.functions import list_all_agent_memories
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ENTITY_REMOVED_SHUTDOWN,
@@ -40,11 +47,20 @@ from mindroom.runtime_shutdown import (
     SYNC_RESTART_SHUTDOWN,
     ShutdownBudget,
 )
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.turn_record import TurnRecord
+from mindroom.usage.stats import collect_admin_usage
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.history_helpers import _completed_run
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
+from tests.memory_test_support import offline_vector_memory
 from tests.runtime_fakes import ReadyRuntime
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_inputs import message_origin
 from tests.test_matrix_rtc_audio_process import _until, proxy_bridge
 from tests.test_matrix_rtc_call_manager import FakeBridge, _client, _manager, _plain_session, _room
 from tests.threading_helpers import (
@@ -53,6 +69,7 @@ from tests.threading_helpers import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
     from unittest.mock import Mock
 
@@ -352,6 +369,73 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
             assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         assert cleanup.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_bot_stop_waits_for_admitted_vector_memory_write_and_usage(
+        self,
+        bot: AgentBot,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The real completed-turn handoff and bot stop cannot leave a blocked SQLite writer behind."""
+        config, paths = bot._runtime_view.config, bot._runtime_view.runtime_paths
+        agent, session_id = "general", "completed"
+        identity = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id="@a:test")
+        storage = create_session_storage(agent, config, paths, execution_identity=identity)
+        storage.save_replay_seed(
+            ConversationSession(kind="agent", session_id=session_id, owner_id=agent),
+            [_completed_run("completed")],
+        )
+        state = resolve_agent_storage(agent, config, paths, identity).state_root
+        path = vector_store.vector_memory_path(state)
+        vector_store.VectorStore(path, vector_collection_name(config), ("agent_general",)).add({}, {}, [])
+        entered = threading.Event()
+        original = vector_store.open_vector_memory
+
+        @contextmanager
+        def observe_write(path: Path, *, write: bool) -> Iterator[sqlite3.Connection | None]:
+            if write:
+                entered.set()
+            with original(path, write=write) as db:
+                yield db
+
+        monkeypatch.setattr(vector_store, "open_vector_memory", observe_write)
+        queue = bot._response_runner.locked.memory_persistence(
+            agent_name=agent,
+            config=config,
+            plugins=config_plugins(config, paths),
+            turn_id="turn",
+            memory_exposures=None,
+            session_id=session_id,
+            execution_identity=identity,
+            prompt="The launch is Friday.",
+            thread_history=(),
+            user_id=identity.requester_id,
+            hook_source=None,
+            origin=message_origin(),
+        )
+        assert queue is not None
+        model = ScriptedModel([answer('{"facts":["The launch is Friday."]}', usage(50, 20))])
+        async with offline_vector_memory(model):
+            try:
+                with closing(sqlite3.connect(path)) as lock:
+                    lock.execute("BEGIN IMMEDIATE")
+                    queue()
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    bot._sync_shutdown_budget = ShutdownBudget.start(0)
+                    stopping = asyncio.create_task(bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN))
+                    # Even both bounded cancellation passes (three 100ms rounds each) must not certify a stop.
+                    done, _ = await asyncio.wait((stopping,), timeout=1.2)
+                await asyncio.wait_for(stopping, timeout=5)
+                assert not done
+                admin_usage = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)
+                breakdown = admin_usage.request_breakdown
+                assert breakdown is not None
+                [record] = [entry for entry in breakdown if entry.kind == "memory_extraction"]
+                assert record.totals.total_tokens == 70
+                rows = await list_all_agent_memories(agent, config, paths)
+                assert [row["memory"] for row in rows] == ["The launch is Friday."]
+            finally:
+                await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
 
     @pytest.mark.asyncio
     async def test_wait_for_background_tasks_owner_scope_isolated(self, bot: AgentBot) -> None:

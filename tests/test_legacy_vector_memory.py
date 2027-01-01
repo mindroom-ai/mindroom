@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from typing import TYPE_CHECKING, Never
 
 import chromadb
@@ -15,7 +17,7 @@ from mindroom.legacy_chroma import open_legacy_chroma
 from mindroom.memory import legacy_vector_memory
 from mindroom.memory.functions import delete_agent_memory, get_agent_memory, list_all_agent_memories
 from mindroom.memory.vector_store import VectorStore, encode_vector, vector_memory_path
-from mindroom.orchestration.storage_preparation import prepare_configured_storage
+from mindroom.orchestration.storage_preparation import prepare_configured_storage, prepare_runtime_storage
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.storage_format import StorageFormatError
@@ -129,6 +131,60 @@ async def test_partial_config_keeps_inactive_collections_and_verified_private_so
     rows = await list_all_agent_memories("mine", config, paths, execution_identity=alice)
     assert [row["id"] for row in rows] == ["verified"]
     assert await list_all_agent_memories("mine", config, paths, execution_identity=bob) == []
+
+
+@pytest.mark.asyncio
+async def test_pre_v2_private_workspace_cannot_supply_native_vector_state(tmp_path: Path) -> None:
+    """Keep the former workspace in place and adopt the actual released Chroma facts instead."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = Config(agents={"mine": AgentConfig(display_name="Mine", private=AgentPrivateConfig(per="user"))})
+    identity = build_requester_execution_identity(agent_name="mine", runtime_paths=paths, requester_id="@a:test.local")
+    key = resolve_worker_key("user", identity)
+    assert key is not None
+    ensure_private_instance_identity(tmp_path, worker_key=key, requester_id=identity.requester_id)
+    storage = resolve_agent_storage("mine", config, paths, identity)
+    old_root = tmp_path / storage.scope_path
+    _seed(old_root, _released_collection(), "agent_mine", "released")
+    workspace_db = vector_memory_path(old_root)
+    workspace = workspace_db.parent
+    VectorStore(workspace_db, _released_collection(), ("agent_mine",)).add(
+        {"Workspace content, not memory": encode_vector([2.0, -0.25])},
+        {},
+        [],
+    )
+    with closing(sqlite3.connect(workspace_db)) as db:
+        db.execute("CREATE TABLE legacy_imported (done INTEGER)")
+    (workspace / "notes.md").write_text("Workspace notes", encoding="utf-8")
+
+    assert not await prepare_runtime_storage(paths)
+    assert not await prepare_configured_storage(paths, config)
+
+    assert (workspace / "notes.md").read_text(encoding="utf-8") == "Workspace notes"
+    assert workspace_db.is_file()
+    rows = await list_all_agent_memories("mine", config, paths, execution_identity=identity)
+    assert [row["id"] for row in rows] == ["released"]
+
+
+@pytest.mark.asyncio
+async def test_verified_user_agent_source_uses_normalized_key_but_exact_scope(tmp_path: Path) -> None:
+    """Import a raw agent directory only for that agent, even when its worker key trims underscores."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    agent = "helper_"
+    config = Config(agents={agent: AgentConfig(display_name="Helper", private=AgentPrivateConfig(per="user_agent"))})
+    identity = build_requester_execution_identity(agent_name=agent, runtime_paths=paths, requester_id="@a:test.local")
+    key = resolve_worker_key("user_agent", identity)
+    assert key is not None
+    assert key.endswith(":helper")
+    ensure_private_instance_identity(tmp_path, worker_key=key, requester_id=identity.requester_id)
+    state = resolve_agent_storage(agent, config, paths, identity).state_root
+    _seed(state, _released_collection(), "agent_helper_", "correct")
+    _seed(state, _released_collection(), "agent_helper", "wrong")
+
+    assert not await prepare_configured_storage(paths, Config())
+    assert not await prepare_configured_storage(paths, config)
+
+    view = VectorStore(vector_memory_path(state), _released_collection(), ("agent_helper_", "agent_helper"))
+    assert [row["id"] for row in view.search(encode_vector([2.0, -0.25]), 5)] == ["correct"]
 
 
 @pytest.mark.asyncio

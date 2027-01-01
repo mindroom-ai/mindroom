@@ -395,6 +395,7 @@ class LockedTurns:
                 save(source),
                 name=f"memory_save_{agent_name if isinstance(agent_name, str) else 'team'}_{session_id}",
                 owner=self.deps.runtime,
+                drain_on_cancel=selector == "vector",
             )
 
         return queue

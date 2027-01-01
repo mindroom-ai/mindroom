@@ -7839,6 +7839,7 @@ depends_on = [
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.storage_format",
     "mindroom.tool_system.dependencies",
+    "mindroom.tool_system.worker_routing",
 ]
 visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation"]
 

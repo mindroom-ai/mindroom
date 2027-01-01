@@ -142,6 +142,26 @@ async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["update", "delete"])
+async def test_direct_mutation_invalidates_recent_extraction_context(config: Config, operation: str) -> None:
+    """An old manual input must not reach extraction for a subsequent, unrelated turn."""
+    paths = runtime_paths_for(config)
+    model = ScriptedModel([answer('{"facts":["Launch is Friday"]}'), answer('{"facts":[]}')])
+    async with offline_vector_memory(model):
+        await add_agent_memory("Remember the old Friday launch date.", "one", config, paths)
+        [fact] = await _agent_facts(config)
+        if operation == "update":
+            await update_agent_memory(fact["id"], "Launch is Thursday", "one", config, paths)
+        else:
+            await delete_agent_memory(fact["id"], "one", config, paths)
+        await store_conversation_memory("Prepare the checklist.", "one", "next-turn", config, paths)
+
+    prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
+    assert prompt["earlier_messages"] == []
+    assert prompt["new_messages"] == [{"role": "user", "content": "Prepare the checklist."}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["openai", "ollama"])
 async def test_completed_turn_extraction_receives_attributed_redacted_messages(config: Config, provider: str) -> None:
     """Use compact role lines for lookup and attributed, redacted data for extraction."""

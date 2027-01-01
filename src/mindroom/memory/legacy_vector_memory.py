@@ -19,6 +19,7 @@ from mindroom.private_storage.private_instance_identity_store import (
 )
 from mindroom.storage_format import StorageFormatError
 from mindroom.tool_system.dependencies import ensure_optional_deps
+from mindroom.tool_system.worker_routing import normalize_worker_key_part
 
 from ._policy import team_memory_root
 from .config import MEM0_COLLECTION_PREFIX
@@ -129,7 +130,7 @@ def _roots(runtime_paths: RuntimePaths) -> Iterator[tuple[Path, Callable[[object
             continue
         _, _, scope, _ = owner.worker_key.split(":", 3)
         for name in candidates:
-            if scope == "user" or name == owner.worker_key.rsplit(":", 1)[-1]:
+            if scope == "user" or normalize_worker_key_part(name) == owner.worker_key.rsplit(":", 1)[-1]:
                 yield instance_root / name, partial(_owns_agent_scope, name, private=True)
     yield team_memory_root(runtime_paths), _owns_team_scope
 
