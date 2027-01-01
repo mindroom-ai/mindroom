@@ -316,7 +316,8 @@ There is no config setting for this; the mode travels on each message.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
 The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
 A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
-In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
+The verified human owner of a [reactive watch](../external-triggers.md#reactive-triggers) can steer its visible or silent run in the same conversation, but this does not apply to standalone signed webhook runs.
+In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled task or reactive watch running in its own thread.
 Other Steer messages are handled as Auto.
 Each part before the last in a multi-part send uses Auto instead of Steer, because a later caption may name the recipient.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
