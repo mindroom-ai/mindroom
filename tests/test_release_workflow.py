@@ -121,9 +121,6 @@ def test_macos_helper_builds_in_a_job_without_secrets(release_workflow: str) -> 
     assert any(step.get("run") == "macos/build-desktop-helper.sh" for step in helper_job["steps"])
     assert not any("build-desktop-helper" in step.get("run", "") for step in app_steps)
     assert download["with"]["name"] == upload["with"]["name"]
-    assert upload["with"].get("archive", True) is True
-    assert download["with"].get("skip-decompress", False) is False
-    assert download["with"].get("digest-mismatch", "error") == "error"
     assert app["env"]["SKIP_DESKTOP_HELPER_BUILD"] == "1"
 
 

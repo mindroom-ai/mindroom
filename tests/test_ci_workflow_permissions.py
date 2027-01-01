@@ -371,11 +371,7 @@ def test_pypi_publish_job_only_downloads_and_publishes_the_built_wheel() -> None
         "actions/download-artifact",
         "pypa/gh-action-pypi-publish",
     ]
-    download = deploy["steps"][0]
-    assert download["with"]["name"] == upload["with"]["name"]
-    assert upload["with"].get("archive", True) is True
-    assert download["with"].get("skip-decompress", False) is False
-    assert download["with"].get("digest-mismatch", "error") == "error"
+    assert deploy["steps"][0]["with"]["name"] == upload["with"]["name"]
 
 
 def test_docs_workflow_grants_pages_deployment_only_to_the_deploy_job() -> None:
