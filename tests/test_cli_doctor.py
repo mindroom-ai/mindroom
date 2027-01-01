@@ -1629,21 +1629,33 @@ def test_memory_llm_openrouter_checks_key_from_the_shared_resolver(
     assert line in " ".join(capsys.readouterr().out.split())
 
 
+@pytest.mark.parametrize(
+    ("llm", "guidance"),
+    [
+        ({"provider": "openai"}, "memory.llm.provider: openrouter"),
+        (
+            {"provider": "openrouter", "config": {"models": ["example/model-a", "example/model-b"]}},
+            "Replace memory.llm.config.models with a single memory.llm.config.model",
+        ),
+    ],
+)
 def test_doctor_reports_legacy_openrouter_binding_without_probing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    llm: dict[str, object],
+    guidance: str,
 ) -> None:
-    """Doctor and extraction agree that an implicit legacy redirect needs an explicit provider."""
+    """Doctor refuses implicit legacy redirects and ambiguous fallback model lists before probing."""
     openai_key, openrouter_key = env_key_for_provider("openai"), env_key_for_provider("openrouter")
     assert openai_key is not None
     assert openrouter_key is not None
     paths = _runtime_with_env(tmp_path, {}, {openai_key: "test-openai", openrouter_key: "test-openrouter"})
     sent = _record_key_checks(monkeypatch)
-    config = Config(memory={"backend": "mem0", "llm": {"provider": "openai"}})
+    config = Config(memory={"backend": "mem0", "llm": llm})
 
     assert _check_memory_llm(config, paths) == (0, 1, 0)
-    assert "memory.llm.provider: openrouter" in " ".join(capsys.readouterr().out.split())
+    assert guidance in " ".join(capsys.readouterr().out.split())
     assert not sent
 
 

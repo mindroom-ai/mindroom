@@ -805,6 +805,28 @@ def test_openrouter_memory_rejects_ambiguous_credentials(
         memory_model_config(config, _runtime_paths(tmp_path, exported))
 
 
+@pytest.mark.parametrize(
+    ("exported", "models"),
+    [(True, ["example/model-a", "example/model-b"]), (False, ["unused"]), (True, [])],
+)
+def test_openrouter_extraction_rejects_only_an_active_legacy_model_list(
+    tmp_path: Path,
+    exported: bool,
+    models: list[str],
+) -> None:
+    """Only the process-export path used a nonempty legacy fallback list instead of the single model."""
+    process_env = {"OPENROUTER_API_KEY": "test-openrouter"} if exported else {}
+    paths = _runtime_paths(tmp_path, process_env)
+    config = Config(
+        memory={"llm": {"provider": "openrouter", "config": {"model": "explicit-model", "models": models}}},
+    )
+    if exported and models:
+        with pytest.raises(ValueError, match=r"Replace memory\.llm\.config\.models with a single"):
+            memory_model_config(config, paths)
+    else:
+        assert memory_model_config(config, paths).id == "explicit-model"
+
+
 def test_extraction_defaults_and_ollama_endpoint_precedence(tmp_path: Path) -> None:
     """Omitted models and explicit versus saved endpoints retain released extraction defaults."""
     paths = _runtime_paths(tmp_path, {"OLLAMA_HOST": _SAVED_OLLAMA})

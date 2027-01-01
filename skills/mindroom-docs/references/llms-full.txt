@@ -1954,7 +1954,7 @@ How a private agent behaves:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `private.per` | `user` or `user_agent` | *required* | Requester boundary that gets its own private instance; it also sets the agent's [worker scope](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-scopes) |
-| `private.root` | string | `<agent_name>_data` | Relative directory name of the private root; cannot be absolute, contain `..`, or start with `sessions`, `learning`, `chroma`, `mem0`, `vector_memory`, `knowledge_db`, `memory_files`, `calls`, `agent_modes.json`, `agent_modes.lock`, `browser`, `browser-profiles`, or `.sessions-recovery.lock` |
+| `private.root` | string | `<agent_name>_data` | Relative directory name of the private root; cannot be absolute, contain `..`, or start with `sessions`, `learning`, `chroma`, `mem0`, `knowledge_db`, `memory_files`, `calls`, `agent_modes.json`, `agent_modes.lock`, `browser`, `browser-profiles`, or `.sessions-recovery.lock` |
 | `private.template_dir` | string | `null` | Directory copied into each private root; relative paths resolve from `config.yaml`, absolute paths are allowed, and a missing directory is a config error (`Agent '<name>' has invalid private.template_dir`) |
 | `private.context_files` | list | `null` | Private-root-relative files preloaded into the prompt; cannot escape the private root |
 | `private.knowledge` | object | `null` | Per-requester knowledge index built from the private root; see [Private Agent Knowledge](https://docs.mindroom.chat/knowledge/#private-agent-knowledge). Omit it or set `enabled: false` for no index |
@@ -32592,7 +32592,6 @@ Back up the storage volume before the first upgraded start, and install `mindroo
 Missing Chroma, unsafe or unreadable sources, and malformed records in an owned scope can block startup even for retired agents, inactive embedding collections and verified private stores.
 Fix the reported prerequisite or restore a known-good pre-upgrade backup and restart; MindRoom does not serve a partial import.
 Foreign rows and unsupported member copies are not imported and do not by themselves block startup.
-`vector_memory` is reserved as the first component of `private.root`; rename that component before upgrading if you use it.
 The retained Chroma files are not updated, so an older release cannot see native additions, edits, or deletions.
 To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; deleting migration receipts does not recover native changes.
 The standalone `mem0` toolkit is unchanged.

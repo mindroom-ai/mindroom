@@ -903,6 +903,12 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     if not binding.api_key:
         print_literal("[yellow]![/yellow] ", f"{subject}: {env_key_for_provider(llm.provider)} not set")
         return 0, 0, 1
+    if llm.config.get("host"):
+        print_literal(
+            "[yellow]![/yellow] ",
+            f"{subject}: {binding.key_source} not checked: memory.llm.config.host does not establish the extraction endpoint",
+        )
+        return 0, 0, 1
     if _report_key_not_checked(
         subject,
         llm.provider,

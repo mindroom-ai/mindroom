@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom import storage_format
+from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools, _profile_dir
@@ -779,18 +780,26 @@ def test_primary_agent_and_browser_keep_only_workspaces_on_the_mount(tmp_path: P
 
 
 def test_private_state_shares_logical_scope_without_sharing_its_workspace(tmp_path: Path) -> None:
-    """Private workspaces, caller archives, and separate sessions keep their promised roots."""
+    """A workspace named vector_memory is valid and separate from primary state, archives, and sessions."""
     paths, config = _setup(tmp_path)
     root = paths.storage_root
     identity = _identity(paths)
+    config.agents["private"].private = AgentPrivateConfig(per="user", root="vector_memory")
     private = resolve_agent_runtime("private", config, paths, identity, create=True)
     logical = root / private.scope_path
     owner = private_instance_record_path(root, logical.parent)
     assert owner.is_file()
     assert list(logical.parent.iterdir()) == [logical]
-    assert list(logical.iterdir()) == [logical / "data"]
-    assert private.workspace.root == logical / "data/old"
+    assert list(logical.iterdir()) == [logical / "vector_memory"]
+    assert private.workspace.root == logical / "vector_memory"
     assert private.state_root == root / "agent_state" / private.scope_path
+    note = _write(private.workspace.root / "note.md", b"workspace")
+    memory_db = vector_memory_path(private.state_root)
+    with open_vector_memory(memory_db, write=True):
+        pass
+    assert memory_db.is_file()
+    assert list(private.workspace.root.iterdir()) == [note]
+    assert note.read_bytes() == b"workspace"
     transcript = CallTranscript.start(
         agent_name="private",
         config=config,

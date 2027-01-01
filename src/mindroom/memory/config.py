@@ -92,6 +92,12 @@ def resolve_memory_llm_binding(llm: _MemoryLLMConfig, runtime_paths: RuntimePath
     endpoint, override = _memory_llm_endpoint(llm, runtime_paths, exported=bool(exported))
 
     if provider == "openrouter" and exported:
+        if settings.get("models"):
+            msg = (
+                "Vector memory does not support legacy OpenRouter fallback routing. "
+                "Replace memory.llm.config.models with a single memory.llm.config.model before extraction."
+            )
+            raise LegacyMemoryLLMBindingError(msg)
         if exported != exported.strip() or ENV_PLACEHOLDER_PATTERN.fullmatch(exported):
             msg = "Set OPENROUTER_API_KEY to a non-blank literal key without surrounding whitespace."
             raise LegacyMemoryLLMBindingError(msg)

@@ -5849,7 +5849,7 @@ class TestDoctor:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A memory LLM ``host`` counts as an endpoint setting, so the shared key is not checked, though Mem0 drops it."""
+        """An ambiguous memory LLM ``host`` must not send the shared key to any server."""
         cfg = tmp_path / "config.yaml"
         cfg.write_text(
             _VALID_CONFIG
@@ -5859,10 +5859,14 @@ class TestDoctor:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shared")
         requests = _record_doctor_requests(monkeypatch)
 
-        _invoke_with_runtime(["doctor"], cfg, storage_path=tmp_path / "storage")
+        result = _invoke_with_runtime(["doctor"], cfg, storage_path=tmp_path / "storage")
 
+        assert result.exit_code == 0, result.output
         shared_key_urls = [url for url, headers in requests if headers.get("Authorization") == "Bearer sk-shared"]
         assert shared_key_urls == []
+        assert "memory.llm.config.host does not establish the extraction endpoint" in normalize_console_output(
+            result.output,
+        )
 
     def test_memory_llm_explicit_key_at_an_openai_base_url_is_not_checked(
         self,
@@ -5904,7 +5908,7 @@ class TestDoctor:
         assert counts == (0, 0, 1)
 
     def test_ai_policy_skips_unbound_memory_key_checks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Permitted Mem0 tags do not authorize guessed probes with unrelated shared credentials."""
+        """Permitted tags do not authorize guessed probes for providers without a verified binding."""
         cfg = tmp_path / "config.yaml"
         cfg.write_text(
             _VALID_CONFIG + "ai_policy:\n  default: [allowed]\n"
@@ -5920,7 +5924,7 @@ class TestDoctor:
         assert result.exit_code == 0, result.output
         assert requests == [("http://localhost:8008/_matrix/client/versions", {})]
         output = normalize_console_output(result.output)
-        assert "Skipped due to AI policy: Memory LLM (groq/m): no permitted destination" in output
+        assert "Memory LLM (groq/m): could not validate API key (no key check for this provider)" in output
         assert "Skipped due to AI policy: Memory embedder (gemini): no permitted destination" in output
 
     def test_memory_openai_embedder_host_runs_embeddings_smoke_test(
@@ -6005,6 +6009,7 @@ class TestDoctor:
             "agents:\n  a:\n    display_name: A\n    model: default\n"
             "router:\n  model: default\n"
             "memory:\n"
+            "  backend: vector\n"
             "  embedder:\n"
             "    provider: sentence_transformers\n"
             "    config:\n"
@@ -6020,13 +6025,15 @@ class TestDoctor:
                 assert purpose == "query"
                 return [[0.1, 0.2, 0.3]]
 
-        monkeypatch.setattr(
-            "mindroom.cli.doctor.create_sentence_transformers_embedder",
-            lambda _runtime_paths, _model: _FakeEmbedder(),
-        )
+        def _create_embedder(_runtime_paths: object, model: str, *, unprompted: bool) -> _FakeEmbedder:
+            assert model == "sentence-transformers/all-MiniLM-L6-v2"
+            assert unprompted is True
+            return _FakeEmbedder()
+
+        monkeypatch.setattr("mindroom.cli.doctor.create_sentence_transformers_embedder", _create_embedder)
 
         result = _invoke_with_runtime(["doctor"], cfg, storage_path=storage)
-        assert result.exit_code == 0
+        assert result.exit_code == 0, result.output
         assert "sentence_transformers/sentence-transformers/all-MiniLM-L6-v2" in result.output
         assert "local model loaded" in result.output
 

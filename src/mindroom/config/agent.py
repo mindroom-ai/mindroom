@@ -52,7 +52,6 @@ from mindroom.config.validation import (
     validate_matrix_localpart,
     validate_unique_entries,
 )
-from mindroom.constants import VECTOR_MEMORY_DIR
 from mindroom.matrix_identifiers import has_agent_username, validate_matrix_user_id
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
 
@@ -64,7 +63,7 @@ __all__ = [
     "RoomConfig",
     "RoomReplyMode",
     "TeamConfig",
-    "is_legacy_private_state_part",
+    "is_reserved_private_root_part",
 ]
 
 _PrivateWorkerScope = Literal["user", "user_agent"]
@@ -83,7 +82,7 @@ RoomReplyMode = Literal["auto", "mentions"]
 # Last legacy release: v2026.10.732; replacement: unreleased; file memory lives only in workspaces and team roots.
 # Handling: Storage v2 relocates these files; `memory_files` stays reserved to distinguish them from workspaces.
 # Coverage: tests/test_private_root_reservations.py::test_primary_state_written_beside_a_private_workspace_is_reserved.
-_LEGACY_PRIVATE_STATE_FIRST_PARTS = frozenset(
+_RESERVED_PRIVATE_ROOT_FIRST_PARTS = frozenset(
     {
         # Session schema and recovery, before and after the Agno bridge.
         ".sessions-recovery.lock",
@@ -105,9 +104,9 @@ _LEGACY_PRIVATE_STATE_FIRST_PARTS = frozenset(
 )
 
 
-def is_legacy_private_state_part(name: str) -> bool:
-    """Check names reserved by released writers beside pre-v2 private workspaces."""
-    return name in _LEGACY_PRIVATE_STATE_FIRST_PARTS
+def is_reserved_private_root_part(name: str) -> bool:
+    """Check if the first component of a private workspace is a reserved name."""
+    return name in _RESERVED_PRIVATE_ROOT_FIRST_PARTS
 
 
 def _validate_safe_relative_path(
@@ -221,7 +220,7 @@ class AgentPrivateConfig(BaseModel):
             return None
         root = _validate_safe_relative_path(value, field_name="private.root")
         first = Path(root).parts[0]
-        if first == VECTOR_MEMORY_DIR or is_legacy_private_state_part(first):
+        if is_reserved_private_root_part(first):
             msg = f"private.root must not use reserved runtime directory '{first}'"
             raise ValueError(msg)
         return root

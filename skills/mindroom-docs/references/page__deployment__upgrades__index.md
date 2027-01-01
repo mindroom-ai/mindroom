@@ -249,7 +249,6 @@ Back up the storage volume before the first upgraded start, and install `mindroo
 Missing Chroma, unsafe or unreadable sources, and malformed records in an owned scope can block startup even for retired agents, inactive embedding collections and verified private stores.
 Fix the reported prerequisite or restore a known-good pre-upgrade backup and restart; MindRoom does not serve a partial import.
 Foreign rows and unsupported member copies are not imported and do not by themselves block startup.
-`vector_memory` is reserved as the first component of `private.root`; rename that component before upgrading if you use it.
 The retained Chroma files are not updated, so an older release cannot see native additions, edits, or deletions.
 To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; deleting migration receipts does not recover native changes.
 The standalone `mem0` toolkit is unchanged.

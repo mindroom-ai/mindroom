@@ -22300,7 +22300,6 @@ depends_on = [
     "mindroom.config.skill_learning",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",
-    "mindroom.constants",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.worker_routing",
 ]
