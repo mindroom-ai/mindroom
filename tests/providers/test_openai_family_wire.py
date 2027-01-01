@@ -490,15 +490,16 @@ async def test_the_history_is_encoded_off_the_event_loop_one_message_at_a_time(
     stall the loop for most of that call; between calls the loop takes the GIL back.
     """
     loop_thread = threading.current_thread()
-    dumps = json.dumps
+    encode = json.JSONEncoder.encode
     encoded: list[tuple[bool, str]] = []
 
-    def recording(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
-        text = dumps(obj, **kwargs)
+    def recording(encoder: json.JSONEncoder, obj: object) -> str:
+        text = encode(encoder, obj)
         encoded.append((threading.current_thread() is loop_thread, text))
         return text
 
-    monkeypatch.setattr(json, "dumps", recording)
+    # The SDK calls JSONEncoder.encode directly as well as through json.dumps.
+    monkeypatch.setattr(json.JSONEncoder, "encode", recording)
     built = _Built(tmp_path, model_config, reply)
 
     await _adapter_turn(

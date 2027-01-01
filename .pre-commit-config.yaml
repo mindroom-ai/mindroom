@@ -16,7 +16,7 @@ repos:
         exclude: (cluster/k8s/.*/templates/.*\.yaml$|cluster/k8s/.*\.yaml$|cluster/k8s/.*/templates/.*\.yaml$|cluster/k8s/.*\.yaml$)
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: "v0.15.11"
+    rev: "v0.15.22"
     hooks:
       - id: ruff-check
         exclude: docs/source/conf.py|ipynb_filter.py
@@ -46,7 +46,7 @@ repos:
         name: vulture
         entry: python scripts/check_vulture.py
         language: python
-        additional_dependencies: ["vulture==2.16"]
+        additional_dependencies: ["vulture==2.17"]
         files: ^(src/|vulture_whitelist\.py$|pyproject\.toml$|scripts/check_vulture\.py$)
         pass_filenames: false
 
@@ -68,7 +68,7 @@ repos:
         name: Regenerate mindroom-docs skill references
         entry: python .github/scripts/generate_skill_references.py
         language: python
-        additional_dependencies: ["pyyaml==6.0.3"]
+        additional_dependencies: ["pyyaml==6.0.5"]
         pass_filenames: false
         files: ^(docs/.*\.md|zensical\.toml|\.github/scripts/generate_skill_references\.py|skills/mindroom-docs/references/.*)$
 
@@ -83,7 +83,7 @@ repos:
         name: Check tool extras stay in sync with pyproject.toml
         entry: python .github/scripts/check_tool_extras_sync.py
         language: python
-        additional_dependencies: ["packaging==26.3"]
+        additional_dependencies: ["packaging==26.4"]
         pass_filenames: false
         files: ^(pyproject\.toml|src/mindroom/tools/.*\.py|\.github/scripts/check_tool_extras_sync\.py)$
 

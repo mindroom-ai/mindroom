@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from datetime import datetime
     from os import PathLike
 
+    from graphiti_core.driver.driver import GraphDriver
     from graphiti_core.driver.query_executor import QueryExecutor
     from graphiti_core.driver.relate import QueryResult
     from graphiti_core.edges import EntityEdge, EpisodicEdge
@@ -111,7 +112,8 @@ class MindRoomGraphiti(Graphiti):
         saga: str | SagaNode | None = None,
         saga_previous_episode_uuid: str | None = None,
         node_episode_index_map: dict[str, list[int]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
         missing_nodes = [node for node in nodes if node.name_embedding is None]
         missing_edges = [edge for edge in entity_edges if edge.fact_embedding is None]
@@ -119,8 +121,7 @@ class MindRoomGraphiti(Graphiti):
             edge.fact.replace("\n", " ") for edge in missing_edges
         ]
         if texts:
-            embedder = (clients or self.clients).embedder
-            embeddings = await embedder.create_batch(texts)
+            embeddings = await clients.embedder.create_batch(texts)
             for node, embedding in zip(missing_nodes, embeddings[: len(missing_nodes)], strict=True):
                 node.name_embedding = embedding
             for edge, embedding in zip(missing_edges, embeddings[len(missing_nodes) :], strict=True):
@@ -134,7 +135,7 @@ class MindRoomGraphiti(Graphiti):
             saga,
             saga_previous_episode_uuid,
             node_episode_index_map,
-            clients,
+            clients=clients,
         )
 
 
@@ -302,7 +303,7 @@ class UnusedCrossEncoder(CrossEncoderClient):
 
 
 class _GuardedRelateTransaction(RelateTransaction):
-    # Reason: Graphiti 0.32.1 leaves the lease held on an indeterminate commit and can leave the
+    # Reason: Graphiti 1.0.1 leaves the lease held on an indeterminate commit and can leave the
     # native transaction open when a queued commit is cancelled. Release the lease in the owning task
     # and quarantine the handle so closing it discards uncommitted work. Never retry the write here.
     # Upstream: graphiti_core/driver/relate/_session/_transaction.py, RelateTransaction.commit.
@@ -386,8 +387,9 @@ class _GuardedRelateStore(RelateStore):
 class _ScopedRelateSearchOperations(RelateSearchOperations):
     """Run BM25 in a physically scoped store without re-matching fact edges."""
 
-    # Graphiti 0.32.1 emits Lucene syntax that RelateDB 1.5.0 rejects or interprets as phrases.
-    # See the pin's TODO in pyproject.toml for when to remove this adaptation.
+    # Graphiti emits Lucene syntax that RelateDB rejects or interprets as phrases.
+    # Remove this helper once upstream Relate search preserves BM25 term matching
+    # and keeps vector hits when full-text queries exceed the clause limit.
     @staticmethod
     async def _bm25_records(executor: QueryExecutor, cypher: str, query: str, **params: object) -> list[dict[str, Any]]:
         if len(query.split()) >= MAX_QUERY_LENGTH or not any(char.isalnum() for char in query):
@@ -411,7 +413,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
     @override
     async def node_fulltext_search(
         self,
-        executor: QueryExecutor,
+        driver: GraphDriver,
         query: str,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
@@ -419,14 +421,14 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
     ) -> list[EntityNode]:
         # The parent calls its module-level query normalizer directly. Scope is already enforced by the store.
         del group_ids
-        filter_queries, filter_params = node_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
+        filter_queries, filter_params = node_search_filter_query_constructor(search_filter)
         where = " WHERE " + " AND ".join(filter_queries) if filter_queries else ""
         cypher = (
-            get_nodes_query("node_name_and_summary", "$query", limit=limit, provider=GraphProvider.RELATE)
+            get_nodes_query("node_name_and_summary", "$query", provider=GraphProvider.RELATE)
             + f"YIELD node AS n, score{where} WITH n, score ORDER BY score DESC LIMIT $limit RETURN "
             + get_entity_node_return_query(GraphProvider.RELATE)
         )
-        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
+        records = await self._bm25_records(driver, cypher, query, limit=limit, **filter_params)
         return [entity_node_from_record(record) for record in records]
 
     # Reason: the UUID re-match scans the graph for each BM25 hit before LIMIT. Use the hit's endpoints directly.
@@ -436,18 +438,18 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
     @override
     async def edge_fulltext_search(
         self,
-        executor: QueryExecutor,
+        driver: GraphDriver,
         query: str,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[EntityEdge]:
         del group_ids
-        filter_queries, filter_params = edge_search_filter_query_constructor(search_filter, GraphProvider.RELATE)
+        filter_queries, filter_params = edge_search_filter_query_constructor(search_filter)
         filter_queries.insert(0, "type(e) = 'RELATES_TO' AND 'Entity' IN labels(n) AND 'Entity' IN labels(m)")
         where = " AND ".join(filter_queries)
         cypher = (
-            get_relationships_query("edge_name_and_fact", limit=limit, provider=GraphProvider.RELATE)
+            get_relationships_query("edge_name_and_fact", provider=GraphProvider.RELATE)
             + f"""
             YIELD relationship AS e, score
             WITH e, score, startNode(e) AS n, endNode(e) AS m
@@ -457,7 +459,7 @@ class _ScopedRelateSearchOperations(RelateSearchOperations):
             + get_entity_edge_return_query(GraphProvider.RELATE)
             + " ORDER BY score DESC LIMIT $limit"
         )
-        records = await self._bm25_records(executor, cypher, query, limit=limit, **filter_params)
+        records = await self._bm25_records(driver, cypher, query, limit=limit, **filter_params)
         return [entity_edge_from_record(record) for record in records]
 
 
@@ -489,11 +491,10 @@ class MindRoomRelateDriver(RelateDriver):
 
     async def execute_query(
         self,
-        cypher_query_: str | list[Any],
+        cypher_query_: str,
         **kwargs: object,
     ) -> tuple[list[dict[str, Any]], list[str], None]:
         """Run Graphiti's query without reading entity and fact embeddings back."""
-        if isinstance(cypher_query_, str):
-            for selected, projected in _WITHOUT_EMBEDDINGS:
-                cypher_query_ = cypher_query_.replace(selected, projected)
+        for selected, projected in _WITHOUT_EMBEDDINGS:
+            cypher_query_ = cypher_query_.replace(selected, projected)
         return await super().execute_query(cypher_query_, **kwargs)

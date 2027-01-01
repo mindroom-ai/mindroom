@@ -41,9 +41,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from graphiti_core import Graphiti
-    from graphiti_core.driver.driver import GraphDriver
     from graphiti_core.edges import EntityEdge
-    from graphiti_core.nodes import EpisodicNode
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -249,19 +247,19 @@ def _search_query(query: str) -> str:
     return " ".join(word for word in words if any(character.isalnum() for character in word))
 
 
-async def _facts(driver: GraphDriver, edges: Sequence[EntityEdge]) -> list[GraphFact]:
+async def _facts(graphiti: Graphiti, group_id: str, edges: Sequence[EntityEdge]) -> list[GraphFact]:
     """Return edges as facts with the newest episodes that support them.
 
     Graphiti appends an episode to a fact each time it sees the fact again, so a fact explored every day gathers
     hundreds; loading and listing them all would make every lookup grow without bound.
     """
-    from graphiti_core.nodes import EpisodicNode  # noqa: PLC0415
-
     shown = {edge.uuid: edge.episodes[-_SHOWN_SOURCES:] for edge in edges}
     episode_uuids = sorted({uuid for uuids in shown.values() for uuid in uuids})
-    episodes: dict[str, EpisodicNode] = {}
-    if episode_uuids:
-        episodes = {episode.uuid: episode for episode in await EpisodicNode.get_by_uuids(driver, episode_uuids)}
+    episodes = (
+        {episode.uuid: episode for episode in await graphiti.nodes.episode.get_by_uuids(episode_uuids, group_id)}
+        if episode_uuids
+        else {}
+    )
     return [
         GraphFact(
             uuid=edge.uuid,
@@ -516,6 +514,8 @@ class GraphitiStore:
         return MindRoomEmbedder(load_embedder, check_policy=check_embedder)
 
     async def _open_graph(self, name: str, embedder: MindRoomEmbedder) -> _OpenGraph:
+        from graphiti_core.llm_client import LLMRuntime, LLMTransport  # noqa: PLC0415
+
         from mindroom.knowledge_graph.clients import (  # noqa: PLC0415
             MindRoomGraphiti,
             MindRoomLLMClient,
@@ -523,7 +523,7 @@ class GraphitiStore:
             UnusedCrossEncoder,
         )
 
-        # Relate's clone(database=...) returns the same driver. UUID and raw Cypher reads have no group filter.
+        # Relate's clone(database=...) returns the same driver. Raw Cypher reads have no group filter.
         root = self._runtime_paths.storage_root / "knowledge_graph" / "relate"
         root.mkdir(parents=True, exist_ok=True)
         try:
@@ -536,9 +536,11 @@ class GraphitiStore:
             slow_operation_threshold_seconds=slow_operation_threshold_seconds,
         )
         try:
+            llm = MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop)
+            # Graphiti requires a model name for prompt routing; MindRoom reads the live model on every call.
             graphiti = MindRoomGraphiti(
                 graph_driver=driver,
-                llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
+                llm_runtime=LLMRuntime(model=LLMTransport(llm).model("mindroom")),
                 embedder=embedder,
                 cross_encoder=UnusedCrossEncoder(),
             )
@@ -575,23 +577,31 @@ class GraphitiStore:
         query = _search_query(query)
         if not query:
             return []
-        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit))
+        return await self._run_scoped(scope, functools.partial(self._search_facts, scope.graph_name, query, limit))
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
-        return await self._run_scoped(scope, functools.partial(self._entity, name))
+        return await self._run_scoped(scope, functools.partial(self._entity, scope.graph_name, name))
 
     async def delete_fact(self, scope: GraphScope, fact_id: str) -> str | None:
         """Delete the scope's fact with id ``fact_id`` and return its text, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_fact, fact_id), edit=True)
+        return await self._run_scoped(scope, functools.partial(self._delete_fact, scope.graph_name, fact_id), edit=True)
 
     async def delete_entity(self, scope: GraphScope, entity_id: str) -> str | None:
         """Delete the scope's entity with id ``entity_id`` and its facts and return its name, or None when it has none."""
-        return await self._run_scoped(scope, functools.partial(self._delete_entity, entity_id), edit=True)
+        return await self._run_scoped(
+            scope,
+            functools.partial(self._delete_entity, scope.graph_name, entity_id),
+            edit=True,
+        )
 
     async def merge_entities(self, scope: GraphScope, duplicate_id: str, into_id: str) -> _MergedEntities | None:
         """Move one entity's facts onto another of the scope and delete it, or return None when either is missing."""
-        return await self._run_scoped(scope, functools.partial(self._merge_entities, duplicate_id, into_id), edit=True)
+        return await self._run_scoped(
+            scope,
+            functools.partial(self._merge_entities, scope.graph_name, duplicate_id, into_id),
+            edit=True,
+        )
 
     async def update_entity_summary(self, scope: GraphScope, entity_id: str, summary: str) -> str | None:
         """Replace the summary of the scope's entity with id ``entity_id`` and return its name, or None when it has none."""
@@ -630,23 +640,12 @@ class GraphitiStore:
                 ),
             )
 
-    async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
+    async def _search_facts(self, group_id: str, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
         require_embedder_allowed(self._config_provider())
-        from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
+        results = await graphiti.search(query, group_ids=[group_id], limit=limit)
+        return await _facts(graphiti, group_id, results.edges)
 
-        # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
-        results = await graphiti.search_(
-            query,
-            config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
-            group_ids=None,
-        )
-        return await _facts(graphiti.driver, results.edges)
-
-    async def _entity(self, name: str, graphiti: Graphiti) -> _GraphEntity | None:
-        from graphiti_core.edges import EntityEdge  # noqa: PLC0415
-        from graphiti_core.nodes import EntityNode  # noqa: PLC0415
-        from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF  # noqa: PLC0415
-
+    async def _entity(self, group_id: str, name: str, graphiti: Graphiti) -> _GraphEntity | None:
         driver = graphiti.driver
         # Ingestion names a known agent or person by one name, which an alias, agent key, or Matrix ID stands for; a
         # graph extracted before that name was settled can still hold only the name asked for.
@@ -662,7 +661,7 @@ class GraphitiStore:
             records.update((record["uuid"], record["name"]) for record in found)
         if records:
             first, *rest = records
-            node = await EntityNode.get_by_uuid(driver, first)
+            node = await graphiti.nodes.entity.get_by_uuid(first, group_id)
             others = [_EntityRef(records[uuid], uuid) for uuid in rest]
         elif _ID_PATTERN.fullmatch(name):
             return None
@@ -670,68 +669,66 @@ class GraphitiStore:
             query = _search_query(canonical)
             if not query:
                 return None
-            results = await graphiti.search_(
-                query,
-                config=NODE_HYBRID_SEARCH_RRF.model_copy(update={"limit": _ENTITY_CANDIDATES}),
-                group_ids=None,
-            )
+            results = await graphiti.search(query, scope="nodes", group_ids=[group_id], limit=_ENTITY_CANDIDATES)
             if not results.nodes:
                 return None
             node = results.nodes[0]
             others = [_EntityRef(other.name, other.uuid) for other in results.nodes[1:]]
-        edges = await EntityEdge.get_by_node_uuid(driver, node.uuid)
+        edges = await graphiti.edges.entity.get_by_node_uuid(node.uuid, group_id)
         # Current facts first, then the most recently valid.
         edges.sort(key=lambda edge: (edge.invalid_at is not None, -(edge.valid_at or edge.created_at).timestamp()))
         return _GraphEntity(
             uuid=node.uuid,
             name=node.name,
             summary=node.summary,
-            facts=await _facts(driver, edges[:_MAX_ENTITY_FACTS]),
+            facts=await _facts(graphiti, group_id, edges[:_MAX_ENTITY_FACTS]),
             others=others,
             exact=bool(records),
         )
 
-    async def _delete_fact(self, fact_id: str, graphiti: Graphiti) -> str | None:
-        from graphiti_core.edges import EntityEdge  # noqa: PLC0415
+    async def _delete_fact(self, group_id: str, fact_id: str, graphiti: Graphiti) -> str | None:
         from graphiti_core.errors import EdgeNotFoundError  # noqa: PLC0415
 
-        driver = graphiti.driver
         try:
-            edge = await EntityEdge.get_by_uuid(driver, fact_id)
+            edge = await graphiti.edges.entity.get_by_uuid(fact_id, group_id)
         except EdgeNotFoundError:
             return None
-        await edge.delete(driver)
+        await graphiti.edges.entity.delete_by_uuids([edge.uuid], group_id)
         return edge.fact
 
-    async def _delete_entity(self, entity_id: str, graphiti: Graphiti) -> str | None:
+    async def _delete_entity(self, group_id: str, entity_id: str, graphiti: Graphiti) -> str | None:
         from graphiti_core.errors import NodeNotFoundError  # noqa: PLC0415
-        from graphiti_core.nodes import EntityNode  # noqa: PLC0415
 
-        driver = graphiti.driver
         try:
-            node = await EntityNode.get_by_uuid(driver, entity_id)
+            node = await graphiti.nodes.entity.get_by_uuid(entity_id, group_id)
         except NodeNotFoundError:
             return None
         # Deleting a node detaches it, which deletes every fact that touches it.
-        await node.delete(driver)
+        await graphiti.nodes.entity.delete_by_uuids([node.uuid], group_id)
         return node.name
 
-    async def _merge_entities(self, duplicate_id: str, into_id: str, graphiti: Graphiti) -> _MergedEntities | None:
+    async def _merge_entities(
+        self,
+        group_id: str,
+        duplicate_id: str,
+        into_id: str,
+        graphiti: Graphiti,
+    ) -> _MergedEntities | None:
         assert duplicate_id != into_id, "merging an entity into itself would delete it"
-        from graphiti_core.edges import EntityEdge  # noqa: PLC0415
         from graphiti_core.errors import NodeNotFoundError  # noqa: PLC0415
-        from graphiti_core.nodes import EntityNode  # noqa: PLC0415
 
         driver = graphiti.driver
         try:
-            duplicate = await EntityNode.get_by_uuid(driver, duplicate_id)
-            into = await EntityNode.get_by_uuid(driver, into_id)
+            duplicate = await graphiti.nodes.entity.get_by_uuid(duplicate_id, group_id)
+            into = await graphiti.nodes.entity.get_by_uuid(into_id, group_id)
         except NodeNotFoundError:
             return None
         moved = 0
         seen: set[str] = set()
         # Ingestion can add a fact to the duplicate while its facts move, so they are listed again until none is new.
-        while edges := [e for e in await EntityEdge.get_by_node_uuid(driver, duplicate.uuid) if e.uuid not in seen]:
+        while edges := [
+            e for e in await graphiti.edges.entity.get_by_node_uuid(duplicate.uuid, group_id) if e.uuid not in seen
+        ]:
             for edge in edges:
                 seen.add(edge.uuid)
                 source, target = (
@@ -742,13 +739,13 @@ class GraphitiStore:
                 if source == target:
                     continue
                 # Saving writes every property, so the embedding that lookups never load is loaded first.
-                await edge.load_fact_embedding(driver)
+                await graphiti.edges.entity.load_fact_embedding(edge, group_id)
                 edge.source_node_uuid, edge.target_node_uuid = source, target
                 # This adds the fact to the kept entity under the same id; deleting the duplicate removes the original,
                 # so a merge interrupted in between leaves both, and repeating it saves the same facts again and finishes.
-                await edge.save(driver)
+                await driver.entity_edge_ops.save(driver, edge)
                 moved += 1
-        await duplicate.delete(driver)
+        await graphiti.nodes.entity.delete_by_uuids([duplicate.uuid], group_id)
         return _MergedEntities(duplicate=duplicate.name, into=into.name, moved_facts=moved)
 
     async def _update_entity_summary(self, entity_id: str, summary: str, graphiti: Graphiti) -> str | None:

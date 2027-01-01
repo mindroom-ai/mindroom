@@ -5359,7 +5359,7 @@ Facts are embedded with [`memory.embedder`](https://docs.mindroom.chat/memory/#e
 Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
 Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
 Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
-For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb-from-101-to-150).
+For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb).
 Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph
@@ -23541,7 +23541,8 @@ Use the exact route path, including any trailing slash, because plugin routes do
 Each plugin's router runs in that FastAPI app of its own, served under `/api/plugins/<name>/`:
 
 - The router's `lifespan` and `on_event` startup and shutdown handlers never run; put such code in the plugin's [lifespan](#plugin-lifecycle).
-- A `GET` route answers `HEAD` with 405, as in any FastAPI app; list both in `@router.api_route(path, methods=["GET", "HEAD"])` if a client needs `HEAD`.
+- FastAPI uses the first matching `GET` route to answer `HEAD` without a body when no explicit `HEAD` route matches.
+  Over Matrix HTTP, the selected route still needs an allowed authentication dependency.
 - The `dependency_overrides` of MindRoom's main app do not reach plugin routes, so a test that overrides a dependency there does not change a plugin route.
 - `request.url_for` finds only the plugin's own route names, and `request.base_url` is the plugin's `/api/plugins/<name>/`.
   Over Matrix HTTP, return `request.url_for(...).path` for Matrix links; the generated host is an internal placeholder, not a direct HTTPS or WebSocket endpoint.
@@ -32532,10 +32533,11 @@ The stores rebuild from conversations active within `knowledge_graph.ingest.back
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
 
-## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+## Upgrading embedded RelateDB
 
 Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
-RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+RelateDB 1.5 upgrades 1.0 stores on the first writable open, even if no graph data is written.
+RelateDB 1.7 opens existing 1.5 stores without rebuilding graphs, but after 1.7 writes new records, 1.5 cannot reopen them.
 To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
 Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 

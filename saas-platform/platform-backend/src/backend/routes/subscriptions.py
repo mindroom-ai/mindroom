@@ -80,7 +80,7 @@ async def get_user_subscription(request: Request, user: Annotated[dict, Depends(
 @router.post("/my/subscription/cancel", response_model=SubscriptionCancelResponse)
 @limiter.limit("5/minute")  # Sensitive operation
 async def cancel_subscription(
-    req: Request, request: CancelSubscriptionRequest, user: Annotated[dict, Depends(verify_user)]
+    request: Request, payload: CancelSubscriptionRequest, user: Annotated[dict, Depends(verify_user)]
 ) -> dict[str, Any]:
     """Cancel subscription."""
     sb = ensure_supabase()
@@ -105,7 +105,7 @@ async def cancel_subscription(
         raise HTTPException(status_code=500, detail="Stripe not configured")
 
     try:
-        if request.cancel_at_period_end:
+        if payload.cancel_at_period_end:
             # Cancel at end of billing period
             # The customer's own cancellation is theirs to keep, so a later deletion must not resume it.
             cancelled_sub = stripe.Subscription.modify(
@@ -119,7 +119,7 @@ async def cancel_subscription(
         return {  # noqa: TRY300
             "success": True,
             "message": "Subscription cancelled successfully",
-            "cancel_at_period_end": request.cancel_at_period_end,
+            "cancel_at_period_end": payload.cancel_at_period_end,
             "subscription_id": cancelled_sub.id,
         }
 

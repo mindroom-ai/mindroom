@@ -9947,7 +9947,6 @@ path = "mindroom.matrix_rtc.voice_agent"
 depends_on = [
     "mindroom.llm",
     "mindroom.matrix_rtc.realtime_tts",
-    "mindroom.tool_system.dependencies",
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.voice.openai_realtime_speech",
