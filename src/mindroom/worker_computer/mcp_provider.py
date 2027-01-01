@@ -95,8 +95,6 @@ class WorkerBrowserMCP:
                 str(self._profile),
                 "--output-dir",
                 str(self._output),
-                "--output-mode",
-                "stdout",
                 "--init-page",
                 COMPUTER_BROWSER_GUARD,
                 # Its launch options keep WebRTC from sending UDP around the relay.
@@ -152,7 +150,7 @@ class WorkerBrowserMCP:
 
     def _persist_inline_screenshot(self, output: Path, data: bytes, mime_type: str | None) -> Path:
         """Retain original MCP pixels once under a new confined workspace path."""
-        extension = "jpg" if mime_type == "image/jpeg" else "png" if mime_type == "image/png" else "img"
+        extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mime_type or "", "img")
         with contextlib.ExitStack() as descriptors:
             directory = self._open_output_directory(output, descriptors)
             for _attempt in range(3):

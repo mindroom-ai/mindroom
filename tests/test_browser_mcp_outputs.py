@@ -34,10 +34,14 @@ PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
 )
 
+WEBP_BYTES = base64.b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAEAfQo3Z0r5aBiOh/AAA=")
+
 
 @pytest.mark.asyncio
-async def test_inline_screenshot_is_prepared_and_persisted_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["png", "webp"])
+async def test_inline_screenshot_is_prepared_and_persisted_once(tmp_path: Path, kind: str) -> None:
     """Inline MCP pixels use bounded delivery and retain the exact captured artifact."""
+    source = WEBP_BYTES if kind == "webp" else PNG_BYTES
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider = WorkerBrowserMCP(display=":99", workspace=workspace, storage_root=tmp_path / "storage")
@@ -45,23 +49,32 @@ async def test_inline_screenshot_is_prepared_and_persisted_once(tmp_path: Path) 
     session.call_tool.return_value = CallToolResult(
         content=[
             TextContent(type="text", text="Screenshot captured"),
-            ImageContent(type="image", data=base64.b64encode(PNG_BYTES).decode(), mime_type="image/png"),
+            ImageContent(type="image", data=base64.b64encode(source).decode(), mime_type=f"image/{kind}"),
         ],
     )
     provider._session = session
     provider._ready = True
 
-    result = await provider.execute("browser_take_screenshot", {"type": "png", "scale": "css"})
+    arguments = {"type": kind, "scale": "css"}
+    result = await provider.execute("browser_take_screenshot", arguments)
 
     assert result.images
-    assert result.images[0].content == PNG_BYTES
+    preview = result.images[0]
+    assert preview.mime_type == "image/png"
+    assert preview.content is not None
+    assert preview.content.startswith(PNG_BYTES[:8])
+    if kind == "png":
+        assert preview.content == source
     receipt = json.loads(result.content)
     assert receipt["result"] == "Screenshot captured"
     assert receipt["view_status"] == "ready"
+    assert receipt["converted"] is (kind == "webp")
     saved_path = workspace / receipt["path"]
     assert saved_path.parent == workspace / "browser"
-    assert saved_path.read_bytes() == PNG_BYTES
-    session.call_tool.assert_awaited_once_with("browser_take_screenshot", {"type": "png", "scale": "css"})
+    assert saved_path.suffix == f".{kind}"
+    assert saved_path.read_bytes() == source
+    assert list(saved_path.parent.iterdir()) == [saved_path]
+    session.call_tool.assert_awaited_once_with("browser_take_screenshot", arguments)
 
 
 @pytest.mark.asyncio

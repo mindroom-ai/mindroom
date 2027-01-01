@@ -37,6 +37,10 @@ def test_native_catalog_has_fixed_safe_schemas() -> None:
     assert "browser_run_code_unsafe" not in tools
     assert "browser_install" not in tools
     assert "browser_route" not in tools
+    assert "browser_emulate_media" not in tools
+    assert "browser_webmcp_call" not in tools
+    assert "browser_webmcp_list" not in tools
+    assert "isolatedContext" not in tools["browser_tabs"]["inputSchema"]["properties"]
     assert "browser_evaluate" in tools
     assert "browser_pdf_save" in tools
     assert toolkit.functions.keys() == tools.keys()
@@ -51,7 +55,8 @@ def test_native_screenshot_wire_keeps_optional_fields_optional() -> None:
     formatted = function_definition(function.definition())
 
     assert formatted["strict"] is False
-    assert formatted["parameters"]["required"] == ["type", "scale"]
+    assert formatted["parameters"]["required"] == ["scale"]
+    assert formatted["parameters"]["properties"]["type"]["enum"] == ["png", "jpeg", "webp"]
 
 
 def test_primary_materialization_has_no_process_or_workspace_effects(
@@ -240,6 +245,7 @@ def test_worker_launch_has_fixed_sandbox_and_workspace(tmp_path: Path, monkeypat
     assert "--sandbox" in parameters.args
     assert "--headless" not in parameters.args
     assert "--no-sandbox" not in parameters.args
+    assert "--output-mode" not in parameters.args
     assert "--block-service-workers" in parameters.args
     assert parameters.args[parameters.args.index("--proxy-server") + 1] == provider._proxy.endpoint
     assert parameters.args[parameters.args.index("--proxy-bypass") + 1] == "<-loopback>"

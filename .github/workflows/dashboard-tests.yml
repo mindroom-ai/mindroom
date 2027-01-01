@@ -42,7 +42,7 @@ jobs:
         with:
           # 1.3 resolves the npm alias chain of the typescript6 compatibility package to itself, leaving
           # typescript-eslint without a compiler API; 1.4 resolves it and writes the version 2 bun.lock.
-          bun-version: "1.4.3"
+          bun-version: "1.5.0"
 
       # Bun occasionally fails to extract a package tarball the registry cut short; a retry with a clean cache
       # downloads it whole.
