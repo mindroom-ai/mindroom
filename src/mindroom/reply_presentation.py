@@ -210,6 +210,8 @@ class Presentation:
     turn_restrictions: TurnRestrictions = UNRESTRICTED
     # The original command's mention pills, not the names displayed when a reaction reruns the reply.
     mention_names: tuple[str, ...] = ()
+    # Verified author of a marked handoff; a rerun keeps it after the source journal payload is cleared.
+    handoff_author_id: str | None = None
 
     def __post_init__(self) -> None:
         """Keep the trailing note a note and never carry the turn's allowance into its output."""
@@ -570,6 +572,8 @@ def encode_presentation(presentation: Presentation) -> str:
         encoded["ai_run"] = dict(presentation.ai_run)
     if presentation.mention_names:
         encoded["mention_names"] = presentation.mention_names
+    if presentation.handoff_author_id is not None:
+        encoded["handoff_author_id"] = presentation.handoff_author_id
     if (restrictions := presentation.turn_restrictions.to_dict()) is not None:
         encoded["turn_restrictions"] = restrictions
     return json.dumps(encoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
@@ -591,6 +595,7 @@ def decode_presentation(stored: str) -> Presentation:
     trailing = data.get("trailing_note")
     ai_run = data.get("ai_run")
     mention_names = data.get("mention_names", [])
+    handoff_author_id = data.get("handoff_author_id")
     if (
         not isinstance(segments, list)
         or not isinstance(placeholder, str)
@@ -598,6 +603,7 @@ def decode_presentation(stored: str) -> Presentation:
         or not isinstance(mention_names, list)
         or not all(isinstance(name, str) for name in mention_names)
         or (ai_run is not None and not isinstance(ai_run, dict))
+        or (handoff_author_id is not None and not isinstance(handoff_author_id, str))
     ):
         msg = "Stored reply presentation is malformed"
         raise TypeError(msg)
@@ -607,6 +613,7 @@ def decode_presentation(stored: str) -> Presentation:
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,
         mention_names=tuple(mention_names),
+        handoff_author_id=handoff_author_id,
         ai_run=cast("dict[str, Any] | None", ai_run),
         # An absent field has no denials; a present null is malformed just like any other invalid payload.
         turn_restrictions=(

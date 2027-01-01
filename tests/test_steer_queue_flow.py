@@ -59,6 +59,7 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     REASONING_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_KEY,
 )
 from mindroom.mid_turn import MidTurnMode
@@ -412,6 +413,48 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+async def test_a_named_self_handoff_waits_for_the_current_reply_and_keeps_its_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tool's relay stays a queued turn for the requester, not a steer or the requester's words."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    model = turn.models["default"]
+    body = "Check the library hours next."
+    handoff_id = "$handoff"
+
+    async def arrive() -> None:
+        await _dispatch_room_message(
+            turn,
+            handoff_id,
+            2,
+            {
+                "msgtype": "m.text",
+                "body": body,
+                "m.mentions": {"user_ids": [_AGENT_ID]},
+                ORIGINAL_SENDER_KEY: _REQUESTER,
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                SENDER_AUTHORED_HANDOFF_KEY: True,
+            },
+            sender=_AGENT_ID,
+        )
+        assert await turn.bot.journal_principal().is_pending(handoff_id)
+        assert len(model.requests) == 1
+
+    model.turns.extend([[Await(arrive), *answer("Finished the first task.")], answer("The library opens at nine.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    assert _answered_sources(turn) == [_SOURCE, handoff_id]
+    assert len(model.requests) == 2
+    [prompt] = [text for text in _contents(model.requests[-1]) if body in text]
+    assert f'from="{_AGENT_ID}"' in prompt
+    assert f'requester="{_REQUESTER}"' in prompt
+    assert 'sent_by_you="true"' in prompt
+    await _assert_settled(turn, handoff_id)
 
 
 @pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])

@@ -849,16 +849,23 @@ def test_handled_attempt_persists_its_interrupted_record(
 def test_external_cancel_before_prepare_builds_fallback_metadata(
     persisted: list[tuple[str, InterruptedReplaySnapshot]],
 ) -> None:
-    """An external cancel before prepare persists a replay with rebuilt run metadata."""
+    """An early cancellation persists the handoff author and rebuilt run metadata."""
 
     async def _attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> CompletedAttempt:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        _run_turn(_streamed(_attempt))
+        _run_turn(
+            _streamed(_attempt),
+            ctx=_ctx(handoff_author_id="@research:hs", response_sender_id="@helper:hs"),
+        )
 
     [(run_id, snapshot)] = persisted
     assert run_id == "run-1"
+    assert snapshot.user_message_is_structured
+    assert snapshot.user_message == (
+        '<msg event_id="$reply" from="@research:hs" requester="@user:hs"><![CDATA[hello]]></msg>'
+    )
     assert snapshot.partial_text == ""
     run_metadata = snapshot.run_metadata
     assert run_metadata is not None

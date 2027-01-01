@@ -26,7 +26,12 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import (
+    REASONING_CONTENT_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -129,7 +134,7 @@ async def test_regular_message_over_limit() -> None:
 
     # Large message (100KB)
     large_text = "x" * 100000
-    content = {"body": large_text, "msgtype": "m.text"}
+    content = {"body": large_text, "msgtype": "m.text", SENDER_AUTHORED_HANDOFF_KEY: True}
 
     await send_message_result(client, "!room:server", content, provenance=SYSTEM_OUTPUT)
 
@@ -138,6 +143,7 @@ async def test_regular_message_over_limit() -> None:
 
     assert sent_content["msgtype"] == "m.file"
     assert sent_content["filename"] == "message-content.json"
+    assert sent_content[SENDER_AUTHORED_HANDOFF_KEY] is True
 
     # Should have truncated body preview
     assert len(sent_content["body"]) < len(large_text)

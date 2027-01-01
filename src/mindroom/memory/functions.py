@@ -618,11 +618,12 @@ async def store_conversation_memory(
     *,
     team_name: str | None = None,
     source: MemorySource | None = None,
+    handoff_author_id: str | None = None,
 ) -> None:
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
         return
-    messages = build_memory_messages(prompt, thread_history, user_id)
+    messages = build_memory_messages(prompt, thread_history, user_id, handoff_author_id=handoff_author_id)
     async with _memory_call(
         "store_conversation",
         caller,

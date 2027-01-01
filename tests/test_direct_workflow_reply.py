@@ -108,6 +108,66 @@ def _attributed_request(*, structured: bool) -> tuple[ResponseRequest, str]:
     ), block
 
 
+@pytest.mark.parametrize("self_handoff", [False, True])
+async def test_workflow_reply_saves_the_same_handoff_prompt_as_a_live_reply(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    *,
+    self_handoff: bool,
+) -> None:
+    """A completed workflow records the same user-role message attribution as the lead model receives."""
+    turn, stack = direct
+    request = _plain_request(_target(reply_to_event_id="$live"), source_event_id="$live")
+    speaker = turn.runner.deps.matrix_full_id if self_handoff else "@mindroom_research:localhost"
+    envelope = request.response_envelope
+    origin = replace(
+        envelope.origin,
+        transport_sender_id=speaker,
+        acts_for_requester=True,
+        _handoff_author_id=speaker,
+    )
+    body = "Verify `a < b` and the ]]> parser."
+    request = replace(
+        request,
+        response_envelope=replace(envelope, origin=origin, body=body),
+        prompt=body,
+        current_timestamp_ms=1_774_019_700_000,
+        member_display_names={speaker: "Writing Agent"},
+    )
+    model = turn.models["default"]
+    model.turns.append(answer("Live answer"))
+    await turn.runner.generate_response(request)
+    [live] = [message for message in model.requests[0].messages if 'event_id="$live"' in message.get_content_string()]
+
+    workflow_request = _plain_request(_target())
+    workflow_request = replace(
+        request,
+        sources=workflow_request.sources,
+        response_envelope=replace(workflow_request.response_envelope, origin=origin, body=body),
+    )
+    _planner(turn)
+    task = await _start(turn, stack, request=workflow_request)
+    await stack.finish_attempt("Saved answer")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+
+    assert len(model.requests) == 1
+    [record] = [
+        run for run in turn.agent_runs() if run.metadata and run.metadata.get("workflow_run_id") == stack.run_id
+    ]
+    [saved, _answer] = record.messages
+    assert saved.role == live.role == "user"
+    assert record.user_id == "@user:localhost"
+    assert saved.content == live.get_content_string().replace('event_id="$live"', 'event_id="$event"', 1)
+    assert saved.content == turn.bot.config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO") + render_msg_tag(
+        sender=speaker,
+        body=body,
+        event_id="$event",
+        display_name="Writing Agent",
+        ts="2026-03-20 15:15 UTC",
+        sent_by_you=self_handoff,
+        requester_id="@user:localhost",
+    )
+
+
 async def _assert_interruption(turn: _Turn, stack: WorkflowStack, status: RunStatus) -> RunRecord:
     (record,) = turn.agent_runs()
     scope = turn.runner.deps.state_writer.history_scope()

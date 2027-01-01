@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
+from mindroom.dispatch_source import allows_historical_authorship_claim, is_sender_authored_handoff
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.requester_identity import mindroom_user_id
+from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.tool_system.events import body_with_tool_tags, message_tool_trace
 
 if TYPE_CHECKING:
@@ -67,6 +69,7 @@ def conversation_context_before_sources(
         return () if thread_id in source_event_ids else None
     internal_senders = current_internal_sender_ids(config, runtime_paths)
     agent_senders = internal_senders - {mindroom_user_id(config, runtime_paths)}
+    is_human_requester = partial(is_human_requester_id, config=config, runtime_paths=runtime_paths)
     context: list[JudgmentMessage] = []
     for message in history:
         if message.event_id in source_event_ids:
@@ -75,10 +78,16 @@ def conversation_context_before_sources(
         if text is None:
             return None
         role = "user"
-        if message.sender in internal_senders:
-            # A relay speaks for its original author: a person, MindRoom's internal user (a requester), or an agent.
+        managed = message.sender in agent_senders
+        internal = message.sender in internal_senders
+        if allows_historical_authorship_claim(message.content, internal=internal, managed=managed):
+            # A relay quotes its original author; a named handoff is written by the sending agent.
             author = message.content.get(ORIGINAL_SENDER_KEY)
-            if not author or (isinstance(author, str) and author in agent_senders):
+            if (
+                not author
+                or (isinstance(author, str) and author in agent_senders)
+                or is_sender_authored_handoff(message.content, is_human_requester, managed=managed)
+            ):
                 role = "assistant"
         context.append(JudgmentMessage(role, text))
     return None

@@ -682,6 +682,7 @@ class ReplyRuntime:
         placeholder: str = AGENT_PLACEHOLDER,
         show_tool_calls: bool = True,
         turn_restrictions: TurnRestrictions = UNRESTRICTED,
+        handoff_author_id: str | None = None,
         driving_edit_id: str | None = None,
         existing_event_id: str | None = None,
         interactive_span_id: str | None = None,
@@ -691,6 +692,7 @@ class ReplyRuntime:
             placeholder=placeholder,
             show_tool_calls=show_tool_calls,
             turn_restrictions=turn_restrictions,
+            handoff_author_id=handoff_author_id,
         )
         request = await self._new_request(
             sources=sources,
