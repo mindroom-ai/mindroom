@@ -110,6 +110,17 @@ async def wait_ended(store: ApiRunStore, row: ApiRun) -> ApiRun:
     raise AssertionError
 
 
+async def wait_settled(service: RunService, row: ApiRun) -> ApiRun:
+    """Join the driver if still live so its budget notification precedes the assertions."""
+    async with asyncio.timeout(8):
+        if (live := service.live(row.id)) is not None:
+            await asyncio.shield(live.task)
+        ended = await service.store.get(row.id, row.caller)
+    assert ended is not None
+    assert ended.ended_at is not None
+    return ended
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
 async def test_service_runs_one_agent_and_records_its_answer_and_calls(
@@ -195,7 +206,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             next_model = ScriptedModel([answer("All done.", usage(200, 30))], identity=IDENTITY)
             install_model_providers(monkeypatch, {"default": next_model})
             await resumed.start()
-            ended = await wait_ended(store.api_runs, row)
+            ended = await wait_settled(resumed, row)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
             assert monitor._wake.is_set()
@@ -970,7 +981,7 @@ async def test_run_finishing_after_approval_recounts_both_legs(tmp_path: Path, m
             await monitor._scan(requested=False)
             assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
             assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
-            ended = await wait_ended(service.store, row)
+            ended = await wait_settled(service, row)
             assert ended.state == "completed", ended.error
             assert ended.cost_usd == pytest.approx(0.50)
             assert monitor._spend_usd(PERSON) == pytest.approx(0.375)
