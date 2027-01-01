@@ -624,6 +624,7 @@ _CUSTOM_ENDPOINT = "https://extraction.example.test/v1"
 _OTHER_ENDPOINT = "https://other.example.test/v1"
 _CEREBRAS_ENDPOINT = f"{CEREBRAS_HOST_DEFAULT}/v1"
 _GROQ_ENDPOINT = f"{GROQ_HOST_DEFAULT}/openai/v1"
+_APP_ATTRIBUTION = {"site_url": "https://app.example.test", "app_name": "Memory extraction test"}
 
 
 @pytest.mark.parametrize(
@@ -656,7 +657,7 @@ _GROQ_ENDPOINT = f"{GROQ_HOST_DEFAULT}/openai/v1"
         (
             "openrouter",
             {"OPENROUTER_API_KEY": "exported"},
-            {"openai_base_url": _OTHER_ENDPOINT, "store": True},
+            {"openai_base_url": _OTHER_ENDPOINT, "store": True, **_APP_ATTRIBUTION},
             OPENROUTER_BASE_URL_DEFAULT,
             "exported",
             "max_tokens",
@@ -664,7 +665,12 @@ _GROQ_ENDPOINT = f"{GROQ_HOST_DEFAULT}/openai/v1"
         (
             "openrouter",
             {"OPENROUTER_API_KEY": "exported"},
-            {"openai_base_url": _OTHER_ENDPOINT, "openrouter_base_url": _CUSTOM_ENDPOINT},
+            {
+                "model": "anthropic/claude-sonnet-4-6",
+                "openai_base_url": _OTHER_ENDPOINT,
+                "openrouter_base_url": _CUSTOM_ENDPOINT,
+                "site_url": _APP_ATTRIBUTION["site_url"],
+            },
             _CUSTOM_ENDPOINT,
             "exported",
             "max_tokens",
@@ -672,7 +678,13 @@ _GROQ_ENDPOINT = f"{GROQ_HOST_DEFAULT}/openai/v1"
         (
             "openrouter",
             {},
-            {"openai_base_url": _CUSTOM_ENDPOINT, "openrouter_base_url": _OTHER_ENDPOINT, "store": False},
+            {
+                "model": "anthropic/claude-sonnet-4-6",
+                "openai_base_url": _CUSTOM_ENDPOINT,
+                "openrouter_base_url": _OTHER_ENDPOINT,
+                "store": False,
+                **_APP_ATTRIBUTION,
+            },
             _CUSTOM_ENDPOINT,
             "inline",
             "max_tokens",
@@ -728,14 +740,30 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
         wire.client,
         provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
     ):
-        extracted = await complete_prompt_with_failed_usage(model, "A saved fact", schema=_ExtractedFacts)
+        extracted = await complete_prompt_with_failed_usage(
+            model,
+            "A saved fact",
+            system_prompt="Extract memories as JSON.",
+            schema=_ExtractedFacts,
+            repair_json=False,
+        )
     assert extracted.content == _ExtractedFacts.model_validate({"memory": [{"text": "A saved fact"}]})
     assert extracted.usage.metrics.tokens.total_tokens == 49
     [request] = wire.requests
     assert str(request.url) == f"{endpoint}/chat/completions"
     assert request.headers["Authorization"] == f"Bearer {key}"
+    if provider == "openrouter" and exported and settings.get("app_name"):
+        assert request.headers["HTTP-Referer"] == _APP_ATTRIBUTION["site_url"]
+        assert request.headers["X-Title"] == _APP_ATTRIBUTION["app_name"]
+    else:
+        assert "HTTP-Referer" not in request.headers
+        assert "X-Title" not in request.headers
     body = wire.body()
     assert body["response_format"] == {"type": "json_object"}
+    assert body["messages"] == [
+        {"role": "system", "content": "Extract memories as JSON."},
+        {"role": "user", "content": "A saved fact"},
+    ]
     if endpoint in {_CEREBRAS_ENDPOINT, _GROQ_ENDPOINT}:
         assert "stream_options" not in body
     else:
@@ -1046,6 +1074,7 @@ async def test_default_ollama_extraction_sends_facts_schema_and_closes_its_clien
     item_schema = wire.body()["format"]["$defs"]["_ExtractedFact"]
     assert set(item_schema["properties"]) == set(item)
     assert item_schema["required"] == ["text"]
+    assert "pattern" not in item_schema["properties"]["text"]
     assert wire.body()["model"] == MEMORY_OLLAMA_LLM
     assert wire.body()["options"] == {"temperature": 0.1, "top_p": 1, "num_predict": 2000}
     [opened] = clients

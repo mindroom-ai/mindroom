@@ -388,6 +388,7 @@ async def test_chat_extraction_sends_the_mem0_system_prompt(config: Config, monk
         pytest.param('plan it</think>{"memory":[]} {"memory":[]}', "stop", None, id="thinking-mixed-objects"),
         pytest.param('{"memory":[{"text":"A fact"}],"error":"incomplete"}', "stop", None, id="extra-field"),
         pytest.param('{"memory":[{"text":"   "}]}', "stop", None, id="blank-text"),
+        pytest.param('{"memory":[{"text":"  A fact  "}]}', "stop", "  A fact  ", id="preserve-whitespace"),
         pytest.param('{"memory":"incomplete"} {"memory":[{"text":"A fact"}]}', "stop", None, id="mixed-objects"),
         pytest.param('Here are the facts:\n```json\n{"memory":[{"text":"A fact"}]}\n```', "stop", None, id="prose"),
         pytest.param('```\n{"memory":[]}\n```\n```\n{"memory":[]}\n```', "stop", None, id="multiple-fences"),

@@ -189,15 +189,19 @@ def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelCon
         raise ValueError(msg)
     assert llm is not None
     binding = resolve_memory_llm_binding(llm, runtime_paths)
-    model = settings.get("model") or ("claude-sonnet-4-6" if provider == "anthropic" else "gpt-5-mini")
     anthropic = provider == "anthropic"
-    wire = (
-        {"cache_system_prompt": False, "max_tokens": settings.get("max_tokens", 2000)}
-        if anthropic
-        else _chat_extraction_parameters(model, settings)
-    )
-    if not anthropic and (store := settings.get("store")) is not None and not _exported_openrouter_key(runtime_paths):
-        wire["store"] = store
+    model = settings.get("model") or ("claude-sonnet-4-6" if anthropic else "gpt-5-mini")
+    if anthropic:
+        wire = {"cache_system_prompt": False, "max_tokens": settings.get("max_tokens", 2000)}
+    else:
+        wire = _chat_extraction_parameters(model, settings)
+        if provider == "openrouter":
+            wire["cache_system_prompt"] = False
+        if _exported_openrouter_key(runtime_paths):
+            if (site_url := settings.get("site_url")) and (app_name := settings.get("app_name")):
+                wire["extra_headers"] = {"HTTP-Referer": site_url, "X-Title": app_name}
+        elif (store := settings.get("store")) is not None:
+            wire["store"] = store
     return ModelConfig(
         provider=provider,
         id=model,
