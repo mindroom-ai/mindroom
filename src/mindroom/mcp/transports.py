@@ -226,7 +226,8 @@ def _unbounded_sse_events() -> Iterator[None]:
             **kwargs: Any,  # noqa: ANN401 - Forward the SDK's keyword arguments without narrowing them.
         ) -> AsyncIterator[httpx2.EventSource]:
             if _UNBOUNDED_SSE_EVENTS.get():
-                kwargs.setdefault("max_event_size", None)
+                # The SDK passes its default cap explicitly.
+                kwargs["max_event_size"] = None
             async with original(client, url, **kwargs) as source:
                 yield source
 
