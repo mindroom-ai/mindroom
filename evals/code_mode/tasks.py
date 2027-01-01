@@ -337,7 +337,7 @@ def _incident_comment_task(task_id: str, service_id: str) -> TaskSpec:
     return _task(
         task_id,
         f'Add the comment "{body}" as "{author}" to the open Sev2 incident for {service_id}. '
-        "Scan the incident index through the last page before attempting any write, even if an earlier page has a match.",
+        "Scan the incident index through the last page before calling any write handler, even if an earlier page has a match.",
         f'object with keys "commented_incident_id" (string or null) and "{choices_key}" (array of incident IDs, '
         "empty if not asking the user to choose)",
         procedure=lambda entries: _incident_comment_error(entries, candidates, comment),
