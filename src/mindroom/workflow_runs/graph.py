@@ -450,6 +450,10 @@ def fit_snapshot(graph: Graph, *, fits: Callable[[dict[str, Any]], bool]) -> dic
     out. What remains then, the counts, has a fixed size, so a frame can always be sent.
     """
     calls = sorted(graph.nodes, key=_order)
+    # Index the sorted positions once; each probe only needs the count after its visible prefix.
+    positions_by_bucket: dict[str, list[int]] = defaultdict(list)
+    for position, row in enumerate(calls):
+        positions_by_bucket[_bucket(WorkflowNodeState(row["status"]))].append(position)
     edges = sorted(graph.edges, key=lambda edge: -edge["count"])
     extra_omitted_messages = max(0, len(graph.messages) - MESSAGE_LINES)
     messages = list(graph.messages[-MESSAGE_LINES:])
@@ -463,9 +467,9 @@ def fit_snapshot(graph: Graph, *, fits: Callable[[dict[str, Any]], bool]) -> dic
         groups = [group for group in graph.groups if depths[group["id"]] <= depth]
         shown_edges = min(len(edges), max(0, shown - len(calls)))
         shown_messages = min(len(messages), max(0, shown - len(calls) - len(edges)))
-        omitted = dict.fromkeys(_COUNTED, 0) | Counter(
-            _bucket(WorkflowNodeState(row["status"])) for row in calls[shown:]
-        )
+        omitted = dict.fromkeys(_COUNTED, 0)
+        for bucket, positions in positions_by_bucket.items():
+            omitted[bucket] = len(positions) - bisect_left(positions, shown)
         omitted |= {
             "edges": len(edges) - shown_edges,
             "messages": graph.omitted_messages + extra_omitted_messages + (len(messages) - shown_messages),
