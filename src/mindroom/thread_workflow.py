@@ -252,7 +252,7 @@ async def _configured_triggers(
         room_id,
         runtime_paths,
         int(time.time() * 1000),
-        reactive_enabled=config.triggers.reactive_enabled,
+        reactive_enabled=config.triggers.is_reactive_active,
         external_enabled=config.triggers.enabled,
     )
     counts: defaultdict[str, Counter[str]] = defaultdict(Counter)

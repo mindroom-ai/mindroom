@@ -255,7 +255,7 @@ async def test_resolve_reports_only_room_safe_configured_automations(tmp_path: P
     persist_schedule_writer(context.runtime_paths)
     _store_resolution_watches(context, corrupt_reactive=scenario == "reactive_corrupt")
     if scenario == "triggers_off":
-        context.config.triggers.enabled = context.config.triggers.reactive_enabled = False
+        context.config.triggers.enabled = False
     context.client.room_get_state = AsyncMock(
         return_value=RoomGetStateError("read failed")
         if scenario == "schedule_unreadable"
