@@ -30,7 +30,6 @@ from mindroom.dispatch_handoff import (
     prepare_media_ingress,
     room_level_context_event,
 )
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -367,7 +366,6 @@ class TurnIngress:
         is_command = command_for(facts, command_text) is not None
         if (
             not is_command
-            and turn_dispatch_recovery_active()
             and command_input(command_text, facts.mention_names).startswith("/")
             and await self.deps.turn_policy.has_command_claim(room.room_id, prepared_event.event_id)
         ):
@@ -730,7 +728,6 @@ class TurnIngress:
             text_debounce_seconds=text_debounce_seconds,
             event=replace(
                 event,
-                turn_dispatch_recovery=turn_dispatch_recovery_active(),
                 for_another_participant=self._mentions_another_participant(room, event.source, facts),
             ),
             room=room,

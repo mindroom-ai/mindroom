@@ -206,16 +206,6 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.dispatch_recovery_context"
-depends_on = []
-visibility = [
-    "mindroom.journal_dispatch",
-    "mindroom.turns.ingress",
-    "mindroom.voice.ingress",
-    "mindroom.coalescing.gate",
-]
-
-[[modules]]
 path = "mindroom.agent_cli.approval"
 depends_on = ["mindroom.llm"]
 visibility = [
@@ -834,7 +824,6 @@ depends_on = [
     "mindroom.router.route_event",
     "mindroom.matrix_content_keys",
     "mindroom.dispatch_callback_outcome",
-    "mindroom.dispatch_recovery_context",
     "mindroom.event_journal",
     "mindroom.matrix.journal_ingress",
     "mindroom.matrix.media",
@@ -12352,7 +12341,6 @@ depends_on = [
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
     "mindroom.constants",
-    "mindroom.dispatch_recovery_context",
     "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
@@ -12537,7 +12525,6 @@ depends_on = [
     "mindroom.matrix.guarded_rooms",
     "mindroom.constants",
     "mindroom.dispatch_callback_outcome",
-    "mindroom.dispatch_recovery_context",
     "mindroom.matrix.provenance",
     "mindroom.approval.wait_notice",
     "mindroom.coalescing.batch",
@@ -12559,7 +12546,6 @@ depends_on = [
     "mindroom.coalescing.policy",
     "mindroom.commands.parsing",
     "mindroom.dispatch_callback_outcome",
-    "mindroom.dispatch_recovery_context",
     "mindroom.event_journal",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.client_visible_messages",

@@ -36,7 +36,6 @@ from mindroom.commands.parsing import CommandType
 from mindroom.config.main import Config
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active, turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -3273,12 +3272,13 @@ async def test_voice_readiness_delay_combines_backlog_in_receipt_order() -> None
     assert batches == []
 
     voice_ready.set()
-    await _wait_for(
-        lambda: (
-            [list(batch.handled_turn.source_event_ids) for batch in batches]
-            == [["$voice:localhost", "$typed:localhost"]]
-        ),
-    )
+    await gate.drain_all()
+
+    [batch] = batches
+    assert batch.handled_turn.source_event_ids == ("$voice:localhost", "$typed:localhost")
+    assert "voice transcript" in batch.event.body
+    assert "typed follow-up" in batch.event.body
+    assert voice_slot.settled.is_set()
 
 
 @pytest.mark.asyncio
@@ -3743,38 +3743,6 @@ async def test_none_resolving_lane_slot_settles_without_residue() -> None:
     assert [list(batch.handled_turn.source_event_ids) for batch in batches] == [["$later:localhost"]]
     assert none_slot.settled.is_set()
     assert _coalescing_gate_is_idle(gate)
-
-
-@pytest.mark.asyncio
-async def test_recovery_context_survives_existing_lane_and_gate_workers() -> None:
-    """Durable recovery intent must reach dispatch workers created outside its context."""
-    observed_recovery: list[bool] = []
-
-    async def dispatch_batch(_batch: PreparedTurn) -> None:
-        observed_recovery.append(turn_dispatch_recovery_active())
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.0,
-        is_shutting_down=lambda: False,
-    )
-    key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
-    slot = gate.enter_lane(ReceiptLaneKey(room_id=key.room_id, sender_id=key.owner.requester_user_id))
-    await asyncio.sleep(0)
-
-    with turn_dispatch_recovery_scope(active=True):
-        pending = _pending(_text_event("$recovered:localhost", "retry", 1_000_000))
-        pending.event = replace(pending.event, turn_dispatch_recovery=turn_dispatch_recovery_active())
-        gate.submit_lane_slot(
-            slot,
-            key=key,
-            source_event_id=pending.event.event_id,
-            ready_result=ReadyPendingEvent(pending_event=pending),
-        )
-
-    await gate.drain_all()
-
-    assert observed_recovery == [True]
 
 
 @pytest.mark.asyncio

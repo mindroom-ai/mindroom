@@ -317,7 +317,6 @@ def make_pending_event(
     payload_trusted: bool = False,
     requester_user_id: str | None = None,
     discovery_event_id: str | None = None,
-    turn_dispatch_recovery: bool = False,
     enqueue_time: float | None = None,
     notice: QueuedHumanNoticeReservation | None = None,
     facts: IngressFacts | None = None,
@@ -346,7 +345,6 @@ def make_pending_event(
         prepared,
         active_follow_up=active_follow_up or prepared.active_follow_up,
         payload_trusted=payload_trusted or prepared.payload_trusted,
-        turn_dispatch_recovery=turn_dispatch_recovery or prepared.turn_dispatch_recovery,
     )
     facts = facts or make_ingress_facts(
         prepared.sender,
