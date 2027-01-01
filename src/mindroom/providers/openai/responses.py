@@ -557,7 +557,7 @@ class ResponsesAdapter:
                 digest=digest,
                 omit_client_video=omit_client_video,
             )
-            if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
+            if route is not None:
                 replay = replace(replay, inline_file_ids={})
             return self._request_kwargs(request, replay, auth=auth), replay
 
@@ -604,9 +604,11 @@ class ResponsesAdapter:
                 return
         failure.rejected_media = rejected_media(
             error,
+            failure,
             kwargs,
             replay.sent_messages,
             chat=False,
+            inline_file_ids=replay.inline_file_ids or {},
             provider=self.identity.provider,
             endpoint=self.identity.endpoint,
             typed_content=not self.settings.has_body_overrides(("input",)),

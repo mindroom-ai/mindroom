@@ -292,10 +292,10 @@ class ChatAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         request: ModelRequest,
-        inline_file_ids: Mapping[int, str] | None,
+        inline_file_ids: Mapping[int, str],
         dispatched: str | None,
     ) -> None:
-        if inline_file_ids is not None and attribute_openrouter_file_rejection(
+        if is_openrouter_endpoint(self.wire.route, self.wire.endpoint) and attribute_openrouter_file_rejection(
             failure,
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             inline_file_ids,
@@ -306,9 +306,11 @@ class ChatAdapter:
         if self.wire.route != "openrouter":
             failure.rejected_media = rejected_media(
                 error,
+                failure,
                 kwargs,
                 request.messages,
                 chat=True,
+                inline_file_ids=inline_file_ids,
                 provider=self.identity.provider,
                 endpoint=self.identity.endpoint,
                 typed_content=not self.settings.has_body_overrides(("messages",)),
@@ -321,7 +323,7 @@ class ChatAdapter:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
         openrouter = is_openrouter_endpoint(self.wire.route, self.wire.endpoint)
-        inline_file_ids: dict[int, str] | None = {} if openrouter else None
+        inline_file_ids: dict[int, str] = {}
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True, inline_file_ids=inline_file_ids),
@@ -335,7 +337,7 @@ class ChatAdapter:
         reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
-        track_route = bool(inline_file_ids) and request.rejected_inline_files is not None
+        track_route = openrouter and bool(inline_file_ids) and request.rejected_inline_files is not None
         static = self.cache_route_key if dynamic or track_route or request.stamp_inline_retry_route else None
         dispatched = self._cache_route_key(dynamic) if dynamic else static
         cache_routing = (
