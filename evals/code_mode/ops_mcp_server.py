@@ -643,7 +643,7 @@ def send_ops_notification(
 
 
 def compute_ground_truth() -> dict[str, tuple[JSONObject, JSONObject]]:
-    """Compute each task's JSON answer and the exact state deltas it requires from the fixture."""
+    """Compute fixture answers and state deltas, excluding per-service incident comment tasks."""
 
     def pick(row: JSONObject, *keys: str) -> JSONObject:
         return {k: row[k] for k in keys}

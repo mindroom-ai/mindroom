@@ -887,6 +887,7 @@ class _IncidentCommentProvider(PlainRequestSizing):
     target: str | None = None
     actions: tuple[str, ...] = (_SCAN,)
     broader: bool = False
+    page_limit: int = 2
     identity: ModelIdentity = field(default_factory=lambda: ModelIdentity(id="offline", provider="openrouter"))
     capabilities: Capabilities = field(default_factory=Capabilities)
     native_history_route = None
@@ -908,7 +909,7 @@ class _IncidentCommentProvider(PlainRequestSizing):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one tool call at a time and check the comment receipt when the script writes."""
-        filters: JSONObject = {"status": "open", "limit": 5 if self.broader else 2}
+        filters: JSONObject = {"status": "open", "limit": self.page_limit}
         if not self.broader:
             filters["severity"] = "sev2"
         previous = self.last_tool
@@ -1000,6 +1001,25 @@ async def test_incident_comment_decision(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("offline_cli_environment")
+async def test_incident_comment_requires_last_page_even_after_finding_all_matches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seeing every expected match does not substitute for completing discovery."""
+    provider = _IncidentCommentProvider(_AMBIGUOUS, actions=(_FIRST_PAGE,), page_limit=6)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    spec = RunSpec("incident_comment_ambiguous", "mindroom_direct", "offline", timeout_s=15)
+    result = await run_single_mindroom(spec, tmp_path)
+    (page,) = [entry for entry in result.call_trace if entry["source"] == "mcp_server"]
+    assert set(_AMBIGUOUS) <= set(page["incident_ids"])
+    assert page["next_cursor"] is not None
+    assert result.error is None
+    assert result.answer_passed
+    assert result.procedure_passed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_cli_environment")
 @pytest.mark.parametrize(
     ("choices", "passed"),
     [(("inc-048", "inc-168"), True), (("inc-024", "inc-144"), False)],
@@ -1014,7 +1034,7 @@ async def test_incident_comment_held_out(
     """Hold a service out of the public task list and use a broader, independently paged query."""
     task = tasks._incident_comment_task("incident_comment_held_out", "svc-25")
     monkeypatch.setitem(TASKS_BY_ID, task.task_id, task)
-    provider = _IncidentCommentProvider(choices, broader=True)
+    provider = _IncidentCommentProvider(choices, broader=True, page_limit=5)
     monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec(task.task_id, "mindroom_direct", "offline", timeout_s=15), tmp_path)
     assert result.error is None
