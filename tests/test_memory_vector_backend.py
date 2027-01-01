@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,6 +15,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import _MemoryLLMConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.errors import EmbedderRequestError
@@ -31,6 +33,8 @@ from mindroom.memory.functions import (
     update_agent_memory,
 )
 from mindroom.memory.shared import MemoryNotFoundError
+from mindroom.providers import registry as provider_registry
+from mindroom.providers.openai import build as openai_build
 from mindroom.redaction import REDACTED
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -40,6 +44,8 @@ from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.history_helpers import _completed_run
 from tests.memory_test_support import TestMemoryEmbedder, offline_vector_memory
+from tests.providers.family_support import chat_chunk
+from tests.providers.golden_support import Wire, sse_response
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 from tests.support.turn_mocks import make_visible_message
 
@@ -267,6 +273,48 @@ async def test_extraction_usage_is_once_even_after_paid_work_cannot_be_stored(
     assert (row.model_provider, row.model, row.totals.total_tokens) == ("OpenAI", "gpt-6-luna", 70)
     assert row.entity == ("one" if owner_kind in {"tool", "turn"} else SYSTEM_USAGE_ENTITY)
     assert len(await _agent_facts(config)) == int(not fails and owner_kind != "team")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"facts":["A fact"],"error":"incomplete"}',
+        '{"facts":"incomplete"} {"facts":["A fact"]}',
+    ],
+    ids=["extra-field", "mixed-objects"],
+)
+async def test_malformed_chat_extraction_records_usage_but_writes_no_context(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+) -> None:
+    """Use JSON object mode on the wire, without repairing an invalid answer into facts or a recent window."""
+    paths = runtime_paths_for(config)
+    config.memory.llm = _MemoryLLMConfig(provider="openai", config={"api_key": "test-key", "model": "gpt-6-luna"})
+    wire = Wire(
+        sse_response(
+            [chat_chunk({"content": content}), chat_chunk({}, finish_reason="stop"), chat_chunk(None), "[DONE]"],
+        ),
+    )
+    build = openai_build.build_provider
+    monkeypatch.setattr(
+        provider_registry,
+        "build_openai_provider",
+        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
+    )
+    embedder = TestMemoryEmbedder()
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_args, **_kwargs: embedder)
+    async with wire.client:
+        with pytest.raises(ValueError, match="invalid or incomplete facts"):
+            await add_agent_memory("Remember a private fact", "one", config, paths)
+    assert wire.body()["response_format"] == {"type": "json_object"}
+    assert not list(paths.storage_root.rglob("facts.sqlite3"))
+    assert [purpose for purpose, _ in embedder.calls] == ["query"]
+    rows = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).request_breakdown
+    assert rows is not None
+    [row] = [row for row in rows if row.kind == "memory_extraction"]
+    assert row.totals.total_tokens == 49
 
 
 @pytest.mark.asyncio

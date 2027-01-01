@@ -7964,6 +7964,7 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
+    "mindroom.constants",
     "mindroom.embeddings.health_state",
     "mindroom.credentials.sync",
     "mindroom.embeddings.factory",

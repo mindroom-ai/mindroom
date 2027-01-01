@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.models import ModelConfig
+from mindroom.constants import env_key_for_provider
 from mindroom.credentials.sync import get_ollama_host, get_openai_base_url
 from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MEM0_COLLECTION_PREFIX",
+    "LegacyMemoryLLMBindingError",
+    "check_legacy_memory_llm_binding",
     "memory_model_config",
     "open_memory_embedder",
     "vector_collection_name",
@@ -60,8 +63,27 @@ def _memory_ollama_host(config: Config, runtime_paths: RuntimePaths) -> str:
     )
 
 
+class LegacyMemoryLLMBindingError(ValueError):
+    """An implicit legacy OpenRouter redirect needs an explicit extraction destination."""
+
+
+def check_legacy_memory_llm_binding(config: Config, runtime_paths: RuntimePaths) -> None:
+    """Refuse to reinterpret a released implicit OpenRouter binding as an OpenAI destination."""
+    llm = config.memory.llm
+    exported_key = env_key_for_provider("openrouter")
+    # The embedded SDK redirected on any nonempty process value, even with an explicit OpenAI key or endpoint.
+    if llm is not None and llm.provider == "openai" and exported_key and runtime_paths.process_env.get(exported_key):
+        msg = (
+            "An exported OpenRouter credential redirected this memory configuration in earlier releases. "
+            "Set memory.llm.provider: openrouter to keep using OpenRouter, or stop exporting the OpenRouter "
+            "credential to use OpenAI for memory extraction."
+        )
+        raise LegacyMemoryLLMBindingError(msg)
+
+
 def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelConfig:
     """Translate the documented memory settings to the existing provider settings."""
+    check_legacy_memory_llm_binding(config, runtime_paths)
     llm = config.memory.llm
     provider = llm.provider if llm is not None else "ollama"
     settings = llm.config if llm is not None else {}

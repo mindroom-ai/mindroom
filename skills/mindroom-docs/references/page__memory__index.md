@@ -233,8 +233,8 @@ memory:
       model: openai/gpt-6-luna
 ```
 
-The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise the provider's credential (for example `openrouter`, or a dashboard credential stored as `OPENROUTER_API_KEY`).
-When `OPENROUTER_API_KEY` is set in the process environment, the `openai` and `openrouter` memory LLMs send that key to OpenRouter, overriding `memory.llm.config.api_key`.
+The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise uses the configured provider’s shared credential.
+Select `memory.llm.provider: openrouter` for OpenRouter; an exported OpenRouter credential no longer redirects an `openai` memory LLM.
 
 ## Backend: `file`
 

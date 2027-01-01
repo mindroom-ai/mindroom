@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import ollama
@@ -13,13 +15,15 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig, RouterConfig
 from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
 from mindroom.config.resolution import memory_plugin_selectors, memory_search
-from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
+from mindroom.constants import RuntimePaths, env_key_for_provider, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
 from mindroom.embeddings import ollama_embedder
@@ -34,12 +38,16 @@ from mindroom.path_globs import matches_root_glob
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.ollama import adapter as ollama_adapter
 from mindroom.providers.openai import build as openai_build
+from mindroom.providers.openai.chat import ChatAdapter
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.providers.family_support import chat_chunk
 from tests.providers.golden_support import Wire, ndjson_response, sse_response
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder
+    from mindroom.llm.provider import ModelRequest
+    from mindroom.llm.usage import HelperUsage
 
 _SAVED_OLLAMA = "http://saved-ollama:11434"
 _DOTENV_URL = "http://dotenv.local/v1"
@@ -669,6 +677,77 @@ async def test_extraction_chat_wire_preserves_endpoint_auth_and_parameters(
         assert not {"temperature", "top_p", "max_tokens", "max_completion_tokens"} & body.keys()
         if reasoning is True:
             assert body["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_extraction_policy_revoked_while_chat_prepares_never_reaches_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reload after stream admission still refuses the extraction at the actual send boundary."""
+    paths = _runtime_paths(tmp_path, {})
+    llm = _MemoryLLMConfig(provider="openai", config={"api_key": "test-key", "model": "gpt-6-luna"})
+    config = Config(memory=MemoryConfig(llm=llm))
+    live = config
+    wire = Wire(sse_response(["[DONE]"]))
+    build = openai_build.build_provider
+    monkeypatch.setattr(
+        provider_registry,
+        "build_openai_provider",
+        lambda cfg, runtime: build(cfg, replace(runtime, http_client=wire.client)),
+    )
+    prepare = ChatAdapter._request_kwargs
+    preparing, release = threading.Event(), threading.Event()
+
+    def pause(
+        adapter: ChatAdapter,
+        request: ModelRequest,
+        *,
+        for_dispatch: bool = False,
+        inline_file_ids: dict[int, str] | None = None,
+    ) -> dict[str, Any]:
+        preparing.set()
+        assert release.wait(5)
+        return prepare(adapter, request, for_dispatch=for_dispatch, inline_file_ids=inline_file_ids)
+
+    monkeypatch.setattr(ChatAdapter, "_request_kwargs", pause)
+    failed: list[HelperUsage] = []
+    async with (
+        wire.client,
+        provider_registry.open_extraction_provider(memory_model_config(config, paths), config, paths) as model,
+    ):
+        with live_config_context(lambda: live):
+            result = asyncio.create_task(
+                complete_prompt_with_failed_usage(
+                    model,
+                    "A fact",
+                    schema=_ExtractedFacts,
+                    on_failed_usage=failed.append,
+                ),
+            )
+        try:
+            assert await asyncio.to_thread(preparing.wait, 5)
+            live = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+        finally:
+            release.set()
+        with pytest.raises(AIPolicyError, match=r"memory\.llm"):
+            await result
+    assert not wire.requests
+    assert not failed
+
+
+def test_upgraded_openai_memory_binding_requires_explicit_openrouter(tmp_path: Path) -> None:
+    """Exporting both keys must not silently redirect legacy extraction input to OpenAI."""
+    openai_key, openrouter_key = env_key_for_provider("openai"), env_key_for_provider("openrouter")
+    assert openai_key is not None
+    assert openrouter_key is not None
+    paths = _runtime_paths(tmp_path, {openai_key: "test-openai", openrouter_key: "test-openrouter"})
+    config = Config(memory={"backend": "mem0", "llm": {"provider": "openai", "config": {"model": "legacy-model"}}})
+
+    with pytest.raises(ValueError, match=r"memory\.llm\.provider: openrouter"):
+        memory_model_config(config, paths)
+    config.memory.llm = _MemoryLLMConfig(provider="openrouter", config={"model": "legacy-model"})
+    assert memory_model_config(config, paths).provider == "openrouter"
 
 
 def test_extraction_defaults_and_ollama_endpoint_precedence(tmp_path: Path) -> None:

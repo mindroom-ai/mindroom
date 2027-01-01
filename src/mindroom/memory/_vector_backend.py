@@ -25,7 +25,7 @@ from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.workspaces import confined_directory_path
 
 from ._policy import team_memory_root, team_user_id, team_user_ids
-from .config import memory_model_config, open_memory_embedder, vector_collection_name
+from .config import LegacyMemoryLLMBindingError, memory_model_config, open_memory_embedder, vector_collection_name
 from .contracts import MemoryAddResult, MemoryCapabilities
 from .shared import MemoryEntrypointContext, MemoryNotFoundError, MemorySearchOutcome
 from .vector_store import VectorStore, encode_vector, ensure_vector_dependencies, vector_memory_path
@@ -145,6 +145,7 @@ async def _extract(
     from mindroom.providers.registry import open_extraction_provider  # noqa: PLC0415 - only writes need a model
 
     require_memory_llm_allowed(ctx.config, live=live_runtime_config())
+    model_config = memory_model_config(ctx.config, ctx.runtime_paths)
     # Match the released lookup format without spending embedding tokens on speaker labels or JSON syntax.
     lookup = "".join(f"{message['role']}: {message['content']}\n" for message in messages)
     health = capture_embedder_health_recorder(ctx.config)
@@ -162,17 +163,14 @@ async def _extract(
             ensure_ascii=False,
         )
         _check_cancellation()
-        async with open_extraction_provider(
-            memory_model_config(ctx.config, ctx.runtime_paths),
-            ctx.config,
-            ctx.runtime_paths,
-        ) as model:
+        async with open_extraction_provider(model_config, ctx.config, ctx.runtime_paths) as model:
             result = await complete_prompt_with_failed_usage(
                 model,
                 prompt,
                 instructions=(_EXTRACTION_INSTRUCTIONS,),
                 schema=_ExtractedFacts,
                 on_failed_usage=usage.append,
+                repair_json=False,
             )
             usage.append(result.usage)
         if not isinstance(result.content, _ExtractedFacts) or result.stop_reason not in {"end", "tool_use"}:
@@ -325,6 +323,8 @@ class VectorMemoryBackend:
             await _extract(ctx, store, messages, metadata, owner)
         except AIPolicyError:
             return
+        except LegacyMemoryLLMBindingError as exc:
+            logger.warning("Memory extraction configuration needs updating", detail=str(exc), agent=ctx.agent_name)
         except Exception as exc:
             logger.warning("Failed to add memory", error_type=type(exc).__name__, agent=ctx.agent_name)
 

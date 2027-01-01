@@ -1610,6 +1610,24 @@ def test_memory_llm_openrouter_checks_key_from_the_shared_resolver(
     assert line in " ".join(capsys.readouterr().out.split())
 
 
+def test_doctor_reports_legacy_openrouter_binding_without_probing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Doctor and extraction agree that an implicit legacy redirect needs an explicit provider."""
+    openai_key, openrouter_key = env_key_for_provider("openai"), env_key_for_provider("openrouter")
+    assert openai_key is not None
+    assert openrouter_key is not None
+    paths = _runtime_with_env(tmp_path, {}, {openai_key: "test-openai", openrouter_key: "test-openrouter"})
+    sent = _record_key_checks(monkeypatch)
+    config = Config(memory={"backend": "mem0", "llm": {"provider": "openai"}})
+
+    assert _check_memory_llm(config, paths) == (0, 1, 0)
+    assert "memory.llm.provider: openrouter" in " ".join(capsys.readouterr().out.split())
+    assert not sent
+
+
 def test_doctor_names_a_rejected_key_by_where_it_came_from(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1770,7 +1788,7 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
         (
             "openai",
             {"model": "m", "api_key": "sk-mem"},
-            {"OPENROUTER_API_KEY": "or-key"},
+            {},
             ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-mem"}),
         ),
         (

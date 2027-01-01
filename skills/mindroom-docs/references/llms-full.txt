@@ -4529,8 +4529,8 @@ memory:
       model: openai/gpt-6-luna
 ```
 
-The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise the provider's credential (for example `openrouter`, or a dashboard credential stored as `OPENROUTER_API_KEY`).
-When `OPENROUTER_API_KEY` is set in the process environment, the `openai` and `openrouter` memory LLMs send that key to OpenRouter, overriding `memory.llm.config.api_key`.
+The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise uses the configured provider’s shared credential.
+Select `memory.llm.provider: openrouter` for OpenRouter; an exported OpenRouter credential no longer redirects an `openai` memory LLM.
 
 ## Backend: `file`
 
@@ -32585,6 +32585,11 @@ Install `mindroom[chromadb]` before upgrading a volume with legacy memory if aut
 If a legacy source cannot be read, repair or restore the source and restart; MindRoom does not run with a partially imported store.
 The old Chroma files are retained for recovery but are not updated, so an older release cannot see later edits, additions, or deletions.
 The standalone `mem0` toolkit is unchanged.
+
+If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
+Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI.
+Set `memory.llm.provider: openrouter` and review the model, endpoint, and credential to keep the same destination, or stop exporting the OpenRouter credential if you intend to use OpenAI for extraction.
+`mindroom doctor` reports this configuration before probing the memory LLM.
 
 ## Upgrading to shared team memory
 

@@ -225,6 +225,15 @@ async def open_extraction_provider(
     def check_policy() -> None:
         require_memory_llm_allowed(config, live=live_runtime_config())
 
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, Any]) -> None:
+            await request.on_send(body)
+            # Adapters can await body preparation and client acquisition after stream admission.
+            check_policy()
+
+        check_policy()
+        return inner.stream(replace(request, on_send=on_send))
+
     check_policy()
     resolved = resolve_api_key_reference(model, runtime_paths)
     if variable := api_key_env_reference(resolved):
@@ -247,7 +256,7 @@ async def open_extraction_provider(
             )
             yield WrappedProvider(
                 WrappedProvider(adapter, partial(logged_stream, log=log)),
-                _policy_guard_stage(check_policy),
+                guard,
             )
         finally:
             if (close := getattr(adapter, "aclose", None)) is not None:

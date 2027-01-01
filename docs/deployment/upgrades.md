@@ -254,6 +254,11 @@ If a legacy source cannot be read, repair or restore the source and restart; Min
 The old Chroma files are retained for recovery but are not updated, so an older release cannot see later edits, additions, or deletions.
 The standalone `mem0` toolkit is unchanged.
 
+If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
+Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI.
+Set `memory.llm.provider: openrouter` and review the model, endpoint, and credential to keep the same destination, or stop exporting the OpenRouter credential if you intend to use OpenAI for extraction.
+`mindroom doctor` reports this configuration before probing the memory LLM.
+
 ## Upgrading to shared team memory
 
 Earlier releases kept a copy of each team's memory in every member's storage directory; the first start after this upgrade merges those copies into team memory under `team_memory/` before any agent comes online, and removes each copy it merged from its member; the exceptions below stay where they are.

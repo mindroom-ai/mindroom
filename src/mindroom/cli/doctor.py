@@ -871,9 +871,19 @@ def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tup
 
 def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: C901, PLR0911
     """Check memory LLM configuration. Returns (passed, failed, warnings)."""
+    from mindroom.memory.config import (  # noqa: PLC0415 - only check when vector memory is selected
+        LegacyMemoryLLMBindingError,
+        check_legacy_memory_llm_binding,
+    )
+
     llm = config.memory.llm
     if _probe_skipped(config, "memory", "memory.llm", llm.tags if llm else ()):
         return 0, 0, 0
+    try:
+        check_legacy_memory_llm_binding(config, runtime_paths)
+    except LegacyMemoryLLMBindingError as exc:
+        print_literal("[red]✗[/red] ", str(exc))
+        return 0, 1, 0
     if llm is None or llm.provider == "ollama":
         return _check_ollama_memory_llm(config, runtime_paths)
 
@@ -886,18 +896,15 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
     env_key = env_key_for_provider(llm.provider)
-    configured_key = llm.config.get("api_key")
-    if configured_key:
-        api_key, key_name = configured_key, "memory.llm.config.api_key"
-    elif env_key:
+    api_key = llm.config.get("api_key")
+    key_name = "memory.llm.config.api_key" if api_key else "API key"
+    if not api_key and env_key:
         require_binding = config.ai_policy is not None and route in PROVIDER_KEY_CHECKS
         if (require_binding and not llm.uses_shared_provider_key) or (
             shared := _shared_key(llm.provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
         ) is None:
             return _skip_unbound_shared_key(subject)
         api_key, key_name = shared
-    else:
-        api_key, key_name = None, "API key"
     if env_key and not api_key:
         print_literal("[yellow]![/yellow] ", f"{subject}: {env_key} not set")
         return 0, 0, 1
