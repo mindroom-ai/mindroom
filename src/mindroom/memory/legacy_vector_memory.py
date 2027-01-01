@@ -110,6 +110,15 @@ def _roots(runtime_paths: RuntimePaths) -> Iterator[tuple[Path, Callable[[object
         yield shared / name, partial(_owns_agent_scope, name)
     private = base / "agent_state" / "private_instances"
     for instance in _directories(base, private.relative_to(base)):
+        instance_root = private / instance
+        # Ownership is required for actual import sources, not unrelated private state such as session storage.
+        candidates = [
+            name
+            for name in _directories(base, instance_root.relative_to(base))
+            if AGENT_NAME_PATTERN.fullmatch(name) and legacy_chroma_store_exists(mem0_chroma_path(instance_root / name))
+        ]
+        if not candidates:
+            continue
         try:
             owner = load_private_instance_identity(base, base / "private_instances" / instance)
         except PrivateInstanceIdentityError as exc:
@@ -119,9 +128,9 @@ def _roots(runtime_paths: RuntimePaths) -> Iterator[tuple[Path, Callable[[object
         if owner is None:
             continue
         _, _, scope, _ = owner.worker_key.split(":", 3)
-        for name in _directories(base, (private / instance).relative_to(base)):
-            if AGENT_NAME_PATTERN.fullmatch(name) and (scope == "user" or name == owner.worker_key.rsplit(":", 1)[-1]):
-                yield private / instance / name, partial(_owns_agent_scope, name, private=True)
+        for name in candidates:
+            if scope == "user" or name == owner.worker_key.rsplit(":", 1)[-1]:
+                yield instance_root / name, partial(_owns_agent_scope, name, private=True)
     yield team_memory_root(runtime_paths), _owns_team_scope
 
 

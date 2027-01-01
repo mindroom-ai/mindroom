@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import subprocess
+import sys
 import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -19,6 +21,7 @@ from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryL
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.memory import vector_store
 from mindroom.memory.functions import (
     add_agent_memory,
@@ -28,6 +31,7 @@ from mindroom.memory.functions import (
     store_conversation_memory,
     update_agent_memory,
 )
+from mindroom.orchestration.storage_preparation import prepare_configured_storage
 from mindroom.providers.anthropic import messages as anthropic_adapter
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -364,6 +368,54 @@ async def test_search_racing_first_save_never_sees_partial_facts(
         commit.set()
         await saving
     assert await _search(config) == [("PR review", 1.0)]
+
+
+def test_team_collection_rejects_different_width_in_a_new_scope(tmp_path: Path) -> None:
+    """A changed embedder endpoint cannot poison recall across teams sharing one collection."""
+    path = vector_store.vector_memory_path(tmp_path)
+    first, second = "team_calculator+general", "team_general+helper"
+    original = vector_store.VectorStore(path, "active", (first,))
+    empty = vector_store.VectorStore(path, "active", (second,))
+    visible = vector_store.VectorStore(path, "active", (first, second))
+    vector = vector_store.encode_vector([1, 0])
+    wrong_width = vector_store.encode_vector([1, 0, 0])
+    original.add({"Original fact": vector}, {}, [])
+
+    assert empty.search(wrong_width, 5) == []  # A read may not inspect the other team's records.
+    with pytest.raises(EmbedderRequestError, match="dimensions do not match"):
+        empty.add({"Incompatible fact": wrong_width}, {}, [])
+
+    assert empty.list_all(5) == []
+    assert [row["memory"] for row in visible.search(vector, 5)] == ["Original fact"]
+
+
+@pytest.mark.asyncio
+async def test_first_recall_after_restart_rolls_back_a_hot_journal(
+    config: Config,
+    claude_reply: list[httpx.Response],
+) -> None:
+    """The converged boot skips the store, but first recall recovers the last committed facts."""
+    paths = runtime_paths_for(config)
+    await prepare_configured_storage(paths, config)
+    await _remember(config, claude_reply, ["PR review"])
+    root = resolve_agent_storage("general", config, paths, None).state_root
+    database = vector_store.vector_memory_path(root)
+    crash = """\
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA cache_size = 1')
+db.execute('BEGIN IMMEDIATE')
+db.execute('UPDATE facts SET text = ?', ('uncommitted' * 20000,))
+os._exit(0)
+"""
+    await asyncio.to_thread(subprocess.run, [sys.executable, "-c", crash, str(database)], check=True, timeout=10)
+    journal = database.with_name(f"{database.name}-journal")
+    assert journal.is_file()
+    await prepare_configured_storage(paths, config)
+    assert journal.is_file()
+
+    assert await _search(config) == [("PR review", 1.0)]
+    assert not journal.exists()
 
 
 def _requester(requester_id: str) -> ToolExecutionIdentity:

@@ -34,6 +34,7 @@ from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import REDACTED
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system import dependencies
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
@@ -141,12 +142,15 @@ async def test_no_fact_still_retains_recent_context_and_malformed_reply_does_not
 
 
 @pytest.mark.asyncio
-async def test_completed_turn_extraction_receives_attributed_redacted_messages(config: Config) -> None:
-    """Give extraction the real Matrix senders without transmitting credential-like text."""
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+async def test_completed_turn_extraction_receives_attributed_redacted_messages(config: Config, provider: str) -> None:
+    """Use compact role lines for lookup and attributed, redacted data for extraction."""
     paths = runtime_paths_for(config)
+    config.memory.embedder.provider = provider
+    embedder = TestMemoryEmbedder()
     model = ScriptedModel([answer('{"facts":[] }')])
     previous = make_visible_message(sender="@first:test.local", body="password: sample-only-key", event_id="$prev")
-    async with offline_vector_memory(model):
+    async with offline_vector_memory(model, embedder=embedder):
         await store_conversation_memory(
             "My project ships Friday.",
             "one",
@@ -156,11 +160,41 @@ async def test_completed_turn_extraction_receives_attributed_redacted_messages(c
             [previous],
             "@second:test.local",
         )
+    # The OpenAI embedder keeps its existing newline-to-space normalization.
+    lookup = f"assistant: password: {REDACTED}\nuser: My project ships Friday.\n"
+    assert embedder.calls == [("query", [lookup.replace("\n", " ") if provider == "openai" else lookup])]
     prompt = json.loads(model.requests[-1].messages[-1].get_content_string())
     assert prompt["new_messages"] == [
         {"role": "assistant", "content": f"password: {REDACTED}", "speaker": "@first:test.local"},
         {"role": "user", "content": "My project ships Friday.", "speaker": "@second:test.local"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_missing_numpy_with_auto_install_disabled_degrades_without_model_requests(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A minimal install can still answer a reply when vector recall is unavailable."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"},
+    )
+    installed = dependencies.check_deps_installed
+    monkeypatch.setattr(dependencies, "check_deps_installed", lambda deps: deps != ["numpy"] and installed(deps))
+    embedder = TestMemoryEmbedder()
+    async with offline_vector_memory(embedder=embedder) as model:
+        outcome = await search_agent_memories("A question", "one", config, paths)
+        result = await MemoryTools("one", config, paths).memory(action="add", content="A fact")
+
+    assert outcome.results == []
+    assert outcome.degraded_reason == "vector memory requires NumPy; install the numpy extra"
+    assert result == f"Failed to store memory: {outcome.degraded_reason}"
+    assert not embedder.calls
+    assert not model.requests
+    assert not list(tmp_path.rglob("facts.sqlite3"))
 
 
 @pytest.mark.asyncio

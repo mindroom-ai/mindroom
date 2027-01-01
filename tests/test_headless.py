@@ -52,7 +52,7 @@ from tests.budget_helpers import COUNT_SCHEMA, priced_model
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary
 from tests.identity_helpers import persist_entity_accounts
-from tests.memory_test_support import offline_vector_memory
+from tests.memory_test_support import TestMemoryEmbedder, offline_vector_memory
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
 from tests.providers.family_support import FAMILIES, gemini_chunk
@@ -1268,6 +1268,63 @@ async def test_request_headers_follow_the_run(route: str, tmp_path: Path, monkey
     assert {(request.headers["x-static"], request.headers["x-extra"]) for request in wire.requests} == {
         ("kept", "kept"),
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+async def test_headless_gateway_headers_do_not_reach_memory_extraction(
+    provider: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool add sends the chat credential only to the chat gateway, not the separate extractor."""
+    config = _config(tools=["memory"])
+    config["models"]["default"] = _HEADER_ROUTES["chat"]
+    config["memory"] = {
+        "backend": "vector",
+        "llm": {
+            "provider": provider,
+            "config": {"api_key": "test-extraction", f"{provider}_base_url": "https://extraction.example"},
+        },
+    }
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        if request.url.host == "extraction.example":
+            route = "chat" if provider == "openai" else "anthropic"
+            return _wire_reply(route, '{"facts":["The launch is Friday."]}', 2)
+        if len(wire.requests) == 1:
+            return _wire_reply("chat", ("memory", {"action": "add", "content": "The launch is Friday."}), 1)
+        return _wire_reply("chat", "done", 3)
+
+    wire = Wire(respond)
+    monkeypatch.setattr(model_http_client, "_loop_client", lambda: wire.client)
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_a, **_kw: TestMemoryEmbedder())
+    async with wire.client:
+        result = await run_turn(
+            config,
+            agent="coder",
+            prompt="Remember the launch date.",
+            storage=tmp_path / "storage",
+            request_headers=lambda _: {"Authorization": "Bearer test-gateway", "X-Run": "headless"},
+        )
+
+    assert result.text == "done"
+    first, extraction, last = wire.requests
+    assert [request.url.host for request in (first, extraction, last)] == [
+        "gateway.example",
+        "extraction.example",
+        "gateway.example",
+    ]
+    for request in (first, last):
+        assert request.headers["Authorization"] == "Bearer test-gateway"
+        assert request.headers["X-Run"] == "headless"
+    assert "Memorized: The launch is Friday." in last.content.decode()
+    if provider == "openai":
+        assert extraction.headers["Authorization"] == "Bearer test-extraction"
+    else:
+        assert extraction.headers.get("Authorization") is None
+        assert extraction.headers["X-Api-Key"] == "test-extraction"
+    assert "X-Run" not in extraction.headers
 
 
 @pytest.mark.asyncio

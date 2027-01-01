@@ -80,6 +80,28 @@ async def test_startup_adopts_chroma_facts_with_null_documents_and_original_ids(
 
 
 @pytest.mark.asyncio
+async def test_import_rejects_a_width_conflict_with_another_scope(tmp_path: Path) -> None:
+    """The Chroma bridge cannot introduce a different vector width into an existing native collection."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    root = tmp_path / "team_memory"
+    path = vector_memory_path(root)
+    collection = _released_collection()
+    first = VectorStore(path, collection, ("team_one+two",))
+    second = VectorStore(path, collection, ("team_three+two",))
+    vector = encode_vector([2.0, -0.25])
+    first.add({"Native fact.": vector}, {}, [])
+    _seed(root, collection, "team_three+two", "incompatible", dimensions=3)
+
+    with pytest.raises(StorageFormatError, match="the source was retained"):
+        await prepare_configured_storage(paths, Config())
+
+    assert second.list_all(5) == []
+    assert [row["memory"] for row in first.search(vector, 5)] == ["Native fact."]
+    assert (root / "chroma" / "chroma.sqlite3").is_file()
+    assert not (tmp_path / "tracking" / "vector_memory_imported.json").exists()
+
+
+@pytest.mark.asyncio
 async def test_partial_config_keeps_inactive_collections_and_verified_private_sources(tmp_path: Path) -> None:
     """A headless-sized config must not seal a volume without the other agents' released facts."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})

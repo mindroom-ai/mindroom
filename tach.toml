@@ -7821,7 +7821,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.memory.vector_store"
-depends_on = ["mindroom.embeddings.errors", "mindroom.sqlite_utils"]
+depends_on = ["mindroom.embeddings.errors", "mindroom.sqlite_utils", "mindroom.tool_system.dependencies"]
 visibility = ["mindroom.memory._vector_backend", "mindroom.memory.legacy_vector_memory"]
 
 [[modules]]

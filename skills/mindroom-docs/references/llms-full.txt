@@ -4344,7 +4344,7 @@ agents:
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `vector`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `vector`; the transcript file itself is kept as spoken.
-What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
+Agent-initiated writes are not automatically redacted: vector-memory additions use extraction, while explicit edits and [dreaming](#dreaming) writes to files are stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
@@ -4402,6 +4402,7 @@ An add that finds no new facts reports that nothing was stored.
 MindRoom keeps each agent's facts in `vector_memory/facts.sqlite3` under its primary-owned state directory, and one database under `team_memory/vector_memory/` keeps each team's facts in a separate scope.
 MindRoom imports released embedded Mem0 facts automatically on startup after the team-memory merge, retaining the old Chroma storage for recovery.
 No Mem0 or Chroma package is needed to run native vector memory after the import.
+Vector memory loads NumPy on first use and installs it if needed; if automatic dependency installation is disabled, pre-install the `numpy` extra (`mindroom[numpy]`).
 The independent [Mem0 toolkit](https://docs.mindroom.chat/tools/memory-and-storage/#mem0) does not read or write this store.
 
 ### Embedder

@@ -28,7 +28,7 @@ from ._policy import team_memory_root, team_user_id, team_user_ids
 from .config import memory_model_config, open_memory_embedder, vector_collection_name
 from .contracts import MemoryAddResult, MemoryCapabilities
 from .shared import MemoryEntrypointContext, MemoryNotFoundError, MemorySearchOutcome
-from .vector_store import VectorStore, encode_vector, vector_memory_path
+from .vector_store import VectorStore, encode_vector, ensure_vector_dependencies, vector_memory_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -102,6 +102,7 @@ async def _embeddings(ctx: MemoryCallContext, texts: Sequence[str], purpose: Emb
 
     check_policy()
     try:
+        await run_blocking_until_complete(ensure_vector_dependencies, ctx.runtime_paths)
         if ctx.config.memory.embedder.provider == "openai":
             texts = [text.replace("\n", " ") for text in texts]
         async with open_memory_embedder(ctx.config, ctx.runtime_paths, before_request=check_policy) as embedder:
@@ -144,11 +145,12 @@ async def _extract(
     from mindroom.providers.registry import open_extraction_provider  # noqa: PLC0415 - only writes need a model
 
     require_memory_llm_allowed(ctx.config, live=live_runtime_config())
-    new_messages = json.dumps(messages, ensure_ascii=False)
+    # Match the released lookup format without spending embedding tokens on speaker labels or JSON syntax.
+    lookup = "".join(f"{message['role']}: {message['content']}\n" for message in messages)
     health = capture_embedder_health_recorder(ctx.config)
     usage: list[HelperUsage] = []
     try:
-        (query,) = await _embeddings(ctx, [new_messages], "query")
+        (query,) = await _embeddings(ctx, [lookup], "query")
         existing, recent = await run_blocking_until_complete(store.extraction_context, query)
         prompt = json.dumps(
             {

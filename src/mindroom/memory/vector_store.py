@@ -9,15 +9,19 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import md5
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.sqlite_utils import begun
+from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
     from .shared import MemoryResult
 
@@ -25,6 +29,7 @@ __all__ = [
     "VectorFact",
     "VectorStore",
     "encode_vector",
+    "ensure_vector_dependencies",
     "insert_facts",
     "open_vector_memory",
     "vector_memory_path",
@@ -63,6 +68,17 @@ class VectorFact:
     created_at: str | None
     updated_at: str | None
     vector: bytes
+
+
+def ensure_vector_dependencies(runtime_paths: RuntimePaths) -> None:
+    """Load NumPy on first vector use, before dispatching a paid embedding request."""
+    try:
+        ensure_optional_deps(["numpy"], "numpy", runtime_paths)
+        with optional_dependency_environment():
+            import_module("numpy")
+    except ImportError:
+        msg = "vector memory requires NumPy; install the numpy extra"
+        raise EmbedderRequestError(msg) from None
 
 
 def encode_vector(vector: Sequence[float]) -> bytes:
@@ -130,8 +146,8 @@ def open_vector_memory(path: Path, *, write: bool) -> Iterator[sqlite3.Connectio
         if not stat.S_ISREG(mode):
             msg = "Vector memory database must be a regular file"
             raise ValueError(msg)
-    # A reader can race the first writer's SQLite creation, but only sees a committed schema and rows.
-    uri = path.absolute().as_uri() + ("?mode=rwc" if write else "?mode=ro")
+    # Reads must not create a store, but SQLite needs write access to roll back a hot journal on restart.
+    uri = path.absolute().as_uri() + ("?mode=rwc" if write else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)) as db, begun(db, write=write):
         db.row_factory = sqlite3.Row
         if write:
@@ -144,14 +160,32 @@ def open_vector_memory(path: Path, *, write: bool) -> Iterator[sqlite3.Connectio
 
 
 def insert_facts(db: sqlite3.Connection, collection: str, facts: Iterable[VectorFact]) -> None:
-    """Insert already validated facts, without conflating equal text or silently replacing an ID."""
+    """Enforce one vector width across scopes in the caller's write transaction, including imports."""
+
+    def rows() -> Iterator[tuple[object, ...]]:
+        # Only the width is collection-wide; no fact data is read outside the caller's scope.
+        first = db.execute("SELECT length(vector) FROM facts WHERE collection = ? LIMIT 1", (collection,)).fetchone()
+        width = first[0] if first is not None else None
+        for fact in facts:
+            if width is None:
+                width = len(fact.vector)
+            _check_width(width, len(fact.vector))
+            yield (
+                collection,
+                fact.id,
+                fact.scope,
+                fact.text,
+                json.dumps(fact.metadata),
+                fact.hash,
+                fact.created_at,
+                fact.updated_at,
+                fact.vector,
+            )
+
     db.executemany(
         "INSERT INTO facts (collection, id, scope, text, metadata, hash, created_at, updated_at, vector) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            (collection, f.id, f.scope, f.text, json.dumps(f.metadata), f.hash, f.created_at, f.updated_at, f.vector)
-            for f in facts
-        ),
+        rows(),
     )
 
 
@@ -235,15 +269,8 @@ class VectorStore:
         with open_vector_memory(self.path, write=True) as db:
             assert db is not None
             now = _now()
-            existing = db.execute(
-                f"SELECT length(vector) FROM facts WHERE {self._where} LIMIT 1",  # noqa: S608
-                self._params,
-            )
-            first = existing.fetchone()
-            expected_width = first[0] if first is not None else len(next(iter(facts.values()), b""))
             new = []
             for text, vector in facts.items():
-                _check_width(expected_width, len(vector))
                 if db.execute(
                     f"SELECT 1 FROM facts WHERE {self._where} AND text = ?",  # noqa: S608
                     (*self._params, text),

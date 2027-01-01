@@ -31,7 +31,7 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_request_headers, current_llm_request_log_context
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -230,26 +230,28 @@ async def open_extraction_provider(
     if variable := api_key_env_reference(resolved):
         msg = f"API key variable {variable} is not set"
         raise AuthenticationFailed(msg, provider=model.provider)
-    adapter = await run_blocking_until_complete(
-        partial(_build_adapter, resolved, config, runtime_paths, execution_identity=None, codex_requester_id=None),
-    )
-    if isinstance(adapter, ChatAdapter):
-        # Existing compatible memory endpoints implement JSON object mode, not necessarily JSON Schema mode.
-        adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
-    log = RequestLog(
-        model_name="memory.llm",
-        configured_provider=model.provider,
-        debug_config=lambda: None,
-        storage_root=runtime_paths.storage_root,
-    )
-    try:
-        yield WrappedProvider(
-            WrappedProvider(adapter, partial(logged_stream, log=log)),
-            _policy_guard_stage(check_policy),
+    # Headless request headers belong to the agent's chat route, not this separately configured destination.
+    with bind_request_headers(None):
+        adapter = await run_blocking_until_complete(
+            partial(_build_adapter, resolved, config, runtime_paths, execution_identity=None, codex_requester_id=None),
         )
-    finally:
-        if (close := getattr(adapter, "aclose", None)) is not None:
-            await run_coroutine_until_complete(close())
+        try:
+            if isinstance(adapter, ChatAdapter):
+                # Existing compatible memory endpoints need JSON object mode, not necessarily JSON Schema mode.
+                adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
+            log = RequestLog(
+                model_name="memory.llm",
+                configured_provider=model.provider,
+                debug_config=lambda: None,
+                storage_root=runtime_paths.storage_root,
+            )
+            yield WrappedProvider(
+                WrappedProvider(adapter, partial(logged_stream, log=log)),
+                _policy_guard_stage(check_policy),
+            )
+        finally:
+            if (close := getattr(adapter, "aclose", None)) is not None:
+                await run_coroutine_until_complete(close())
 
 
 def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: str) -> AsyncIterator[StreamEvent]:
