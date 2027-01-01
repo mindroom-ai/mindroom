@@ -47,7 +47,6 @@ __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 logger = get_logger(__name__)
 _DELEGATION_ERROR = "Voice call error: the agent could not complete the delegated request. Please try again."
 _EMPTY_DELEGATION_RESPONSE = "No response is available from the agent for this request."
-_DESKTOP_BARGE_IN_GAP_MS = 800
 _MISSED_FOLLOW_UP = "That follow-up wasn't run. Please ask again if you still want it."
 _CONTENT_CLOSE_RECOVERY_WINDOW_SECONDS = 5 * 60
 _CONTENT_CLOSE_FAST_REPEAT_SECONDS = 30
@@ -197,15 +196,11 @@ class _LiveDelegationRunner:
 
     def on_speech_started(self, _event: InputSpeechStartedEvent) -> None:
         """Speech over an active or queued delegate interrupts control, not the voice call."""
-        self.interrupt_desktop()
-        if self._options.native_video:
-            self._native_speech_binding = self._desktop_binding()
-
-    def interrupt_desktop(self) -> None:
-        """Fence the active and queued desktop actions without cancelling the voice request."""
         relay = self._options.desktop_relay() if self._options.desktop_relay else None
         if relay is not None and any(binding == relay.turn for binding, _ in self._tasks.values()):
             relay.interrupt()
+        if self._options.native_video:
+            self._native_speech_binding = self._desktop_binding()
 
     def _prompt(self, messages: tuple[tuple[str, str, str], ...], pending: str) -> tuple[str, str]:
         """Compute a delta against requests already dispatched to the delegate."""
@@ -400,7 +395,6 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             self._usage_lock = asyncio.Lock()
             self._saved_voice_usage: dict[str, LiveVoiceUsage] = {}
             self._speaking_rate: float | None = None
-            self._ws_speech_end_ms: int | None = None
 
         def set_speaking_rate(self, rate: float) -> None:
             self._speaking_rate = rate
@@ -452,7 +446,6 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 self._delegations.retire_speech(capture_only=capture_only)
 
         def _on_reconnected(self, _event: RealtimeSessionReconnectedEvent) -> None:
-            self._ws_speech_end_ms = None
             self._awaiting_replacement_start = self._recovery_deadline is not None
             if self._delegations is not None:
                 self._delegations.on_reconnected()
@@ -477,8 +470,13 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             event_type = event.get("type")
             if native_event is not None:
                 native_event(event)
-            if event_type == "session.input_transcript.delta":
-                self._on_input_transcript(event)
+            if (
+                event_type == "session.input_transcript.delta"
+                and self._delegations is not None
+                and isinstance(delta := event.get("delta"), str)
+                and delta.strip()
+            ):
+                self._delegations.user_spoke()
             if event_type == "session.commentary.appended" and self._delegations is not None:
                 self._delegations.on_commentary_acked(event)
             if event_type == "session.started":
@@ -492,20 +490,6 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 self._on_provider_close(event.get("reason"))
             elif event_type == "error":
                 self._notice_moderation(event.get("error"))
-
-        def _on_input_transcript(self, event: dict[str, Any]) -> None:
-            delegations = self._delegations
-            if delegations is None or not isinstance(delta := event.get("delta"), str) or not delta.strip():
-                return
-            if not options.native_video:
-                start, end = event.get("start_ms"), event.get("end_ms")
-                previous_end = self._ws_speech_end_ms
-                if type(start) is int and previous_end is not None and start - previous_end > _DESKTOP_BARGE_IN_GAP_MS:
-                    # A pause can interrupt desktop work even when the SDK sees no timed reply to end the turn.
-                    delegations.interrupt_desktop()
-                if type(end) is int:
-                    self._ws_speech_end_ms = max(end, previous_end or 0)
-            delegations.user_spoke()
 
         def _notice_moderation(self, error: object) -> None:
             if (

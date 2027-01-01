@@ -32355,8 +32355,6 @@ Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if
 
 These are migration destinations for the speech settings above, not necessarily OpenAI's direct replacements: the published replacement for `gpt-4o-mini-transcribe-2025-03-20` is `gpt-4o-mini-transcribe-2025-12-15`, which also retires on February 26, 2027.
 
-LiveKit Agents 1.9.8 refuses retiring OpenAI-hosted TTS model IDs in cascaded calls before the upstream shutdown, so update those profiles before upgrading MindRoom.
-
 When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
 
 ### Transcription compatibility

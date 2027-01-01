@@ -415,9 +415,7 @@ async def test_corrupt_input_fails_silently(room: _Room, caplog: pytest.LogCaptu
     await room.start()
     await room.push(_gradient())
     assert room.notifications.get_nowait() == (_SHARE, room.now)
-    # The SDK now rejects short buffers at construction; inject the corruption at the reader boundary.
-    corrupt = MagicMock(spec_set=rtc.VideoFrame, width=256, height=128, data=memoryview(b"SYNTHETIC-PIXELS"))
-    room.stream.frames.put_nowait(corrupt)
+    room.stream.frames.put_nowait(rtc.VideoFrame(256, 128, rtc.VideoBufferType.RGBA, b"SYNTHETIC-PIXELS"))
     assert await asyncio.wait_for(room.notifications.get(), 2) == (_SHARE, 0)
     assert room.screen.latest() is None
     assert "SYNTHETIC-PIXELS" not in caplog.text

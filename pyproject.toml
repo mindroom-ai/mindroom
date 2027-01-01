@@ -327,7 +327,8 @@ lumalabs = [
 ]
 matrix_api = []
 matrix_calls = [
-  "livekit-agents[openai]>=1.9.8",
+  # 1.8.13 delays untimed caller turn boundaries from 0.8s to 2s, weakening desktop barge-in.
+  "livekit-agents[openai]>=1.8.12,<1.8.13",
 ]
 matrix-e2ee = []
 matrix_live_video = [

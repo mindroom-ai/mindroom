@@ -376,9 +376,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(  # noqa: PLR091
         provider.socket.feed(
             {"type": "session.delegation.created", "delegation": {"id": "remote", "target": "responses"}},
         )
-        provider.socket.feed(
-            {"type": "session.delegation.created", "offset_ms": 150, "delegation": {"id": "first", "target": "client"}},
-        )
+        provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
         reply = await provider.socket.next_event("session.commentary.append")
         speech_responder.assert_called_once()
         assert reply["delegation_id"] == "first"
@@ -386,7 +384,8 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(  # noqa: PLR091
         assert len(prompts) == 1
         assert prompts[0].endswith("\n\nuser: Check status.")
 
-        provider.socket.speak("Done here.", start_ms=1000)
+        _push_input_silence(_gpt_live_session(bridge))
+        provider.socket.speak("Done here.", start_ms=1200)
         await asyncio.wait_for(assistant_transcribed.wait(), 2)
 
         provider.socket.feed(
@@ -407,11 +406,11 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(  # noqa: PLR091
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finalize_retry", [False, True], ids=["pending-retry", "finalized-retry"])
-@pytest.mark.parametrize("offset_ms", [150, None], ids=["timed-delegation", "audio-boundary"])
+@pytest.mark.parametrize("timed", [True, False], ids=["transcript-gap", "untimed-with-audio"])
 async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
     provider: _ProviderHTTP,
     finalize_retry: bool,
-    offset_ms: int | None,
+    timed: bool,
 ) -> None:
     """A new utterance may repeat a failed request without losing its words."""
     prompts: list[str] = []
@@ -443,23 +442,28 @@ async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
         await bridge.start_agent(options)
         await provider.socket.next_event("session.start")
         provider.socket.feed(
-            {"type": "session.input_transcript.delta", "delta": "Send the update.", "start_ms": 0, "end_ms": 100},
+            {
+                "type": "session.input_transcript.delta",
+                "delta": "Send the update.",
+                **({"start_ms": 0, "end_ms": 100} if timed else {}),
+            },
         )
-        event = {"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}}
-        provider.socket.feed(event if offset_ms is None else {**event, "offset_ms": offset_ms})
+        provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
         failure = await provider.socket.next_event("session.commentary.append")
         assert failure["delegation_id"] == "first"
         assert "could not complete" in failure["content"]
 
-        agent = cast("Agent", bridge._live_agent)
-        session = agent.duplex_session
-        assert isinstance(session, GPTLiveSession)
+        session = _gpt_live_session(bridge)
         session.on("input_audio_transcription_completed", on_transcribed)
-        # The SDK closes a turn at a transcript gap after a timed reply or after enough input audio.
-        if offset_ms is None:
+        # The SDK closes a turn at a transcript gap, or from input audio when no timing is sent.
+        if not timed:
             _push_input_silence(session)
         provider.socket.feed(
-            {"type": "session.input_transcript.delta", "delta": "Send the update.", "start_ms": 2000, "end_ms": 2100},
+            {
+                "type": "session.input_transcript.delta",
+                "delta": "Send the update.",
+                **({"start_ms": 2000, "end_ms": 2100} if timed else {}),
+            },
         )
         await asyncio.wait_for(retry_transcribed.wait(), timeout=2)
         if finalize_retry:
@@ -472,15 +476,25 @@ async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
         assert reply["content"] == "Done."
         assert len(prompts) == 2
         assert all(prompt.split("\n\n", 1)[1] == "user: Send the update." for prompt in prompts)
+        if not finalize_retry:
+            _push_input_silence(session)
     finally:
         await asyncio.wait_for(bridge.aclose(), timeout=3)
     assert transcript == [("user", "Send the update.")] * 2
 
 
+def _gpt_live_session(bridge: LiveVoiceBridge) -> GPTLiveSession:
+    agent = bridge._live_agent
+    assert agent is not None
+    session = agent.duplex_session
+    assert isinstance(session, GPTLiveSession)
+    return session
+
+
 def _push_input_silence(session: GPTLiveSession) -> None:
-    # 2.2 seconds of 20 ms frames drives the SDK's fallback for an untimed boundary.
+    # One second of 20 ms frames closes an untimed caller turn in the SDK.
     silence = rtc.AudioFrame(data=bytes(960), sample_rate=24000, num_channels=1, samples_per_channel=480)
-    for _ in range(110):
+    for _ in range(50):
         session.push_audio(silence)
 
 
