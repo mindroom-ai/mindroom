@@ -45,6 +45,7 @@ from mindroom.services.systemd import _install_service as _install_systemd_servi
 from mindroom.services.systemd import _restart_service as _restart_systemd_service
 from mindroom.services.systemd import _start_service as _start_systemd_service
 from mindroom.services.systemd import _stop_service as _stop_systemd_service
+from mindroom.services.systemd import manager as systemd_manager
 from tests.support.common import normalize_console_output
 
 pytestmark = pytest.mark.usefixtures("wide_cli_consoles")
@@ -169,7 +170,7 @@ def test_get_service_manager_macos(mock_system: MagicMock) -> None:
     """Darwin platforms use the launchd manager."""
     manager = get_service_manager()
 
-    assert isinstance(manager, ServiceManager)
+    assert manager is launchd_manager
     mock_system.assert_called_once()
 
 
@@ -178,7 +179,7 @@ def test_get_service_manager_linux(mock_system: MagicMock) -> None:
     """Linux platforms use the systemd manager."""
     manager = get_service_manager()
 
-    assert isinstance(manager, ServiceManager)
+    assert manager is systemd_manager
     mock_system.assert_called_once()
 
 
