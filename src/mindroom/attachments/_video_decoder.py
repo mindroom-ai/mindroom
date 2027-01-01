@@ -150,7 +150,7 @@ def _matroska_duration(source: bytes, origin: Fraction, frame_duration: Fraction
             ticks = packet.duration or 0
             if ticks > 0:
                 length = ticks * packet.time_base
-            elif ticks == 0 and packet.stream.type == "video":
+            elif ticks == 0 and packet.stream is not None and packet.stream.type == "video":
                 length = frame_duration
             else:
                 continue

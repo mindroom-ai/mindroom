@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.matrix_rtc import ws_bridge
+from mindroom.model_defaults import OPENAI_TTS
 
 if TYPE_CHECKING:
     from livekit.agents.voice.io import PlaybackProgressedEvent, PlaybackStartedEvent
@@ -309,7 +310,7 @@ async def test_headless_agents_share_provider_and_final_turn_hooks(
     if cascaded:
         options = CascadedVoiceAgentOptions(
             stt=SpeechServiceOptions("openai", "whisper-1", "test"),
-            tts=SpeechServiceOptions("openai", "gpt-4o-mini-tts", "test"),
+            tts=SpeechServiceOptions("openai", OPENAI_TTS, "test"),
             respond=AsyncMock(),
             on_conversation_turn=record,
         )

@@ -29,6 +29,8 @@ Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if
 
 These are migration destinations for the speech settings above, not necessarily OpenAI's direct replacements: the published replacement for `gpt-4o-mini-transcribe-2025-03-20` is `gpt-4o-mini-transcribe-2025-12-15`, which also retires on February 26, 2027.
 
+LiveKit Agents 1.9.8 refuses retiring OpenAI-hosted TTS model IDs in cascaded calls before the upstream shutdown, so update those profiles before upgrading MindRoom.
+
 When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
 
 ### Transcription compatibility
@@ -206,10 +208,11 @@ The stores rebuild from conversations active within `knowledge_graph.ingest.back
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
 
-## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+## Upgrading embedded RelateDB
 
 Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
-RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+RelateDB 1.5 upgrades 1.0 stores on the first writable open, even if no graph data is written.
+RelateDB 1.7 opens existing 1.5 stores without rebuilding graphs, but after 1.7 writes new records, 1.5 cannot reopen them.
 To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
 Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 

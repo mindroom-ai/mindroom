@@ -421,7 +421,7 @@ def mcp_dependents(config: Config, server_ids: Iterable[str]) -> set[str]:
 
 def catalog_change_restarts(config: Config, server_ids: Iterable[str], existing_entities: AbstractSet[str]) -> set[str]:
     """Return the running entities to replace after these MCP servers changed their tool catalogs."""
-    return mcp_dependents(config, server_ids) & existing_entities
+    return mcp_dependents(config, server_ids).intersection(existing_entities)
 
 
 def catalog_refresh_restarts(

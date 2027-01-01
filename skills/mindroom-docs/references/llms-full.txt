@@ -5359,7 +5359,7 @@ Facts are embedded with [`memory.embedder`](https://docs.mindroom.chat/memory/#e
 Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
 Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
 Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
-For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb-from-101-to-150).
+For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb).
 Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph
@@ -32355,6 +32355,8 @@ Leave self-hosted model IDs such as `whisper-1` and custom aliases unchanged; if
 
 These are migration destinations for the speech settings above, not necessarily OpenAI's direct replacements: the published replacement for `gpt-4o-mini-transcribe-2025-03-20` is `gpt-4o-mini-transcribe-2025-12-15`, which also retires on February 26, 2027.
 
+LiveKit Agents 1.9.8 refuses retiring OpenAI-hosted TTS model IDs in cascaded calls before the upstream shutdown, so update those profiles before upgrading MindRoom.
+
 When moving TTS to Realtime, check the [OpenAI tool's supported formats and voices](https://docs.mindroom.chat/tools/ai-and-generation/#openai), [Matrix voice-note formats, voices, and `ffmpeg`/`ffprobe` requirements](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message), and [cascaded TTS options and speaking-rate limits](https://docs.mindroom.chat/voice-calls/#cascaded-profile-fields).
 
 ### Transcription compatibility
@@ -32532,10 +32534,11 @@ The stores rebuild from conversations active within `knowledge_graph.ingest.back
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
 
-## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+## Upgrading embedded RelateDB
 
 Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
-RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+RelateDB 1.5 upgrades 1.0 stores on the first writable open, even if no graph data is written.
+RelateDB 1.7 opens existing 1.5 stores without rebuilding graphs, but after 1.7 writes new records, 1.5 cannot reopen them.
 To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
 Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 

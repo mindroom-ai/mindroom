@@ -374,7 +374,7 @@ def _narrowed_removal(
         inline = error.inline_file_rejection
         if inline is not None and inline.ids and inline.ids <= sent.keys():
             return frozenset(), inline.ids
-        if ids := error.rejected_media & sent.keys():
+        if ids := error.rejected_media.intersection(sent):
             # A ready view receipt cannot be matched to one image, so rejecting one removes them all.
             removed = _IMAGES if any(mid.startswith(VIEWED_IMAGE_ID_PREFIX) for mid in ids) else frozenset()
             keeps = any(mid not in ids and kind not in removed for mid, kind in sent.items())

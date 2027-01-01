@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import socket
@@ -52,6 +53,17 @@ class _ProviderSocket:
     def feed(self, event: dict[str, Any]) -> None:
         """Deliver a raw provider event through the SDK's receive loop."""
         self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event), ""))
+
+    def speak(self, text: str, *, start_ms: int) -> None:
+        """Deliver one 100 ms assistant utterance on the transcript and PCM streams."""
+        self.feed(
+            {"type": "session.output_transcript.delta", "delta": text, "start_ms": start_ms, "end_ms": start_ms + 100},
+        )
+        speech = base64.b64encode(b"\x00\x04" * 2400).decode()
+        silence = base64.b64encode(bytes(4800)).decode()
+        self.feed({"type": "session.output_audio.delta", "delta": speech})
+        for _ in range(10):
+            self.feed({"type": "session.output_audio.delta", "delta": silence})
 
     def content_close(self, *, send_close_frame: bool = True) -> None:
         """Send the provider's close event and, by default, the graceful WebSocket close frame."""
@@ -302,13 +314,21 @@ async def test_live_sdk_retains_cumulative_voice_usage_through_close(
 
 
 @pytest.mark.asyncio
-async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _ProviderHTTP) -> None:
+async def test_live_sdk_routes_delegation_and_closes_owned_work(  # noqa: PLR0915 - one provider/session lifecycle.
+    provider: _ProviderHTTP,
+) -> None:
     """Wrong delegation mode or listener wiring prevents a real provider-bound reply."""
     prompts: list[str] = []
     transcript: list[tuple[str, str]] = []
     order: list[str] = []
     speech_responder = MagicMock(return_value=None)
     second_started = asyncio.Event()
+    assistant_transcribed = asyncio.Event()
+
+    def record_turn(speaker: str, text: str, _spoken_at: float) -> None:
+        transcript.append((speaker, text))
+        if speaker == "assistant":
+            assistant_transcribed.set()
 
     async def respond(prompt: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
         prompts.append(prompt)
@@ -333,7 +353,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         speech_responder=speech_responder,
         respond=respond,
         close_responder=close_responder,
-        on_conversation_turn=lambda speaker, text, _spoken_at: transcript.append((speaker, text)),
+        on_conversation_turn=record_turn,
     )
     bridge = LiveVoiceBridge(local_identity="@bot:example.org:DEVICE", e2ee_enabled=False)
     room = SimpleNamespace(disconnect=AsyncMock())
@@ -352,19 +372,30 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Check status.", "start_ms": 0, "end_ms": 100},
         )
-        provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
+        # The SDK now also emits delegations intended for the provider backend.
+        provider.socket.feed(
+            {"type": "session.delegation.created", "delegation": {"id": "remote", "target": "responses"}},
+        )
+        provider.socket.feed(
+            {"type": "session.delegation.created", "offset_ms": 150, "delegation": {"id": "first", "target": "client"}},
+        )
         reply = await provider.socket.next_event("session.commentary.append")
         speech_responder.assert_called_once()
         assert reply["delegation_id"] == "first"
         assert reply["content"] == "The task is complete."
-        assert "Check status." in prompts[0]
+        assert len(prompts) == 1
+        assert prompts[0].endswith("\n\nuser: Check status.")
+
+        provider.socket.speak("Done here.", start_ms=1000)
+        await asyncio.wait_for(assistant_transcribed.wait(), 2)
 
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Check again.", "start_ms": 2000, "end_ms": 2100},
         )
         provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "second", "target": "client"}})
         await asyncio.wait_for(second_started.wait(), timeout=2)
-        assert ("user", "Check status.") in transcript
+        assert transcript == [("user", "Check status."), ("assistant", "Done here.")]
+        assert prompts[1].endswith("\n\nassistant: Done here.\nuser: Check again.")
     finally:
         await asyncio.wait_for(bridge.aclose(), timeout=3)
 
@@ -376,9 +407,11 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finalize_retry", [False, True], ids=["pending-retry", "finalized-retry"])
+@pytest.mark.parametrize("offset_ms", [150, None], ids=["timed-delegation", "audio-boundary"])
 async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
     provider: _ProviderHTTP,
     finalize_retry: bool,
+    offset_ms: int | None,
 ) -> None:
     """A new utterance may repeat a failed request without losing its words."""
     prompts: list[str] = []
@@ -412,7 +445,8 @@ async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Send the update.", "start_ms": 0, "end_ms": 100},
         )
-        provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
+        event = {"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}}
+        provider.socket.feed(event if offset_ms is None else {**event, "offset_ms": offset_ms})
         failure = await provider.socket.next_event("session.commentary.append")
         assert failure["delegation_id"] == "first"
         assert "could not complete" in failure["content"]
@@ -421,26 +455,33 @@ async def test_live_sdk_identical_spoken_retry_survives_delegate_failure(
         session = agent.duplex_session
         assert isinstance(session, GPTLiveSession)
         session.on("input_audio_transcription_completed", on_transcribed)
-        # The gap makes the SDK finalize the original before starting the
-        # identical retry. Both its transcript and delegation wiring stay real.
+        # The SDK closes a turn at a transcript gap after a timed reply or after enough input audio.
+        if offset_ms is None:
+            _push_input_silence(session)
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Send the update.", "start_ms": 2000, "end_ms": 2100},
         )
         await asyncio.wait_for(retry_transcribed.wait(), timeout=2)
         if finalize_retry:
-            session.push_audio(
-                rtc.AudioFrame(data=bytes(48000), sample_rate=24000, num_channels=1, samples_per_channel=24000),
-            )
-        assert transcript.count(("user", "Send the update.")) == 1 + int(finalize_retry)
+            _push_input_silence(session)
+        assert transcript == [("user", "Send the update.")] * (1 + int(finalize_retry))
         provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "retry", "target": "client"}})
         reply = await provider.socket.next_event("session.commentary.append")
 
         assert reply["delegation_id"] == "retry"
         assert reply["content"] == "Done."
         assert len(prompts) == 2
-        assert all(prompt.count("Send the update.") == 1 for prompt in prompts)
+        assert all(prompt.split("\n\n", 1)[1] == "user: Send the update." for prompt in prompts)
     finally:
         await asyncio.wait_for(bridge.aclose(), timeout=3)
+    assert transcript == [("user", "Send the update.")] * 2
+
+
+def _push_input_silence(session: GPTLiveSession) -> None:
+    # 2.2 seconds of 20 ms frames drives the SDK's fallback for an untimed boundary.
+    silence = rtc.AudioFrame(data=bytes(960), sample_rate=24000, num_channels=1, samples_per_channel=480)
+    for _ in range(110):
+        session.push_audio(silence)
 
 
 @pytest.mark.asyncio
