@@ -388,6 +388,11 @@ def mid_turn_compaction_hook(
 
     async def hook(state: LoopState) -> RequestDecision:
         await _prepare_request(compaction, state)
+        # A fold or pruning can turn off native replay before the next answer.
+        if (scope_fold := compaction.scope_fold) is not None:
+            store, session = scope_fold
+            key = warm_frame_key(store.identity_key, owner_scope(session), session.session_id)
+            remember_fork_frame(key, state.request())
         return SendRequest()
 
     return hook
@@ -535,9 +540,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
-    if scope_fold is not None:
-        store, session = scope_fold
-        remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
     requested = request is not None
 
     def take_request() -> MidTurnCompactionRequest | None:
@@ -754,7 +756,6 @@ async def _prune_before_fold(
         return None
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)
-    remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), trial_request)
     return trial
 
 

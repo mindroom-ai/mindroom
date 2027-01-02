@@ -2578,6 +2578,59 @@ async def test_mid_turn_native_fork_requires_the_frozen_coverage_basis(
     )
 
 
+@pytest.mark.asyncio
+async def test_queued_compaction_after_native_mid_turn_fold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, paths, storage = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
+    sid = "native-fold-then-queued"
+    native = NativeCompactionReplay(route="samples", threshold=1_600, basis=replay_basis(None, ()))
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "fold"), metrics=usage(180, 20)),
+            summary_steps(formatted_summary("Sample check in progress.")),
+            answer("Sample verified.", metrics=usage(400, 10)),
+            summary_steps(formatted_summary("Sample check complete.")),
+        ],
+        capabilities=Capabilities(native_compaction=True, native_compaction_trigger_optional=True),
+    )
+    record = await _run_mid_turn(
+        monkeypatch,
+        (config, paths, storage),
+        model,
+        sid,
+        scoped=True,
+        tools=[_small_probe],
+        request_template=ModelRequest(messages=(), native_compaction=native, portable_replay=True),
+        manual=True,
+    )
+    assert record.content == "Sample verified."
+    first, mid_turn_fork, last = model.requests
+    assert first.native_compaction == native
+    assert is_transient_context(mid_turn_fork.messages[-1].content)
+    assert last.native_compaction is None
+
+    ctx = _scope_ctx(storage, sid, config, paths)
+    assert ctx.session is not None
+    set_force_compaction(storage, session=ctx.session, forced=True)
+    incoming = ModelRequest(messages=(), tools=last.tools, portable_replay=True)
+    prepared = await prepare_scope_history(
+        sizer=RequestSizer(model, "openai"),
+        frame=RequestFrame(incoming, _SYS, TurnMessages(prompt=_msg("user", "Next sample."))),
+        resolved_inputs=_inputs(config),
+        runtime_paths=paths,
+        config=config,
+        scope_context=ctx,
+        compaction_lifecycle=RecordingCompactionLifecycle(),
+        pipeline_timing=None,
+        allow_native_compaction=True,
+    )
+    assert prepared.compaction_reply_outcome == "success"
+    (fork,) = model.requests[3:]
+    assert is_transient_context(fork.messages[-1].content)
+    assert fork.native_compaction is None
+    assert fork.tools == last.tools
+    assert request_prefixes(model, fork)[len(last.messages)] == record.messages[-1].meta.request_identity
+
+
 def _wire_native_model(
     route: str,
     tmp_path: Path,
