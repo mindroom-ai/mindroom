@@ -70,7 +70,6 @@ from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -1150,7 +1149,7 @@ def _managed_file_event(
 def _obligation_runner(
     harness: _Harness,
     *,
-    tracking_path: Path,
+    tracking_path: Path | None = None,
     matrix_user_id: str,
     entity_name: str,
     room: nio.MatrixRoom,
@@ -1158,9 +1157,12 @@ def _obligation_runner(
     async def noop(_room: nio.MatrixRoom, _event: nio.Event) -> None:
         pass
 
-    store = EventJournalStore.open_sqlite(tracking_path / "event_journal.db")
+    principal = harness.journal_principal
+    if tracking_path is not None:
+        store = EventJournalStore.open_sqlite(tracking_path / "event_journal.db")
+        principal = store.principal(journal_principal_id(entity_name, matrix_user_id))
     return JournalDispatcher(
-        store=store.principal(journal_principal_id(entity_name, matrix_user_id)),
+        store=principal,
         callbacks=JournalCallbacks(
             on_message=harness.ingress.handle_text_event,
             on_media=harness.ingress.handle_media_event,
@@ -7809,8 +7811,7 @@ async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exe
     second = relay("$second", 1_000_004) if scenario == "race" else None
     if second is not None:
         await principal.admit(_inbound_event(room.room_id, second, EventKind.MESSAGE, EventClass.ACTIONABLE))
-    with turn_dispatch_recovery_scope(active=scenario == "replay"):
-        outcome = await harness.ingress.handle_text_event(room, answer)
+    outcome = await harness.ingress.handle_text_event(room, answer)
     if scenario == "edit-before-admission":
         assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
         await harness.gate.drain_all()
@@ -10133,8 +10134,12 @@ async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
             constants.ORIGINAL_SENDER_KEY: _SENDER,
         },
     )
-    with turn_dispatch_recovery_scope(active=True):
-        await harness.deliver(room, event)
+    dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    dispatcher.release_turn_replay()
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
 
     [request] = harness.runner.requests
     assert request.disposition is expected
@@ -10759,11 +10764,14 @@ async def test_a_persons_message_cannot_pose_as_a_route(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("original_sender", "relay_context"), [(_SENDER, True), ("@telegram:localhost", False)])
+@pytest.mark.parametrize("command_claimed", [False, True], ids=["prompt", "claimed-slash"])
 async def test_old_router_relay_event_still_answers_from_relay_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     original_sender: str,
     relay_context: bool,
+    *,
+    command_claimed: bool,
 ) -> None:
     """A visible router relay already in the room is still answered by the agent it mentions, for its original sender.
 
@@ -10778,10 +10786,11 @@ async def test_old_router_relay_event_still_answers_from_relay_context(
     resolver = harness.ingress.deps.resolver
     trusted_context = AsyncMock(wraps=resolver.extract_trusted_router_relay_context)
     monkeypatch.setattr(resolver, "extract_trusted_router_relay_context", trusted_context)
+    body = "@general /removed-plugin" if command_claimed else "@general could you help with this?"
     event = nio.RoomMessageText.from_dict(
         {
             "content": {
-                "body": "@general could you help with this?",
+                "body": body,
                 "msgtype": "m.text",
                 "m.mentions": {"user_ids": [_entity_user_id(config, "general")]},
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -10795,13 +10804,28 @@ async def test_old_router_relay_event_still_answers_from_relay_context(
         },
     )
 
-    await harness.deliver(room, event)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
+    if command_claimed:
+        assert await harness.journal_store.claim_room_event(room.room_id, event.event_id, "command", "general")
+    assert await harness.policy.has_command_claim(room.room_id, event.event_id) is command_claimed
+    claim_lookup = AsyncMock(wraps=harness.policy.has_command_claim)
+    monkeypatch.setattr(harness.policy, "has_command_claim", claim_lookup)
+    dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
 
-    assert len(harness.runner.requests) == 1
-    request = harness.runner.requests[0]
+    if command_claimed:
+        claim_lookup.assert_any_await(room.room_id, event.event_id)
+    assert not harness.gateway.sent
+    [request] = harness.runner.requests
+    assert request.prompt == body
     assert request.user_id == original_sender
+    assert request.response_envelope.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    assert request.response_envelope.origin.transport_sender_id == event.sender
     # The relay is a visible message, so the answer replies to it as before.
-    assert request.response_envelope.target.reply_to_event_id == "$router-relay:localhost"
+    assert request.response_envelope.target.reply_to_event_id == event.event_id
     assert trusted_context.await_count == (1 if relay_context else 0)
 
 

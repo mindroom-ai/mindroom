@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 import nio
 
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import is_silent_wake_content
 from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
@@ -266,9 +265,9 @@ class JournalDispatcher:
             # A runtime source, not a Matrix event: nothing for ingress to parse.
             await self.callbacks.on_runtime_source(event)
             return False
-        return await self._parse_and_invoke(event, needs_turn_replay=needs_turn_replay)
+        return await self._parse_and_invoke(event)
 
-    async def _parse_and_invoke(self, event: JournalEvent, *, needs_turn_replay: bool) -> bool:
+    async def _parse_and_invoke(self, event: JournalEvent) -> bool:
         """Rebuild the admitted Matrix event and run its callback; an unreplayable one settles."""
         try:
             matrix_event = parse_journal_event(event)
@@ -281,8 +280,7 @@ class JournalDispatcher:
             )
             return True
         room = self.room_for_id(event.room_id)
-        with turn_dispatch_recovery_scope(active=needs_turn_replay):
-            return await self._invoke(event, room, matrix_event)
+        return await self._invoke(event, room, matrix_event)
 
     async def _invoke(
         self,

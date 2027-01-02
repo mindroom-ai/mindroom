@@ -16,7 +16,6 @@ from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.thread_utils import mentions_another_participant
@@ -187,7 +186,6 @@ class VoiceIngress:
                     pending_event=PendingEvent(
                         event=replace(
                             normalized_event,
-                            turn_dispatch_recovery=turn_dispatch_recovery_active(),
                             for_another_participant=for_another_participant,
                         ),
                         room=room,

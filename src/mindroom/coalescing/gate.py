@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
@@ -1335,12 +1334,7 @@ class CoalescingGate:
         segment_owner: ClaimedSegmentOwner,
     ) -> bool:
         try:
-            with turn_dispatch_recovery_scope(
-                active=any(
-                    pending_event.event.turn_dispatch_recovery for pending_event in segment_owner.pending_events
-                ),
-            ):
-                await self._dispatch_events(key, gate, segment_owner.pending_events)
+            await self._dispatch_events(key, gate, segment_owner.pending_events)
         except asyncio.CancelledError:
             segment_owner.close_once()
             # Bounded abandonment clears drain_task after accounting for cancellation.
