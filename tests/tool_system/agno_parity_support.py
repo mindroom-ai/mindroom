@@ -85,6 +85,7 @@ _URL = "https://golden.invalid"
 # Settings a tool cannot be constructed without, saved as dashboard credentials; nothing contacts these values.
 DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "agentql": {"api_key": _KEY},
+    "automatio": {"api_key": _KEY},
     "bitbucket": {"username": _KEY, "token": _KEY, "workspace": _KEY, "repo_slug": _KEY},
     "boxd": {"api_key": _KEY},
     "brightdata": {"api_key": _KEY},

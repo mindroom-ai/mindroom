@@ -40,6 +40,7 @@ from mindroom.tools.approved_egress import approved_egress_tools
 from mindroom.tools.arxiv import arxiv_tools
 from mindroom.tools.atlassian import atlassian_tools
 from mindroom.tools.attachments import attachments_tools
+from mindroom.tools.automatio import automatio_tools
 from mindroom.tools.aws_lambda import aws_lambda_tools
 from mindroom.tools.aws_ses import aws_ses_tools
 from mindroom.tools.baidusearch import baidusearch_tools

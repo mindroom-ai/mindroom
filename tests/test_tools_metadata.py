@@ -1057,6 +1057,7 @@ _LOCAL_URL_FETCH_TOOLS = ("agentql", "browser", "crawl4ai", "newspaper", "trafil
 _URL_FETCH_ACTIONS = {"browser": ("open", "navigate")}
 # Research toolkits that forward URLs to a hosted service instead of downloading them locally.
 _HOSTED_URL_FETCH_TOOLS = (
+    "automatio",
     "brightdata",
     "browserbase",
     "exa",
