@@ -17,7 +17,6 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Self, cast
 
-from mindroom.llm.errors import ModelStageError, ProviderError
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_queued_notice_message, media_items, stable_serialize
 from mindroom.logging_config import get_logger
@@ -221,7 +220,7 @@ async def stamp_request_identity(model: ModelProvider, request: ModelRequest, tu
         try:
             # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
             request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]
-        except (ModelStageError, ProviderError) as error:
+        except Exception as error:
             # The model already answered, and an answer without an identity only cannot prove a warm cache.
             logger.warning("Could not identify an answered request", error_type=type(error).__name__)
     if request_identity != meta.request_identity or cache_routing != meta.cache_routing:

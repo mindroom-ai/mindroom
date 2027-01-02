@@ -1149,7 +1149,10 @@ def _broken_build() -> _Model:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [ModelStageError("No inputs"), ProviderUnavailable("No inputs", provider="test")])
+@pytest.mark.parametrize(
+    "error",
+    [ModelStageError("No inputs"), ProviderUnavailable("No inputs", provider="test"), TypeError("Unsortable inputs")],
+)
 async def test_an_answer_survives_if_its_request_cannot_be_identified(error: Exception) -> None:
     """The fallback already answered, so a failing stage projection neither loses the reply nor asks another model."""
 
