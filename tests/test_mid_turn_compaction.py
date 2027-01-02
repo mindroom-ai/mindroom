@@ -102,6 +102,7 @@ from mindroom.llm.tool_search import portable_tool_search_request
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
+from mindroom.native_compaction import replay_basis
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
@@ -805,7 +806,7 @@ async def test_client_triggered_native_route_folds_warm_tool_loop_at_trigger(
     config, paths = _config(tmp_path, context_window=32_000)
     assert config.defaults.compaction is not None
     config.defaults.compaction.model = None
-    native = NativeCompactionReplay(route="direct-claude", threshold=1_500)
+    native = NativeCompactionReplay(route="direct-claude", threshold=1_500, basis=replay_basis(None, ()))
     model = ScriptedModel(
         turns=[
             calls(

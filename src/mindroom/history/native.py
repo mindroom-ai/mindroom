@@ -13,7 +13,7 @@ from mindroom.native_compaction import (
     native_replay,
     recorded_native_settings,
     request_replay_basis,
-    resumed_replay_basis,
+    turn_replay_basis,
 )
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ def _resumed_native_compaction(
     runs = [run for run in scope_visible_runs(session) if run.run_id != persisted_run.run_id]
     if narrowed or _has_projected_tool_outputs(session, runs):
         return None
-    basis = resumed_replay_basis(current_summary_text(session), runs, persisted_run, current.route)
+    basis = turn_replay_basis(current_summary_text(session), runs, persisted_run.messages, current.route)
     return (replace(current, basis=basis) if stamp_basis else current) if basis else None
 
 
@@ -244,10 +244,10 @@ def warm_native_basis(
     runs: Sequence[AnyRunRecord],
     inputs: HistoryPreparationInputs,
 ) -> str | None:
-    """Prove the warm frame still matches the current plan and replayed answer's managed native policy."""
+    """Prove the warm frame still matches the current plan and replayed answer's native policy."""
     native = frame.native_compaction
     recorded = latest_native_settings(runs)
-    if native is None or native.threshold is None or recorded is None:
+    if native is None or recorded is None:
         return None
     current = configure_native_history(
         model,

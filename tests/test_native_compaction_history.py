@@ -2245,7 +2245,7 @@ async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(
 
     with capture_logs() as logs:
         assert await _idle(model, config, context) is None
-    assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
+    assert any(log.get("fork_skip_reason") == "native_basis_unproven" for log in logs)
     assert not wire.requests
 
 

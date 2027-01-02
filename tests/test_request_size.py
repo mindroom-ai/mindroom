@@ -419,7 +419,7 @@ def test_answered_audio_does_not_anchor_follow_up_sizing_on_audio_capable_routes
     fork = SummaryFork(sizer=sizer, request=req_2, context_window=48_000, reserve_tokens=500, mid_turn=False)
     assert prepare_fork_request(fork, summary_prompt="Summarize", summary_model_identity=model.identity, now=now) == (
         None,
-        "prefix_not_anchored",
+        "prefix_unverified",
     )
 
     # Request 3 anchors on asst_2 (which answered the audio-omitted request 2).

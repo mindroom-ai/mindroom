@@ -147,18 +147,37 @@ def _remember_scope_frame(
 
 async def _build_scope_fork(
     sizer: RequestSizer,
-    template: ModelRequest,
-    system_messages: Sequence[Message],
-    plan: ResolvedHistoryExecutionPlan,
-    session: ConversationSession,
+    inputs: HistoryPreparationInputs,
+    context: ScopeSessionContext,
     runs: Sequence[AnyRunRecord],
     *,
+    frame: tuple[ModelRequest, Sequence[Message]] | None = None,
+    prefer_previous_native: bool = False,
     fork_only: bool = False,
-    native_basis: str | None = None,
 ) -> SummaryFork | None:
-    if not runs or plan.compaction_context_window is None:
+    plan, session = inputs.execution_plan, context.session
+    if session is None or not runs or plan.compaction_context_window is None:
         return None
-    if native_basis is None and (template.native_compaction is not None or latest_native_settings(runs) is not None):
+    recorded_native = latest_native_settings(runs)
+    if frame is None or (prefer_previous_native and frame[0].native_compaction is None and recorded_native is not None):
+        # An incoming turn that disabled native replay hasn't used the previous frame's cache.
+        key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
+        frame = lookup_fork_frame(key)
+    if frame is None:
+        return None
+    template, system_messages = frame
+    native_basis = None
+    if template.native_compaction is not None:
+        native_basis = await asyncio.to_thread(
+            warm_native_basis,
+            sizer.model,
+            template,
+            system_messages,
+            session,
+            runs,
+            inputs,
+        )
+    if not native_basis and (template.native_compaction is not None or recorded_native is not None):
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
@@ -166,7 +185,7 @@ async def _build_scope_fork(
             model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
             mid_turn=False,
             compaction_strategy="skipped" if fork_only else "xml",
-            fork_skip_reason="native_compaction_active",
+            fork_skip_reason="native_basis_unproven",
         )
         return None
     return await asyncio.to_thread(
@@ -608,7 +627,8 @@ async def prepare_scope_history(
     mark_pipeline_timing(sizing_timing, "static_request_sizing_ready")
     persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
-    native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages
+    ephemeral = frame.request().has_ephemeral_messages
+    native_allowed = allow_native_compaction and whole_history_allowed and not ephemeral
     configure_native = partial(
         configure_native_history,
         model,
@@ -677,7 +697,6 @@ async def prepare_scope_history(
         compaction_lifecycle=compaction_lifecycle,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
-    _remember_scope_frame(scope_context, frame, native_history)
     logger.info(
         "History preparation check",
         scope=scope_context.scope.key,
@@ -705,6 +724,14 @@ async def prepare_scope_history(
         )
 
     if compaction_decision.mode == "required":
+        fork = await _build_scope_fork(
+            sizer,
+            resolved_inputs,
+            scope_context,
+            visible_runs,
+            frame=(with_native_history(frame.template, native_history), frame.system_messages),
+            prefer_previous_native=state.force_compact_before_next_run or ephemeral,
+        )
         # The portable text owner always receives canonical history and counts.
         if native_history is not None and native_history.native_compaction is not None:
             native_history = native_history.without_native_compaction()
@@ -714,14 +741,6 @@ async def prepare_scope_history(
         # Notices show the history's share of the decision's target (trigger or limit).
         history_budget = _history_share(compaction_decision.target_tokens, static_tokens)
         history_tokens = max(0, request_size.tokens - static_tokens)
-        fork = await _build_scope_fork(
-            sizer,
-            with_native_history(frame.template, native_history),
-            frame.system_messages,
-            execution_plan,
-            session,
-            visible_runs,
-        )
         compaction_result = await _compact_stored_scope(
             scope_context,
             resolved_inputs,
@@ -751,6 +770,7 @@ async def prepare_scope_history(
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_ready")
             pipeline_timing.note(compaction_reply_outcome=compaction_reply_outcome)
+    _remember_scope_frame(scope_context, frame, sized.native_history)
     return PreparedScopeHistory(
         session=scope_context.session,
         resolved_inputs=resolved_inputs,
@@ -846,39 +866,18 @@ async def scope_fork_from_warm_frame(
     runs: Sequence[AnyRunRecord],
     fork_only: bool = False,
 ) -> SummaryFork | None:
-    """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
-    session = context.session
-    if session is None:
-        return None
-    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
-    if frame is None:
-        return None
-    template, system_messages = frame
+    """Build a stored-history fork when preparation needs the previous request frame."""
     plan = inputs.execution_plan
-    native_basis = None
     if fork_only:
         # Idle compaction never uses the separately configured XML compaction model.
         window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
-        plan = replace(plan, compaction_context_window=window)
-        if template.native_compaction is not None:
-            native_basis = await asyncio.to_thread(
-                warm_native_basis,
-                model,
-                template,
-                system_messages,
-                session,
-                runs,
-                inputs,
-            )
+        inputs = replace(inputs, execution_plan=replace(plan, compaction_context_window=window))
     return await _build_scope_fork(
         request_sizer(model, config, plan.active_model_name),
-        template,
-        system_messages,
-        plan,
-        session,
+        inputs,
+        context,
         runs,
         fork_only=fork_only,
-        native_basis=native_basis,
     )
 
 

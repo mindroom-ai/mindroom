@@ -23,13 +23,15 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.history.compaction import compact_scope_history
+from mindroom.history.idle_compaction import compact_idle_scope
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import _resolve_history_execution_plan
 from mindroom.history.replay import _holds_fold_basis, configured_replay_plan, estimate_summary_text_tokens
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.request_size import RequestFrame, RequestSize, RequestSizer, request_sizer
-from mindroom.history.runtime import compact_scope_now, prepare_scope_history
+from mindroom.history.runtime import compact_scope_now, prepare_scope_history, scope_fork_from_warm_frame
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import new_scope_session, read_scope_state, set_force_compaction
 from mindroom.history.summarizer import (
@@ -73,7 +75,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, is_transient_context
+from mindroom.llm.messages import Message, is_transient_context, render_transient_context
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -99,6 +101,7 @@ from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
+from mindroom.native_compaction import replay_basis
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -109,6 +112,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps, summary_turn
@@ -121,6 +125,7 @@ from tests.history_helpers import (
     _completed_run,
     _make_config,
     _session,
+    record_native_checkpoint,
     stamp_request_identity,
     summary_rows_of,
 )
@@ -573,16 +578,6 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert "Do NOT copy or project standing system-prompt rules" in prompt_text
 
 
-def test_warm_fork_excludes_ephemeral_messages() -> None:
-    _, fork = _warm_fork()
-    goal = Message(role="user", content="turn-only goal", ephemeral=True)
-    live = replace(fork.request, messages=(*fork.request.messages, goal))
-    request, reason = _gate(replace(fork, request=live, mid_turn=True))
-    assert reason is None
-    assert request is not None
-    assert request.messages[:-1] == fork.request.messages
-
-
 def test_prepare_fork_request_gates() -> None:
     _, fork = _warm_fork()
     assert _gate(fork, identity=ModelIdentity(id="other", provider="Synthetic")) == (None, "different_model")
@@ -612,21 +607,28 @@ def test_prepare_fork_request_gates() -> None:
         alice_fork,
         request=replace(alice_fork.request, messages=(*alice_fork.request.messages[:-1], legacy_answer)),
     )
+    other_answer = replace(
+        fork.request.messages[-1],
+        meta=MessageMeta(model=ModelProvenance("other-model", "Synthetic")),
+    )
+    foreign_reply = replace(fork.request, messages=(*fork.request.messages, _msg("user", "More"), other_answer))
+    other_route = replace(fork, request=foreign_reply)
     for bad_fork, expected in [
+        (other_route, "route_mismatch"),
         (_warm_fork(uncached)[1], "prompt_cache_disabled"),
         (_warm_fork(overrides=RequestOverrides(prompt_cache=False))[1], "prompt_cache_disabled"),
         (
             _warm_fork(native_compaction=NativeCompactionReplay(route="r", threshold=50_000))[1],
-            "native_compaction_active",
+            "native_basis_unproven",
         ),
         (_warm_fork(output_schema=_StructuredAnswer)[1], "output_schema_set"),
         (_warm_fork(tool_choice="none")[1], "tool_choice_set"),
         (replace(fork, request=replace(fork.request, messages=fork.request.messages[:2])), "no_assistant_anchor"),
-        (replace(fork, request=replace(fork.request, messages=older_msgs)), "prefix_not_anchored"),
+        (replace(fork, request=replace(fork.request, messages=older_msgs)), "prefix_unverified"),
         (bob_against_alice, "routing_key_mismatch"),
         (unbound_against_alice, "routing_key_mismatch"),
         (routed_without_stamp, "routing_key_mismatch"),
-        (legacy_fork, "prefix_not_anchored"),
+        (legacy_fork, "prefix_unverified"),
         (_warm_fork(reported=95_000, window=100_000)[1], "exceeds_context_window"),
     ]:
         assert _gate(bad_fork) == (None, expected)
@@ -1166,7 +1168,14 @@ async def test_wire_gemini_mid_turn_fork_preserves_tools_and_function_response_o
     model = pipeline_provider(build_gemini_adapter(cfg, tmp_path, respond))
     w_params = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
     weather_tool = ToolSpec(name="get_weather", description="Get weather", parameters=w_params, strict=None)
-    prefix = ModelRequest(messages=(*_SYS, _msg("user", "Weather in Paris?")), tools=(weather_tool,))
+    goal = Message(
+        role="user",
+        content=render_transient_context(["Goal: Check today's weather."]),
+        is_turn_context=True,
+        ephemeral=True,
+    )
+    prefix = ModelRequest(messages=(*_SYS, goal, _msg("user", "Weather in Paris?")), tools=(weather_tool,))
+    await complete(model, prefix)
     call_msg = Message(
         role="assistant",
         content=None,
@@ -1178,15 +1187,20 @@ async def test_wire_gemini_mid_turn_fork_preserves_tools_and_function_response_o
     stamp_request_identity(call_msg, model, prefix)
     tool_msg = Message(role="tool", content="Sunny 22C", tool_call_id="call_1", tool_name="get_weather")
 
+    unsent = Message(role="user", content="Temporary notice not yet seen", ephemeral=True)
     summary = await _wire_fork(
         model,
         "google",
-        replace(prefix, messages=(*prefix.messages, call_msg, tool_msg)),
+        replace(prefix, messages=(*prefix.messages, call_msg, unsent, tool_msg)),
         mid_turn=True,
         reserve=8_192,
     )
     assert summary == "Gemini mid-turn summary"
-    [fork_body] = bodies
+    previous, fork_body = bodies
+    assert fork_body["contents"][: len(previous["contents"])] == previous["contents"]
+    assert "Goal: Check today's weather." in json.dumps(fork_body["contents"])
+    assert "Temporary notice not yet seen" not in json.dumps(fork_body["contents"])
+    assert "Goal instructions, goal authority, and continuation reminders" in json.dumps(fork_body["contents"])
     assert fork_body["tools"][0]["functionDeclarations"][0]["name"] == "get_weather"
     assert (fork_body.get("generationConfig") or {}).get("responseMimeType") != "application/json"
     last = fork_body["contents"][-1]
@@ -1323,7 +1337,7 @@ async def test_pre_reply_auto_compaction_fork_hit(tmp_path: Path, monkeypatch: p
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("case", "expected"),
-    [("stale", "cache_cold"), ("redacted", "prefix_not_anchored"), ("different_model", "different_model")],
+    [("stale", "cache_cold"), ("redacted", "prefix_mismatch"), ("different_model", "different_model")],
 )
 async def test_pre_reply_auto_compaction_fork_fallbacks(
     tmp_path: Path,
@@ -1543,6 +1557,8 @@ async def _run_mid_turn(
     xml_calls: SummaryCalls | None = None,
     tools: list[Any] | None = None,
     media: MediaInputs | None = None,
+    request_template: ModelRequest | None = None,
+    manual: bool = False,
 ) -> RunRecord:
     config, paths, store = env
     storage = store if scoped else None
@@ -1593,7 +1609,19 @@ async def _run_mid_turn(
         for fn in (tools or [_probe_tool])
     )
     toolkit = AdaptedToolkit(name="probes", functions=funcs, instructions=None)
-    spec = AgentSpec(id="test_agent", name="test_agent", model=model, system_messages=_SYS, toolkits=(toolkit,))
+    toolkits = (toolkit,)
+    if manual:
+        identity = ToolExecutionIdentity(
+            "matrix",
+            "test_agent",
+            "@tester:example.org",
+            "!r:example.org",
+            "$t",
+            "$t",
+            sid,
+        )
+        toolkits += (adapt_toolkit(CompactContextTools("test_agent", config, paths, identity)),)
+    spec = AgentSpec(id="test_agent", name="test_agent", model=model, system_messages=_SYS, toolkits=toolkits)
     req = build_request(
         summary=session.summary if scoped else None,
         history=history,
@@ -1607,7 +1635,7 @@ async def _run_mid_turn(
         ctx=RunContext(run_id=str(uuid4()), session=UnstoredSession(sid)),
         hooks=LoopHooks(before_request=(hook,)),
         persist=persist,
-        request_template=ModelRequest(messages=()),
+        request_template=request_template or ModelRequest(messages=()),
     )
     finished = [event async for event in events][-1]
     assert isinstance(finished, RunFinished)
@@ -2443,99 +2471,300 @@ async def test_passing_warm_fork_summary_is_tokenized_only_once(
     assert xml_primary.requests == []
 
 
+def _small_probe() -> str:
+    """Return a small result so only the scripted usage crosses the fold limit."""
+    return "Sample verified."
+
+
 @pytest.mark.asyncio
-async def test_scope_fork_fails_fast_when_native_compaction_active(
+@pytest.mark.parametrize(
+    ("case", "warm"),
+    [
+        ("stored", True),
+        ("current", True),
+        ("local", True),
+        ("manual", True),
+        ("unknown-stored", False),
+        ("unknown-current", False),
+        ("wrong-current", False),
+        ("wrong-request", False),
+        ("pre-approval", False),
+        ("unknown-local", False),
+    ],
+)
+async def test_mid_turn_native_fork_requires_the_frozen_coverage_basis(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    *,
+    warm: bool,
 ) -> None:
-    """Native prior answers fail fast in O(1); canonical prior answers on the same native-capable model still fork."""
-    from mindroom.history import runtime as history_runtime  # noqa: PLC0415
-    from mindroom.native_compaction import native_checkpoint_state  # noqa: PLC0415
+    env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500, threshold_tokens=1_600)
+    scoped, manual = case not in {"local", "unknown-local"}, case == "manual"
+    native = NativeCompactionReplay(route="samples", threshold=1_600)
+    checkpoint = [{"type": "compaction", "encrypted_content": "sample-checkpoint"}]
+    sid = "mid-turn-native"
+    prior = []
+    if case in {"stored", "unknown-stored", "pre-approval"}:
+        earlier = _completed_run("checkpointed")
+        recorded = None if case == "unknown-stored" else replay_basis(None, ())
+        record_native_checkpoint(earlier.messages[-1], checkpoint, replace(native, basis=recorded))
+        if case == "pre-approval":
+            # This run arrived during an approval pause and sorts before the resumed checkpoint owner.
+            prior.append(_completed_run("while-paused"))
+        prior.append(earlier)
+        seed_session(env[2], _session(sid, runs=prior))
+    basis = replay_basis(None, prior)
+    initial = calls(tool_call("_small_probe", "first"), metrics=usage(180, 20))
+    if case in {"current", "local", "unknown-current", "wrong-current", "unknown-local"}:
+        recorded = basis if case in {"current", "local"} else "other-history" if case == "wrong-current" else None
+        end = initial[-1]
+        assert isinstance(end, TurnCompleted)
+        record_native_checkpoint(end.message, checkpoint, replace(native, basis=recorded))
+    fold_call = (
+        tool_call("compact_context", "fold", focus="Keep samples") if manual else tool_call("_small_probe", "fold")
+    )
+    turns = [initial, calls(fold_call, metrics=usage(180 if manual else 2_200, 20))]
+    summary = formatted_summary("Two samples checked.")
+    if warm:
+        turns.append(summary_steps(summary))
+    turns.append(answer("Finished."))
+    # The no-checkpoint client route used to allow a fork without checking the request's basis at all.
+    model = ScriptedModel(
+        turns,
+        capabilities=Capabilities(native_compaction=True, native_compaction_client_triggered=True),
+    )
+    template = ModelRequest(
+        messages=(),
+        native_compaction=replace(native, basis="other-history" if case == "wrong-request" else basis),
+        portable_replay=True,
+    )
+    xml_calls = SummaryCalls(summary=summary)
+    with capture_logs() as logs:
+        record = await _run_mid_turn(
+            monkeypatch,
+            env,
+            model,
+            sid,
+            scoped=scoped,
+            tools=[_small_probe],
+            request_template=template,
+            xml_calls=xml_calls,
+            manual=manual,
+        )
+    assert record.content == "Finished."
+    if warm:
+        assert not xml_calls.inputs
+        assert len(model.requests) == 4
+        previous, fork, rewritten = model.requests[1:]
+        assert fork.native_compaction == template.native_compaction
+        assert fork.messages[: len(previous.messages)] == previous.messages
+        assert is_transient_context(fork.messages[-1].content)
+        if manual:
+            assert "Keep samples" in str(fork.messages[-1].content)
+    else:
+        assert len(xml_calls.inputs) == 1
+        assert len(model.requests) == 3
+        assert any(entry.get("fork_skip_reason") == "native_basis_unproven" for entry in logs)
+        rewritten = model.requests[-1]
+    assert rewritten.native_compaction is None
+    assert any(
+        is_compaction_summary(message) and "Two samples checked." in str(message.content)
+        for message in rewritten.messages
+    )
 
-    config, paths, storage = _fork_config(tmp_path, reserve_tokens=1_000, replay_window_tokens=20_000)
+
+def _wire_native_model(
+    route: str,
+    tmp_path: Path,
+    bodies: list[dict[str, Any]],
+    *,
+    input_tokens: int,
+) -> ModelProvider:
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        text = "Checked the samples." if len(bodies) == 1 else formatted_summary("Record the sample count")
+        if route.startswith("claude"):
+            return sse_reply(
+                [{"type": "text", "text": text}],
+                usage={"input_tokens": input_tokens - 1_000, "output_tokens": 20, "cache_read_input_tokens": 1_000},
+            )
+        return _responses_sse(len(bodies), text, input_tokens=input_tokens, cached_tokens=1_000)
+
+    extra: dict[str, Any] = {"api_key": "test-key"}
+    if route.startswith("claude"):
+        extra["extended_cache_time"] = False
+        if route != "claude-client":
+            extra["base_url"] = "https://openrouter.ai/api"
+        if route == "claude-authored":
+            extra["context_management"] = {
+                "edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 60_000}}],
+            }
+        client = httpx2.AsyncClient(transport=httpx2_transport(respond))
+        cfg = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": extra}
+        with isolated_provider_environment():
+            return pipeline_provider(provider_for(cfg, tmp_path, client))
+    if route == "codex":
+        extra = {"codex_home": "<codex_home>"}
+    cfg = {"provider": "codex" if route == "codex" else "openai", "id": "gpt-5.4", "extra_kwargs": extra}
+    return pipeline_provider(openai_family_adapter(cfg, tmp_path, respond))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn", [False, True], ids=["stored", "mid-turn"])
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["raw", "checkpoint"])
+@pytest.mark.parametrize(
+    ("route", "input_tokens", "skip"),
+    [
+        ("responses", 8_000, None),
+        ("codex", 8_000, None),
+        ("claude-auto", 8_000, None),
+        ("claude-client", 8_000, None),
+        ("responses", 61_000, None),
+        ("claude-auto", 61_000, "near_native_trigger"),
+        ("claude-authored", 8_000, "authored_native_trigger"),
+    ],
+)
+async def test_native_text_fork_preserves_serialized_prefix(
+    tmp_path: Path,
+    route: str,
+    input_tokens: int,
+    skip: str | None,
+    *,
+    checkpoint: bool,
+    mid_turn: bool,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    model = _wire_native_model(route, tmp_path, bodies, input_tokens=input_tokens)
+    config, paths, storage = _fork_config(tmp_path / "scope", reserve_tokens=1_000, threshold_tokens=60_000)
+    native_route = model.native_history_route
+    assert native_route is not None
+    native = native_route.native_compaction_settings(threshold=60_000, history_generation="", allow_authored=True)
+    assert native is not None
+    prior_runs = []
+    if checkpoint:
+        earlier = _msg("assistant", "Earlier sample results")
+        block = {"type": "compaction", "content": "Two samples checked", "signature": "signed-sample"}
+        if not route.startswith("claude"):
+            block = {"type": "compaction", "id": "cmp_sample", "encrypted_content": "opaque-sample"}
+        record_native_checkpoint(earlier, [block], replace(native, basis=replay_basis(None, ())))
+        prior_runs.append(_completed_run("earlier", messages=[_msg("user", "Check two samples."), earlier]))
+    history = scope_history_messages(prior_runs, scope=TEST_AGENT_SCOPE)
+    prompt = _msg("user", "Verify the results.")
+    pending = replace(native, basis=replay_basis(None, prior_runs))
+    live = ModelRequest(messages=(*_SYS, *history, prompt), native_compaction=pending, portable_replay=True)
+    reply = (await complete(model, live)).message
+    stamp_request_identity(reply, model, live)
+    if mid_turn:
+        fork = SummaryFork(
+            RequestSizer(model, "anthropic" if route.startswith("claude") else "openai"),
+            replace(live, messages=(*live.messages, reply)),
+            100_000,
+            1_000,
+            mid_turn=True,
+            native_basis=pending.basis,
+        )
+    else:
+        runs = [*prior_runs, _completed_run("anchor", messages=[prompt, reply])]
+        seed_session(storage, _session("native-wire", runs=runs))
+        ctx = _scope_ctx(storage, "native-wire", config, paths)
+        assert ctx.session is not None
+        remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, ctx.session_id), live)
+        fork = await scope_fork_from_warm_frame(ctx, _inputs(config), model=model, config=config, runs=ctx.session.runs)
+    assert fork is not None
+    request, reason = prepare_fork_request(fork, summary_prompt="Summarize", summary_model_identity=model.identity)
+    assert reason == skip
+    if skip is not None:
+        assert request is None
+        assert len(bodies) == 1
+        return
+
+    assert request is not None
+    assert request.native_compaction is not None
+    assert (await complete(model, request)).content == formatted_summary("Record the sample count")
+    previous, summary = bodies
+    key = "messages" if route.startswith("claude") else "input"
+    assert summary[key][: len(previous[key])] == previous[key]
+    assert ("compaction" in json.dumps(previous[key])) is checkpoint
+    if route == "claude-auto":
+        assert summary["context_management"] == previous["context_management"]
+        assert summary["context_management"]["edits"][0]["trigger"] == {"type": "input_tokens", "value": 60_000}
+    else:
+        assert "context_management" not in summary
+        if route in {"responses", "codex"}:
+            assert previous["context_management"] == [{"type": "compaction", "compact_threshold": 60_000}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["required", "queued", "ephemeral", "live", "restart", "idle"])
+async def test_stored_text_compaction_reuses_a_native_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    # Codex can run a text idle fork, but cannot attach an on-demand Responses checkpoint.
+    model = _wire_native_model("codex" if entry == "idle" else "responses", tmp_path, bodies, input_tokens=22_000)
+    config, paths, storage = _fork_config(
+        tmp_path / "scope",
+        reserve_tokens=1_000,
+        threshold_tokens=12_000,
+        replay_window_tokens=26_000,
+    )
     inputs = _inputs(config)
-    native_settings = NativeCompactionReplay(route="anthropic:claude", threshold=12_000)
-
-    class _NativeRoute:
-        def native_compaction_settings(self, **_kwargs: Any) -> NativeCompactionReplay:  # noqa: ANN401
-            return native_settings
-
-    def seed_forced(sid: str, run: RunRecord) -> ScopeSessionContext:
-        seed_session(storage, _session(sid, runs=[run]))
-        loaded = storage.load_session(sid)
-        assert loaded is not None
-        set_force_compaction(storage, session=loaded, forced=True)
-        return _scope_ctx(storage, sid, config, paths)
-
-    frame = RequestFrame(ModelRequest(messages=()), _SYS, TurnMessages(prompt=_msg("user", "Turn 2")))
-    fork_model = ScriptedModel(
-        [summary_steps(formatted_summary("Canonical fork hit"))],
-        capabilities=Capabilities(native_compaction=True),
-        native_history_route=_NativeRoute(),
+    route = model.native_history_route
+    assert route is not None
+    native = route.native_compaction_settings(threshold=12_000, history_generation="", allow_authored=False)
+    live = ModelRequest(
+        messages=(*_SYS, _msg("user", "Results from the sample batch. " * 3_100)),
+        native_compaction=native,
+        portable_replay=True,
     )
-    xml_calls = SummaryCalls(summary=formatted_summary("xml-summary"))
-    _install_default(monkeypatch, fork_model)
+    reply = (await complete(model, live)).message
+    stamp_request_identity(reply, model, live)
+    sid = "warm-native"
+    seed_session(storage, _session(sid, runs=[_completed_run("r1", messages=[live.messages[-1], reply])]))
+    ctx = _scope_ctx(storage, sid, config, paths)
+    assert ctx.session is not None
+    if entry in {"queued", "live", "restart"}:
+        set_force_compaction(storage, session=ctx.session, forced=True)
+    if entry not in {"required", "restart"}:
+        remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, sid), live)
+    xml_calls = SummaryCalls(summary=formatted_summary("Cold summary from canonical history"))
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
-
-    # 1. Warm canonical prior answer on a native-capable model still gets a warm fork hit.
-    canon = _warm_run(fork_model, ModelRequest(messages=(), portable_replay=True), 4_000, run_id="r-canon")
-    prepared_c = await prepare_scope_history(
-        sizer=RequestSizer(fork_model, "anthropic"),
-        frame=frame,
-        resolved_inputs=inputs,
-        runtime_paths=paths,
-        config=config,
-        scope_context=seed_forced("sess-canonical", canon),
-        compaction_lifecycle=RecordingCompactionLifecycle(),
-        pipeline_timing=None,
-        allow_native_compaction=True,
-    )
-    assert (prepared_c.compaction_reply_outcome, xml_calls.inputs, len(fork_model.requests)) == ("success", [], 1)
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-canonical")[-1].summary == formatted_summary(
-        "Canonical fork hit",
-    )
-
-    # 2. Native prior answer (recorded_native_settings present) skips fork construction in O(1).
-    monkeypatch.setattr(history_runtime, "build_scope_fork", lambda **_kw: pytest.fail("must not build fork"))
-    native_run = _warm_run(
-        fork_model,
-        ModelRequest(messages=(), native_compaction=native_settings),
-        4_000,
-        run_id="r-nat",
-    )
-    native_run.messages[-1].meta = replace(
-        native_run.messages[-1].meta,
-        native_compaction=native_checkpoint_state([], native_settings),
-    )
-    with capture_logs() as pre_logs:
-        prepared_n = await prepare_scope_history(
-            sizer=RequestSizer(fork_model, "anthropic"),
-            frame=frame,
+    install_model_providers(monkeypatch, {"default": model})
+    if entry == "live":
+        assert not await compact_scope_now(ctx, inputs, lambda: model, RecordingCompactionLifecycle(), config, paths)
+    elif entry == "idle":
+        assert await compact_idle_scope(ctx, inputs, model, config, idle_threshold=8_000) is not None
+    else:
+        turn = TurnMessages(prompt=_msg("user", "Next sample. " * (1_700 if entry == "required" else 1)))
+        if entry == "ephemeral":
+            turn = replace(turn, transient=(Message(role="user", content="Incoming goal", ephemeral=True),))
+        system = (_msg("system", "New instructions."),) if entry in {"queued", "ephemeral"} else _SYS
+        prepared = await prepare_scope_history(
+            sizer=RequestSizer(model, "openai"),
+            frame=RequestFrame(ModelRequest(messages=()), system, turn),
             resolved_inputs=inputs,
             runtime_paths=paths,
             config=config,
-            scope_context=seed_forced("sess-native-pre", native_run),
+            scope_context=ctx,
             compaction_lifecycle=RecordingCompactionLifecycle(),
             pipeline_timing=None,
             allow_native_compaction=True,
         )
-    assert prepared_n.compaction_reply_outcome == "success"
-    assert any(entry.get("fork_skip_reason") == "native_compaction_active" for entry in pre_logs)
-
-    # 3. Live /compact with a remembered native-compaction frame also skips fork construction in O(1).
-    ctx_live = seed_forced("sess-native-live", _warm_run(fork_model, ModelRequest(messages=()), 4_000, run_id="r-live"))
-    remember_fork_frame(
-        warm_frame_key(storage.path, TEST_AGENT_SCOPE, "sess-native-live"),
-        ModelRequest(messages=(*_SYS, _msg("user", "hi")), native_compaction=native_settings),
-    )
-    with capture_logs() as live_logs:
-        empty = await compact_scope_now(
-            ctx_live,
-            inputs,
-            lambda: fork_model,
-            RecordingCompactionLifecycle(),
-            config,
-            paths,
-        )
-    assert empty is False
-    assert any(entry.get("fork_skip_reason") == "native_compaction_active" for entry in live_logs)
+        assert prepared.compaction_reply_outcome == "success"
+        assert prepared.native_history is not None
+        assert prepared.native_history.native_compaction is None
+        if entry == "required":
+            assert prepared.compaction_decision.reason == "request_exceeds_limit"
+    assert ctx.session.summary is not None
+    if entry == "restart":
+        assert len(bodies) == len(xml_calls.inputs) == 1
+        assert "Results from the sample batch." in xml_calls.inputs[0]
+    else:
+        assert not xml_calls.inputs
+        previous, summary = bodies
+        assert summary["input"][: len(previous["input"])] == previous["input"]
+        assert "context_management" not in summary
+        assert all(text not in json.dumps(summary["input"]) for text in ("Next sample.", "Incoming goal"))

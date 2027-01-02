@@ -40,7 +40,7 @@ __all__ = [
     "recorded_native_settings",
     "replay_basis",
     "request_replay_basis",
-    "resumed_replay_basis",
+    "turn_replay_basis",
 ]
 
 logger = get_logger(__name__)
@@ -266,22 +266,24 @@ def request_replay_basis(
     return replay_basis(summary, runs)
 
 
-def resumed_replay_basis(
+def turn_replay_basis(
     summary: str | None,
     runs: Sequence[AnyRunRecord],
-    paused: AnyRunRecord,
+    live_messages: Sequence[Message],
     route: str,
+    *,
+    require_known_basis: bool = False,
 ) -> str:
-    """Return the replay basis for a resume sending ``runs`` before ``paused``, or empty if a checkpoint would hide runs."""
-    basis = request_replay_basis(summary, runs, route)
+    """Prove replay of ``runs`` followed by a running or resumed turn, or return empty on incomplete coverage."""
+    basis = request_replay_basis(summary, runs, route, require_known_basis=require_known_basis)
     if not basis:
         return ""
-    for message in paused.messages:
+    for message in live_messages:
         for _, checkpoint_route, recorded, _ in _checkpoints(message):
             if checkpoint_route != route:
                 continue
-            # A checkpoint already inside the paused run only covers the prefix that existed when it was emitted.
-            if recorded != basis and (recorded is not None or bool(runs)):
+            # An in-turn checkpoint only covers the prefix that existed when it was emitted.
+            if recorded != basis and (require_known_basis or recorded is not None or bool(runs)):
                 return ""
     return basis
 

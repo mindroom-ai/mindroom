@@ -86,6 +86,8 @@ class Capabilities:
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
+    # The route can replay its cached native prefix without sending the automatic trigger.
+    native_compaction_trigger_optional: bool = False
     explicitly_stored_continuation: bool = False
     provider_default_sampling: bool = False
     strict_tool_continuation: bool = False
@@ -213,7 +215,8 @@ class NativeCompactionReplay:
 
     ``route`` identifies the model, endpoint, and history generation whose stored checkpoints may be
     replayed; ``threshold`` is the input-token trigger MindRoom asks for, or None to keep the authored
-    provider policy while still replaying that route's checkpoints. ``basis`` names the history the request
+    provider policy (or omit the trigger on Responses) while still replaying that route's checkpoints.
+    ``basis`` names the history the request
     replays (``native_compaction.replay_basis``): empty when it leaves some out, None when unknown.
     """
 

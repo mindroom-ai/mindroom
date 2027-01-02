@@ -90,7 +90,9 @@ After a failed or refused summary, compaction tries the summary model's `models.
 With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](models.md#separate-work-and-personal-codex-sign-ins) or enter or leave one.
 If either model explicitly selects a [Claude Code profile](models.md#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
 To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
-Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
+Each fallback sizes the XML history for its own window.
+A successful fallback handles the remaining chunks.
+Text compaction can reuse the conversation's warm prompt cache, when it can prove the request includes the history being summarized.
 A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
@@ -168,7 +170,9 @@ An explicit `compaction.model` or a [scheduled task](../scheduling.md) with a `h
 If a request already exceeds the replay window minus `reserve_tokens`, MindRoom uses text compaction unless direct Anthropic can first compact the stored prefix enough for the reply to fit.
 Native checkpoints survive restarts and are tied to their provider, configured model `id`, and endpoint; after a switch to another `id` or endpoint, the conversation is rebuilt from its full stored history.
 Changing only a `request_params` model override keeps the checkpoint stored; on OpenRouter Responses the override turns native compaction off, so the checkpoint is not replayed while the override is present.
-When that history then needs text compaction, it starts from the latest Claude checkpoint's summary instead of summarizing everything that checkpoint covers again, as long as the summary and turns before it are still the ones its request replayed and any remaining turns fit; OpenAI checkpoints are encrypted, so they are skipped.
+A warm text summary keeps the native replay prefix when it can prove the checkpoint covers the history it replaces.
+Responses can omit the automatic trigger from the summary request, but provider-triggered Claude keeps its original trigger and falls back to XML if the summary request approaches it.
+The XML fallback can start from a readable Claude checkpoint whose covered history is unchanged, but cannot read encrypted Responses checkpoints.
 If a reply's request still would not fit, for example after a very large tool result, native compaction stays off for the rest of that reply and it [compacts as text](#compaction-during-a-reply).
 A completed response that carries a provider checkpoint logs a `Native compaction checkpoint` event with the trigger (`threshold_tokens`, `null` for an authored policy) and the checkpoint's serialized size in characters (`checkpoint_chars`).
 The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch pipeline timing` cover text compaction only.
