@@ -250,6 +250,35 @@ async def test_shutdown_refuses_a_start_that_would_wait_for_an_exiting_runtime(
     assert SESSIONS._slots == 0
 
 
+async def test_a_start_does_not_wait_for_a_runtime_exiting_on_another_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+) -> None:
+    """Concurrent headless sessions share the limit, but one loop cannot await the other's tasks."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+
+    def start_on_another_loop() -> None:
+        asyncio.run(asyncio.wait_for(_start(tmp_path), timeout=2))
+
+    try:
+        with pytest.raises(ProviderUnavailable, match="limit of 1"):
+            await asyncio.to_thread(start_on_another_loop)
+    finally:
+        release.set()
+        await retirement
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
+
+
 async def test_idle_and_parked_sessions_have_distinct_expiry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

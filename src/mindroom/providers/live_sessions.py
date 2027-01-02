@@ -94,10 +94,13 @@ class SessionRegistry[Session: LiveProcess]:
         owned = _OWNED_BY_ROOT.get(storage_root)
         shutdowns = self._shutdowns
         # A process that is already exiting frees a slot soon, so wait for it before evicting or refusing.
-        while not self._shutting_down and self._slots >= self.max_processes and self._exiting:
-            if replaces in self.live:
-                break  # The start takes the slot of the process it replaces.
-            await asyncio.wait(self._exiting, return_when=asyncio.FIRST_COMPLETED)
+        # Headless sessions on another event loop share this registry, but only tasks of this loop can be awaited.
+        loop = asyncio.get_running_loop()
+        while not self._shutting_down and self._slots >= self.max_processes and replaces not in self.live:
+            exiting = [task for task in tuple(self._exiting) if task.get_loop() is loop]
+            if not exiting:
+                break
+            await asyncio.wait(exiting, return_when=asyncio.FIRST_COMPLETED)
         freed = self._reserve(provider, replaces, shutdowns)
         task = create_background_task(
             self._launch(provider, launch, freed, owned),
