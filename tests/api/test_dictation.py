@@ -457,7 +457,7 @@ async def test_authorization_covers_admins_agents_teams_room_grants_bots_and_gue
             [b"x" * 1024],
         )
         assert (status_code, body["code"], chunks_read) == (403, "forbidden", 0)
-    assert api.limiter._in_flight_total == 0
+    assert not api.limiter._in_flight_by_user
 
     # Guest in a router room passes only when joined in room_members and allowed by a responder in that room.
     api.on_refresh = None
@@ -761,7 +761,7 @@ async def test_slow_body_read_times_out_and_releases_concurrency_slot(
     assert status_code == 400
     assert body == {"error": "Request body timed out.", "code": "invalid"}
     assert chunks_read == 1
-    assert api.limiter._in_flight_total == 0
+    assert not api.limiter._in_flight_by_user
     assert (await api.transcribe(ALICE, audio=_wav())).status_code == 200
 
 
