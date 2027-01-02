@@ -178,6 +178,21 @@ async def test_silence_between_clips_counts_as_a_pause(
 
 
 @pytest.mark.asyncio
+async def test_a_clip_inside_an_earlier_one_does_not_hide_a_later_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recorder whose clock runs behind can upload a clip that starts again within audio already covered."""
+    first = _clip("a", 0, "Ready?", ("Ready", 0.1, 0.5))
+    inside = _clip("b", 0.5, "Well?", ("Well", 0.6, 1), seconds=1)
+    reply = _clip("c", 4, "Yes.", ("Yes", 0, 0.2))
+
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return _scores((500, {3: 250}), (400, {3: 128, 5: 192}))
+
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
+    result = await attribute_remote(Nemotron("/model"), [first, inside, reply])
+    assert [result[key][0].remote_speaker for key in "abc"] == [1, 1, 2]
+
+
+@pytest.mark.asyncio
 async def test_a_recording_without_any_voice_stays_unlabeled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Background noise must not be presented as a speaker."""
     clip = _clip("a", 0, "Hm.", ("Hm", 0.1, 0.5))

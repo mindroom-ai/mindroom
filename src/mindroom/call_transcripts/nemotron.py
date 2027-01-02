@@ -77,7 +77,8 @@ class _AudioChunk:
     separator: int
 
 
-def _pack(clips: Sequence[DiarizationClip]) -> tuple[list[_AudioChunk], list[tuple[int, int]]]:
+def _pack(clips: Sequence[DiarizationClip]) -> tuple[list[_AudioChunk], list[int]]:
+    """Join the clips, and return where each one starts in samples."""
     packed, placements = [], []
     cursor = 0
     for clip in clips:
@@ -86,7 +87,7 @@ def _pack(clips: Sequence[DiarizationClip]) -> tuple[list[_AudioChunk], list[tup
         first = cursor + separator
         cursor = first + samples
         packed.append(_AudioChunk(clip.audio, samples, separator))
-        placements.append((first, cursor))
+        placements.append(first)
     return packed, placements
 
 
@@ -149,7 +150,7 @@ async def _reap(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
 def _label_words(
     scores: bytes,
     clips: Sequence[DiarizationClip],
-    placements: Sequence[tuple[int, int]],
+    placements: Sequence[int],
 ) -> list[tuple[int | None, ...]]:
     """Find the likeliest sequence of voices, where changing voice costs less after a pause.
 
@@ -160,9 +161,10 @@ def _label_words(
     tracks = [scores[channel::CHANNELS] for channel in range(CHANNELS)]
     totals = [0.0] * CHANNELS
     origins: list[list[int]] = []
-    begins = spoken = 0.0  # Seconds in the meeting; packing shortens the silence between clips.
-    for clip, (first, _) in zip(clips, placements, strict=True):
-        begins += clip.gap
+    covered = spoken = 0.0  # Seconds in the meeting; packing shortens the silence between clips.
+    for clip, first in zip(clips, placements, strict=True):
+        begins = covered + clip.gap
+        covered = max(covered, begins + clip.seconds)
         for start, end in clip.words:
             switch = _SWITCH_COST / (1 + _PAUSE_DISCOUNT * max(0.0, begins + start - spoken))
             spoken = begins + end
@@ -177,7 +179,6 @@ def _label_words(
                 + weight * math.log(max(sum(heard[c]) / (255 * len(heard[c])), _SCORE_FLOOR))
                 for c in range(CHANNELS)
             ]
-        begins += clip.seconds
     voice = max(range(CHANNELS), key=totals.__getitem__)
     path = []
     for origin in reversed(origins):
