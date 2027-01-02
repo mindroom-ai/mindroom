@@ -79,6 +79,9 @@ async def test_a_tool_turn_runs_on_the_signed_in_subscription(tmp_path: Path, mo
         return record
 
     first = await turn("run-1")
+    [idle] = session_module.SESSIONS.resting.values()
+    # Claude Code made no request of its own, such as one that names the terminal.
+    assert idle.ledger == idle.counted
     answers = [message for message in messages if message.role == "assistant"]
     messages.append(Message(role="user", content="Reply with only the word DONE."))
     second = await turn("run-2")
