@@ -8,13 +8,14 @@ This does not identify people, change live text, or apply to mic or native calls
 ## Decisions
 
 - Keep the existing STT request and only use word timestamps already present in a compatible response.
-- Align to the original token text and abstain where the timing or alignment cannot support a label.
+- Align to the original token text and leave words without a time unlabeled.
 - Hold bounded remote audio in RAM for newly admitted opt-in calls only, and require coverage of the committed remote speech lines before trying once at settlement.
 - Use a fixed, offline CPU child and stock hash-pinned Nemotron 3 weights supplied by the operator, with no executable setting and no identities or text in its input.
 - Pack unique media in chronological order, keep real joins, and give no evidence credit to injected silence or repeated uploads.
 - Keep detection separate from text reconstruction so a detector needs only audio and relative timing, and cannot rewrite words or depend on transcript or participant metadata.
 - Any future networked detector requires explicit authorization for its own destination and handling of audio and timing data; the local opt-in does not extend to it.
-- Use distinct exclusive media support and conservative word-level projection, with no attribution on detected overlap or competing evidence.
+- Give every timed word the most likely voice, and make changing voice cheaper after a pause.
+  The first version left uncertain and overlapping words unlabeled, which split sentences and doubled speaker errors on ten held-out Zoom calls (30% instead of 15%).
 - Commit the validated speaker-labeled lines atomically before notes and publication, retaining the same content on retries without retaining the audio.
 - Limit the pass to one service slot and at most 40 additional seconds, leaving the ordinary transcript on any diarization failure.
 

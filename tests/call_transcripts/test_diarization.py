@@ -1,4 +1,4 @@
-"""Synthetic clips and frame tracks exercise the local worker boundary and conservative projection."""
+"""Synthetic clips and voice scores exercise the local worker boundary and word labels."""
 
 from __future__ import annotations
 
@@ -40,6 +40,13 @@ def _clip(
     words = [{"word": word, "start": start, "end": end} for word, start, end in times]
     aligned = transcription_words(text, {"words": words}, seconds)
     return RemoteClip(line, key.encode() if audio is None else audio, aligned)
+
+
+def _scores(*runs: tuple[int, dict[int, int]]) -> bytes:
+    """Frames of 0-255 voice scores, as (number of 10 ms frames, {voice: score})."""
+    return b"".join(
+        bytes(voices.get(voice, 0) for voice in range(nemotron_worker.CHANNELS)) * count for count, voices in runs
+    )
 
 
 @pytest.mark.asyncio
@@ -103,51 +110,86 @@ def test_host_media_caps_match_the_isolated_worker(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interference", [nemotron_worker.OVERLAP, 2], ids=["overlap", "competitor"])
-async def test_off_phase_activity_vetoes_a_short_word(
-    monkeypatch: pytest.MonkeyPatch,
-    interference: int,
-) -> None:
-    """One 10 ms rival frame is enough even when the rest of the short word is exclusive."""
-    clip = _clip("a", 0, "Before word? After.", ("Before", 0.2, 0.4), ("word", 1.01, 1.06), ("After", 2, 2.2))
+async def test_overlap_and_weak_evidence_keep_the_likeliest_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uncertain words stay with their speaker instead of splitting the sentence into unlabeled pieces."""
+    clip = _clip(
+        "a",
+        0,
+        "We both talked, um quietly. Right.",
+        *(("We", 0.1, 0.3), ("both", 0.3, 0.6), ("talked", 0.6, 1), ("um", 1, 1.2), ("quietly", 1.2, 1.6)),
+        ("Right", 2.5, 2.8),
+    )
 
-    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
-        return bytes([7] * 102 + [interference] + [7] * 297)
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        # Voice 6 alone, then both with 6 louder, a near tie, silence, and finally voice 1 after a pause.
+        return _scores(
+            (30, {6: 250}),
+            (70, {6: 240, 1: 200}),
+            (20, {6: 120, 1: 130}),
+            (80, {}),
+            (200, {1: 250}),
+        )
 
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
     result = await attribute_remote(Nemotron("/model"), [clip])
     assert [(segment.remote_speaker, segment.text) for segment in result["a"]] == [
-        (1, "Before"),
-        (None, "word?"),
-        (1, "After."),
+        (1, "We both talked, um quietly."),
+        (2, "Right."),
     ]
 
 
 @pytest.mark.asyncio
-async def test_projects_only_words_with_exclusive_evidence_and_keeps_joined_media(
+@pytest.mark.parametrize(("pause", "label"), [(0.0, 1), (1.0, 2)], ids=["mid-phrase", "after-pause"])
+async def test_a_pause_makes_a_change_of_voice_more_likely(
     monkeypatch: pytest.MonkeyPatch,
+    pause: float,
+    label: int,
 ) -> None:
-    """Time ordering, joins, punctuation, overlap and absence of timings all matter at the worker seam."""
+    """The same slight evidence moves a short reply after silence but not a word inside a phrase."""
+    at = 1 + pause
+    clip = _clip("a", 0, "Was it yes?", ("Was", 0.1, 0.5), ("it", 0.5, 1), ("yes", at, at + 0.2), seconds=3)
+
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return _scores((100, {3: 250}), (round(pause * 100), {}), (200 - round(pause * 100), {3: 100, 5: 200}))
+
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
+    result = await attribute_remote(Nemotron("/model"), [clip])
+    assert result["a"][-1].remote_speaker == label
+    assert result["a"][-1].text.endswith("yes?")
+
+
+@pytest.mark.asyncio
+async def test_a_recording_without_any_voice_stays_unlabeled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Background noise must not be presented as a speaker."""
+    clip = _clip("a", 0, "Hm.", ("Hm", 0.1, 0.5))
+
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return _scores((400, {2: 90}))
+
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
+    assert await attribute_remote(Nemotron("/model"), [clip]) == {}
+
+
+@pytest.mark.asyncio
+async def test_labels_follow_voices_across_clips_in_time_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Time ordering, joins, punctuation and missing word times all matter at the worker seam."""
     first = _clip("a", 10, "Hello, untimed there!", ("Hello", 0.08, 0.48), ("there", 1, 1.2))
-    second = _clip("b", 14.04, "Now? Overlap. Weak.", ("Now", 0.1, 0.5), ("Overlap", 1, 1.28), ("Weak", 2, 2.4))
+    second = _clip("b", 14.04, "Now? Again.", ("Now", 0.1, 0.5), ("Again", 1, 1.28))
     third = _clip("c", 1e12, "Back.", ("Back", 0.2, 0.5))
 
-    async def frames(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
+    async def scores(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
         assert clips == [
             nemotron._AudioChunk(b"a", 64_000, 0),
             nemotron._AudioChunk(b"b", 64_000, 0),
             nemotron._AudioChunk(b"c", 64_000, 1280),
         ]
-        # First and last are channel 7, with a rival in "there"; middle is channel 2 with overlap and silence.
-        first_track = bytes([7] * 104 + [2] * 8 + [7] * 288)
-        second_track = bytes([2] * 104 + [9] * 24 + [2] * 72 + [0] * 48 + [2] * 152)
-        return first_track + second_track + bytes(8) + b"\x07" * 400
+        return _scores((400, {6: 250}), (400, {1: 250}), (8, {}), (400, {6: 250}))
 
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
     output = await attribute_remote(Nemotron("/model"), [third, first, second])
     assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
-        "a": [(1, "Hello,"), (None, "untimed there!")],
-        "b": [(2, "Now?"), (None, "Overlap. Weak.")],
+        "a": [(1, "Hello,"), (None, "untimed"), (1, "there!")],
+        "b": [(2, "Now? Again.")],
         "c": [(1, "Back.")],
     }
 
@@ -160,68 +202,28 @@ async def test_padding_uses_the_unrounded_gap_from_last_playable_coverage(monkey
     second = _clip("b", 4.08001, "Two.", ("Two", 0.1, 0.5))
     third = _clip("c", 8.160, "Three.", ("Three", 0.1, 0.5))
 
-    async def frames(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
+    async def scores(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
         assert [(chunk.audio, chunk.separator) for chunk in chunks] == [(b"a", 0), (b"b", 1280), (b"c", 0)]
-        return b"\x07" * 1208
+        return _scores((1208, {6: 250}))
 
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
     assert list(await attribute_remote(Nemotron("/model"), [tiny, third, first, second])) == ["a", "b", "c"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", [nemotron_worker.OVERLAP, 2])
-async def test_a_shared_frame_can_veto_attribution_at_either_side_of_a_join(
-    monkeypatch: pytest.MonkeyPatch,
-    boundary: int,
-) -> None:
-    """A boundary word can have enough exclusive evidence yet still intersect overlap or a rival channel."""
-    first = _clip("a", 0, "Intro tail.", ("Intro", 0.08, 0.48), ("tail", 3.8, 4.031), seconds=4.032)
-    second = _clip("b", 4.032, "Edge. Next.", ("Edge", 0.001, 0.29), ("Next", 0.5, 1))
-
-    async def frames(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
-        assert chunks[1].separator == 0
-        return bytes([7] * 403 + [boundary] + [7] * 399)
-
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
-    output = await attribute_remote(Nemotron("/model"), [first, second])
-    assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
-        "a": [(1, "Intro"), (None, "tail.")],
-        "b": [(None, "Edge."), (1, "Next.")],
-    }
-
-
-@pytest.mark.asyncio
-async def test_shared_frame_gives_neither_clip_positive_support(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Even an exclusive hop cannot support a word inside the part of a frame shared with another clip."""
-    first = _clip("a", 0, "Intro tail.", ("Intro", 0.1, 0.4), ("tail", 4.026, 4.032), seconds=4.032)
-    second = _clip("b", 4.032, "Edge. Next.", ("Edge", 0.001, 0.009), ("Next", 0.5, 1))
-
-    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
-        return b"\x07" * 803
-
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
-    result = await attribute_remote(Nemotron("/model"), [first, second])
-    assert {key: [(s.remote_speaker, s.text) for s in segments] for key, segments in result.items()} == {
-        "a": [(1, "Intro"), (None, "tail.")],
-        "b": [(None, "Edge."), (1, "Next.")],
-    }
-
-
-@pytest.mark.asyncio
-async def test_replay_cannot_supply_extra_evidence_or_get_its_own_label(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A replay does not promote a channel with 299 hops; a distinct channel with exactly 300 survives."""
+async def test_replayed_audio_is_analyzed_once_and_stays_unlabeled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A duplicate upload has no trustworthy position in the call, so neither copy gets a label."""
     a = _clip("a", 0, "Hi.", ("Hi", 0.1, 0.5), audio=b"same")
     replay = _clip("b", 4, "Hi.", ("Hi", 0.1, 0.5), audio=b"same")
-    c = _clip("c", 8, "Yes! Short?", ("Yes", 0.1, 0.5), ("Short", 3.8, 3.98))
+    c = _clip("c", 8, "Yes!", ("Yes", 0.1, 0.5))
 
-    async def frames(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
+    async def scores(_model: Path, clips: list[nemotron._AudioChunk]) -> bytes:
         assert [clip.audio for clip in clips] == [b"same", b"c"]
-        return bytes([1] * 279 + [0] * 129 + [3] * 300 + [0] * 80 + [1] * 20)
+        return _scores((408, {0: 250}), (400, {2: 250}))
 
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
     output = await attribute_remote(Nemotron("/model"), [a, replay, c])
-    assert list(output) == ["c"]
-    assert [(s.remote_speaker, s.text) for s in output["c"]] == [(1, "Yes!"), (None, "Short?")]
+    assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {"c": [(1, "Yes!")]}
 
 
 def test_worker_decodes_synthetic_wav_and_trimmed_ogg_in_memory() -> None:
@@ -257,14 +259,15 @@ def test_worker_accepts_80_ms_separator_not_a_single_hop(monkeypatch: pytest.Mon
 def test_worker_scores_all_valid_logits_and_rejects_a_nonprefix_mask() -> None:
     """Use real tensors without model artifacts, accelerator, or a mandatory torch dependency."""
     torch = pytest.importorskip("torch")
-    logits = torch.full((1, 12, 8), -10.0)
-    logits[0, :, 6] = 10.0
-    logits[0, 1, 1] = -0.5  # Above the competitor threshold but below the exclusive threshold.
-    logits[0, 5, 6] = -10.0
-    logits[0, 5, 1] = 10.0
-    logits[0, 9, 6] = 0.0  # One active channel, but below the exclusive threshold.
+    logits = torch.full((1, 12, nemotron_worker.CHANNELS), -20.0)
+    logits[0, :, 6] = 20.0
+    logits[0, 1, 1] = 0.0
     mask = torch.tensor([[True] * 11 + [False]])
-    assert nemotron_worker._score_frames(logits, mask, 11) == bytes([7, 9, 7, 7, 7, 2, 7, 7, 7, 0, 7])
+    assert nemotron_worker._score_frames(logits, mask, 11) == _scores(
+        (1, {6: 255}),
+        (1, {6: 255, 1: 128}),
+        (9, {6: 255}),
+    )
     mask[0, 1] = False
     mask[0, -1] = True  # Right number of valid rows, but not a prefix.
     with pytest.raises(ValueError, match="Unexpected Nemotron output"):
@@ -286,7 +289,7 @@ async def test_worker_rejects_bad_extent_before_launch(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["timeout", "cancel-during-launch", "oversized", "invalid-channel", "valid-long"])
+@pytest.mark.parametrize("action", ["timeout", "cancel-during-launch", "oversized", "truncated", "valid-long"])
 async def test_worker_deadline_and_cancellation_reap_the_child(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -309,8 +312,8 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
             "timeout": "time.sleep(30)",
             "cancel-during-launch": "time.sleep(30)",
             "oversized": "sys.stdout.buffer.write(bytes(200000))",
-            "invalid-channel": "sys.stdout.buffer.write(bytes(7) + bytes([10]))",
-            "valid-long": "sys.stdout.buffer.write(bytes([1]) * 360_008)",
+            "truncated": "sys.stdout.buffer.write(bytes(63))",
+            "valid-long": "sys.stdout.buffer.write(bytes([1]) * 360_008 * 8)",
         }[action]
     )
     stand_in = tmp_path / "worker.py"
@@ -354,7 +357,7 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(task, timeout=0.1)
     else:
-        assert await task == (b"\x01" * 360_008 if action == "valid-long" else None)
+        assert await task == (b"\x01" * 360_008 * 8 if action == "valid-long" else None)
     [process] = processes
     assert process.returncode is not None
 

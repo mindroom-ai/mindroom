@@ -16,12 +16,12 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from torch import Tensor
 
-__all__ = ["FRAME_SAMPLES", "HEADER", "MAX_CLIPS", "MAX_MEDIA_SECONDS", "OVERLAP", "RATE", "SEPARATOR_SAMPLES"]
+__all__ = ["CHANNELS", "FRAME_SAMPLES", "HEADER", "MAX_CLIPS", "MAX_MEDIA_SECONDS", "RATE", "SEPARATOR_SAMPLES"]
 
 RATE = 16_000
 FRAME_SAMPLES = 160  # 10 ms between output logits, despite 8x encoder subsampling.
 SEPARATOR_SAMPLES = 1280  # 80 ms clip-gap threshold and silence padding.
-OVERLAP = 9  # 0 = no confident channel, 1-8 = exclusive channel, 9 = competing channels.
+CHANNELS = 8  # Voices the model can tell apart; it returns one 0-255 activity score for each per frame.
 MAX_CLIPS = 4096
 MAX_MEDIA_SECONDS = 3600
 HEADER = struct.Struct("!III")  # Compressed byte count, playable 16 kHz samples, leading silence samples.
@@ -140,7 +140,7 @@ def _predict(directory: Path, pcm: NDArray[np.float32]) -> bytes:
             model.config.chunk_right_context,
             model.config.head_config.num_speakers,
         )
-        != (RATE, FRAME_SAMPLES, 8, 340, 40, 8)
+        != (RATE, FRAME_SAMPLES, 8, 340, 40, CHANNELS)
     ):
         msg = "Unexpected Nemotron loader or geometry"
         raise ValueError(msg)
@@ -157,7 +157,7 @@ def _score_frames(logits: Tensor, mask: Tensor, valid: int) -> bytes:
     import torch  # noqa: PLC0415 - optional worker dependency
 
     if (
-        logits.shape != (1, valid + 1, 8)
+        logits.shape != (1, valid + 1, CHANNELS)
         or mask.shape != (1, valid + 1)
         or not (mask[0, :valid] == 1).all()
         or mask[0, valid] != 0
@@ -166,10 +166,7 @@ def _score_frames(logits: Tensor, mask: Tensor, valid: int) -> bytes:
         msg = "Unexpected Nemotron output"
         raise ValueError(msg)
     # Learned subpixel upsampling gives distinct logits at each hop; exclude the padded final row.
-    scores = logits[0, :valid].sigmoid()
-    strongest, channel = scores.max(dim=-1)
-    frames = torch.where((scores >= 0.30).sum(dim=-1) > 1, OVERLAP, torch.where(strongest >= 0.70, channel + 1, 0))
-    return frames.to(torch.uint8).numpy().tobytes()
+    return (logits[0, :valid].sigmoid() * 255).round().to(torch.uint8).numpy().tobytes()
 
 
 def _main() -> None:
