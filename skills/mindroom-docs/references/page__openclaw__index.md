@@ -100,7 +100,7 @@ OpenClaw-style agents use the same memory backends as every other agent; see [Me
 The recommended setup is `memory_backend: file` with `memory.auto_flush.enabled: true`, as in the example above.
 
 With the `file` backend, MindRoom loads `MEMORY.md` into every reply's prompt automatically, so leave it out of `context_files`.
-If you switch the agent to `mem0` and still want `MEMORY.md` preloaded, add it to `context_files`.
+If you switch the agent to `vector` and still want `MEMORY.md` preloaded, add it to `context_files`.
 Use [knowledge bases](https://docs.mindroom.chat/knowledge/) only for non-memory documents that should be searchable as external knowledge.
 
 ## Context and history

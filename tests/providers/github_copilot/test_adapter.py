@@ -8,9 +8,11 @@ import base64
 import traceback
 from dataclasses import replace
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.budgets.pricing import PricedModel
@@ -46,6 +48,7 @@ from mindroom.llm.provider import (
     complete,
 )
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.providers.github_copilot import session as session_module
 from mindroom.providers.github_copilot.session import SESSIONS, LiveSession
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
@@ -110,6 +113,57 @@ async def test_closing_a_partial_stream_releases_its_slot(tmp_path: Path, monkey
     assert isinstance(event, TextDelta)
     assert SESSIONS._slots == 0
     assert (await complete(provider, request)).content == "Hello again."
+
+
+@pytest.mark.parametrize("outcome", ["handoff", "preflight", "signed-out"])
+async def test_scratch_cleanup_timeout_preserves_startup_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(
+        tmp_path,
+        {"text": ["Hello."]},
+        {"text": ["Hello again."]},
+        auth={"isAuthenticated": outcome != "signed-out"},
+    )
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    request = ModelRequest(messages=[_user("Say hello.")])
+    if outcome == "handoff":
+        await complete(provider, request)
+
+    release = Event()
+    remove_scratch = session_module._remove_scratch
+
+    def stall_cleanup(scratch: Path) -> None:
+        release.wait(timeout=10)
+        remove_scratch(scratch)
+
+    monkeypatch.setattr(session_module, "_remove_scratch", stall_cleanup)
+    monkeypatch.setattr(session_module, "_STOP_SECONDS", 1)
+    retirement = None
+    try:
+        with capture_logs() as logs:
+            if outcome == "handoff":
+                [old] = SESSIONS.live
+                retirement = SESSIONS.retire(old)
+                assert (await complete(provider, request)).content == "Hello again."
+                await retirement
+            elif outcome == "signed-out":
+                with pytest.raises(AuthenticationFailed, match="not signed in"):
+                    await provider.preflight()
+            else:
+                await provider.preflight()
+    finally:
+        release.set()
+        if retirement is not None:
+            await asyncio.gather(retirement, return_exceptions=True)
+
+    assert any(log["event"] == "github_copilot_scratch_cleanup_timed_out" for log in logs)
+    lifecycle = [entry["kind"] for entry in cli.entries() if entry["kind"] in {"spawn", "exit"}]
+    assert lifecycle == (["spawn", "exit", "spawn"] if outcome == "handoff" else ["spawn", "exit"])
+    assert SESSIONS._slots == (1 if outcome == "handoff" else 0)
 
 
 async def test_create_session_checks_dispatch_after_startup_and_before_transferring_content(tmp_path: Path) -> None:
@@ -342,6 +396,26 @@ async def test_a_stale_parked_process_is_retired_and_tool_results_are_replayed_c
         assert stale["sessionId"] == first["sessionId"]
         assert stale["requestId"] == "external-call_a"
         assert stale["result"]["textResultForLlm"] == "LILAC-HERON"
+
+
+async def test_a_user_message_after_waiting_results_rebuilds_instead_of_dropping_the_user_message(
+    tmp_path: Path,
+) -> None:
+    cli = fake_cli(tmp_path, {"calls": [["call_a", "a"]]}, {"text": ["Read the new instruction."]})
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    first = await complete(provider, ModelRequest(messages=[_user("Look up a.")], tools=[_LOOKUP]))
+    directive = "Summarize progress so far."
+    request = ModelRequest(
+        messages=[_user("Look up a."), first.message, _result("call_a", "LILAC-HERON"), _user(directive)],
+        tools=[_LOOKUP],
+    )
+
+    assert (await complete(provider, request)).content == "Read the new instruction."
+    assert not cli.rpc("session.tools.handlePendingToolCall")
+    original, rebuilt = cli.rpc("session.send")
+    assert original["sessionId"] != rebuilt["sessionId"]
+    assert "LILAC-HERON" in rebuilt["prompt"]
+    assert rebuilt["prompt"].endswith(directive)
 
 
 async def test_matching_history_reuses_an_idle_session_across_provider_instances(tmp_path: Path) -> None:

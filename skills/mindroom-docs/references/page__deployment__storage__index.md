@@ -7,10 +7,10 @@ This page covers where MindRoom keeps its data, what to back up, how to configur
 MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `MINDROOM_STORAGE_PATH` to use another directory.
 
 - `agent_state/agents/*/sessions/`, `agent_state/private_instances/*/*/sessions/`, and `teams/*/sessions/` - Conversation history (SQLite)
-- `agent_state/agents/*/chroma/` - Per-agent Mem0 ChromaDB storage
-- `agent_state/agents/*/mem0/` - Per-agent Mem0 history, which keeps the text of changed and deleted memories and the recent conversation messages Mem0 reads when it extracts memories
+- `agent_state/agents/*/vector_memory/` - Per-agent SQLite vector facts and bounded extraction context
+- `agent_state/agents/*/chroma/` and `agent_state/agents/*/mem0/` - Retained legacy embedded Mem0 vectors and history, not used by native vector memory
 - `agents/*/workspace/` - Per-agent workspace files, including file-backed memory
-- `team_memory/` - Team memory shared by each team's members: one Mem0 store all teams share (`chroma/`, `mem0/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
+- `team_memory/` - Team memory shared by each team's members: one SQLite vector database all teams share (`vector_memory/`), each team's records kept apart, and each team's `MEMORY.md` under `team_memory/team_<sorted_members>/`
 - `private_instances/` - Private workspaces, one tree per requester scope; their primary-owned state lives in `agent_state/private_instances/`
 - `shared_directories/` - [Shared directories](https://docs.mindroom.chat/tools/execution-and-coding/#shared_directories) at `shared_directories/<agent>/<name>/`; deleting one leaves an empty folder, and the directories of agents removed from the config stay until you delete them
 - `knowledge_db/` - Knowledge base vector stores
@@ -28,6 +28,8 @@ MindRoom stores data in `mindroom_data/` next to `config.yaml` by default; set `
 
 Set `MINDROOM_SESSION_STORAGE_PATH` to store sessions on a separate volume; memory stays under the storage directory. A separate session volume keeps its existing `agents/`, `private_instances/`, and `teams/` layout.
 The session volume cannot be the main storage root, contain a worker-writable tree, or be inside one. This applies to both the configured path and its resolved target. On the main storage volume, worker-writable trees include `agents/`, `private_instances/`, `shared_directories/`, the static runner's `sandbox-runner/` scratch directory, and dedicated-worker scratch under `workers/` and any Kubernetes prefix set by `MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX`.
+
+Treat retained `mem0/` history and backups containing it as sensitive: they can include changed or deleted memories and recent messages.
 
 ### Backups
 

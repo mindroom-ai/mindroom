@@ -11,6 +11,7 @@ from mindroom.ai_policy import allowed_tags, require_embedder_allowed
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_embedder_api_key, get_ollama_api_key, get_ollama_host, get_openai_base_url
+from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER, capture_embedder_health_recorder
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
@@ -18,18 +19,25 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.google_adc import load_google_application_credentials
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
 __all__ = [
+    "UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL",
     "PreparedRecallEmbedder",
     "create_configured_embedder",
     "embedder_client_signature",
     "prepare_recall_embedder",
     "resolve_embedder_settings",
 ]
+
+UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL = (
+    "Unsupported memory.embedder.provider. Choose a supported embedding provider, such as openai."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +76,7 @@ def resolve_embedder_settings(
     runtime_paths: RuntimePaths,
     *,
     explicit_destination: bool = False,
+    vector_memory: bool = False,
 ) -> _ResolvedEmbedderSettings:
     """Resolve provider settings and credentials through one runtime boundary."""
     provider = config.memory.embedder.provider
@@ -100,7 +109,7 @@ def resolve_embedder_settings(
             model=embedder_config.model,
             host=get_ollama_host(runtime_paths=runtime_paths, configured_host=embedder_config.host, saved_first=True),
             dimensions=None,
-            api_key=get_ollama_api_key(runtime_paths),
+            api_key=None if vector_memory else get_ollama_api_key(runtime_paths),
         )
     if provider == "vertex_ai":
         return _ResolvedEmbedderSettings(
@@ -125,21 +134,28 @@ def create_configured_embedder(
     *,
     health_recorder: EmbedderHealthRecorder | None = None,
     caller_retries: bool = False,
+    vector_memory: bool = False,
+    before_memory_request: Callable[[], None] | None = None,
 ) -> Embedder:
     """Create the configured embedding provider used for semantic indexes.
 
     ``caller_retries`` turns off the OpenAI embedder's own retries for a caller that retries failed requests itself, as
-    a knowledge refresh does, so its classified failures alone decide what is sent again. Other callers keep those
-    retries, since nothing retries their requests in place: the knowledge graph retries only a whole episode minutes
-    later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
+    a knowledge refresh does, so its classified failures alone decide what is sent again. Vector memory retries each
+    transiently failed batch above its live policy check. Other callers keep SDK retries; the knowledge graph retries
+    only a whole episode minutes later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
     require_embedder_allowed(config)
     health_recorder = health_recorder or capture_embedder_health_recorder(config)
-    settings = resolve_embedder_settings(config, runtime_paths)
+    settings = resolve_embedder_settings(config, runtime_paths, vector_memory=vector_memory)
 
     if settings.provider == "openai":
-        return _create_openai_embedder(settings, health_recorder=health_recorder, caller_retries=caller_retries)
+        return _create_openai_embedder(
+            settings,
+            health_recorder=health_recorder,
+            caller_retries=caller_retries or vector_memory,
+            before_memory_request=before_memory_request,
+        )
 
     # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
     if settings.provider == "ollama":
@@ -147,7 +163,13 @@ def create_configured_embedder(
 
         # The resolver always resolves an Ollama host, as it does an OpenAI endpoint.
         assert settings.host is not None
-        return OllamaEmbedder(model=settings.model, host=settings.host, api_key=settings.api_key)
+        return OllamaEmbedder(
+            model=settings.model,
+            host=settings.host,
+            api_key=settings.api_key,
+            before_memory_request=before_memory_request,
+            sends_batches=vector_memory,
+        )
 
     if settings.provider == "vertex_ai":
         from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder  # noqa: PLC0415
@@ -171,14 +193,12 @@ def create_configured_embedder(
             document_prefix=settings.document_prefix,
         )
 
-    if settings.provider == "sentence_transformers":
-        return create_sentence_transformers_embedder(runtime_paths, settings.model)
+    if settings.provider == "sentence_transformers" or (vector_memory and settings.provider == "huggingface"):
+        return create_sentence_transformers_embedder(runtime_paths, settings.model, unprompted=vector_memory)
 
-    msg = (
-        f"Unsupported semantic-search embedder provider: {settings.provider}. "
-        "Supported providers: openai, ollama, sentence_transformers, vertex_ai"
-    )
-    raise ValueError(msg)
+    if vector_memory:
+        raise EmbedderRequestError(UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
+    raise ValueError(UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
 
 
 def _create_openai_embedder(
@@ -187,6 +207,7 @@ def _create_openai_embedder(
     health_recorder: EmbedderHealthRecorder,
     caller_retries: bool = False,
     pinned_destination: bool = False,
+    before_memory_request: Callable[[], None] | None = None,
 ) -> Embedder:
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
@@ -200,6 +221,7 @@ def _create_openai_embedder(
         max_retries=0 if caller_retries else None,
         health_recorder=health_recorder,
         pinned_destination=pinned_destination,
+        before_memory_request=before_memory_request,
     )
 
 

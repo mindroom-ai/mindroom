@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
@@ -98,32 +98,28 @@ class ClaudeCodeProvider:
 
     @property
     def _conversation(self) -> str:
-        """Identify whose processes a request may continue or close: no request touches a process of another."""
+        """Identify which processes can continue this conversation."""
         return stable_serialize([self.scope, str(self.storage_root), self.target.scope_key])
 
-    async def _continue(self, request: ModelRequest, tail: list[Message], session: LiveSession) -> bool:
-        """Continue with the messages from the last answer on, if they match the parked process."""
-        try:
-            if not tail or session.answer is None or request.portable_replay or session.broken() is not None:
-                return False
-            plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider)
-            if plan is None:
-                return False
-            if self.target.explicit:
-                await asyncio.to_thread(require_profile, self.target, self.identity.provider)
-            results, blocks = plan
-            await request.on_send({"model": self.identity.id, "mode": "continue", "results": results, "input": blocks})
-            # The process may have gone on meanwhile: nothing comes between this look and what continues it.
-            if session.broken() is not None:
-                return False
-            if results:
-                session.bridge.resolve(results)
-            else:
-                await session.send(blocks)
-        except BaseException as error:
-            SESSIONS.retire(session, error=error)
-            raise
-        return True
+    async def _continuation(
+        self,
+        request: ModelRequest,
+        tail: list[Message],
+        session: LiveSession,
+        *,
+        fork: bool,
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]] | None:
+        """Prepare and check a continuation without writing to the claimed process."""
+        if not tail or session.answer is None or request.portable_replay or session.broken() is not None:
+            return None
+        plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider, fork=fork)
+        if plan is None:
+            return None
+        if self.target.explicit:
+            await asyncio.to_thread(require_profile, self.target, self.identity.provider)
+        results, blocks = plan
+        await request.on_send({"model": self.identity.id, "mode": "continue", "results": results, "input": blocks})
+        return plan if session.broken() is None else None
 
     async def _rebuild(self, request: ModelRequest, session: LiveSession | None) -> LiveSession:
         """Send the whole conversation to a fresh process, reusing the replaced process's slot if possible."""
@@ -156,56 +152,70 @@ class ClaudeCodeProvider:
             raise
         return session
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901, PLR0912 - keep session ownership in one scope
         """Answer ``request`` with the process that waits for it, or with a new one given the whole conversation."""
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
+        fork = request.overrides.warm_cache_only
         keep_idle = bool(self.scope) and not is_one_off(request)
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])
-        session = None
+        previous = key = None
         if answered is not None and (prefix := prefixes[answered]) is not None:
             key = (self._conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ()))
-            session = SESSIONS.claim(key)
+            previous = SESSIONS.claim(key, require_unexpired=fork)
         # A process that went on without the results it waited for is replaced by one given the whole conversation.
-        for continued in (tail, []):
-            if session is None or not await self._continue(request, continued, session):
-                session = await self._rebuild(request, session)
-            rests = False
+        for continuation in (tail, []):
+            session = previous if continuation else None
+            restore = fork and session is not None
             failure: ProviderError | GeneratorExit | None = None
+            plan = None
             try:
-                async for event in read_step(session, self.identity, timer):
-                    answer = session.answer
-                    # A process parked on tool calls waits for their results. A one-off request does not go idle.
-                    if (
-                        isinstance(event, TurnCompleted)
-                        and answer is not None
-                        and (answer.calls or keep_idle)
-                        and prefixes[-1] is not None
-                    ):
-                        # It rests before the turn is handed over, since the caller may stop reading there.
-                        key = (self._conversation, prefixes[-1], answer.call_ids)
-                        SESSIONS.rest(key, session)
-                        rests = True
+                if (
+                    session is not None
+                    and (plan := await self._continuation(request, continuation, session, fork=fork)) is not None
+                ):
+                    restore = False
+                    await session.resume(*plan)
+                else:
+                    if fork:
+                        reason = "no_matching_live_session"
+                        raise WarmCacheUnavailableError(reason)
+                    session = None  # _rebuild owns both the predecessor and the replacement.
+                    session = await self._rebuild(request, previous)
+                async for event in read_step(process := session, self.identity, timer, fork=fork):
+                    if isinstance(event, TurnCompleted):
+                        # Release ownership before yielding; the caller may stop reading here.
+                        if fork:
+                            SESSIONS.retire(process)
+                            session = None
+                        elif (
+                            (answer := process.answer) is not None
+                            and (answer.calls or keep_idle)
+                            and prefixes[-1] is not None
+                        ):
+                            SESSIONS.rest((self._conversation, prefixes[-1], answer.call_ids), process)
+                            session = None
                     yield event
-            except ResultsOutrun:
-                if not continued:
-                    raise
-                # The process that starts over closes this one when it takes its slot, and no sooner.
-                rests = True
             except (GeneratorExit, ProviderError) as error:
-                failure = error
-                raise
+                if isinstance(error, ResultsOutrun) and not fork and plan is not None:
+                    session = None  # The next rebuild takes the predecessor's slot.
+                else:
+                    failure = error
+                    raise
             else:
                 return
             finally:
-                if not rests:
-                    retirement = SESSIONS.retire(session, error=failure)
-                    if isinstance(failure, GeneratorExit):
-                        # A guard retry can start as soon as aclose() returns.
-                        await retirement
+                if session is not None:
+                    if restore and key is not None and session.broken() is None:
+                        SESSIONS.rest(key, session, restore=True)
+                    else:
+                        retirement = SESSIONS.retire(session, error=failure)
+                        if fork or isinstance(failure, GeneratorExit):
+                            # A guard retry can start as soon as aclose() returns.
+                            await retirement
 
     async def preflight(self) -> None:
         """Start Claude Code as a request would, send it nothing, and close it, raising what a request would."""

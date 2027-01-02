@@ -349,7 +349,8 @@ For network access, see [approved egress](https://docs.mindroom.chat/deployment/
 
 A non-private agent's workspace, including its context files and file-backed memory, lives in `agents/<name>/workspace/` whatever its `worker_scope`.
 Private workspaces live under `private_instances/<scope-key>/<agent>/<private.root>/`.
-The primary keeps sessions, Mem0 data, primary browser profiles, and other non-workspace state in `agent_state/`, or on a separate primary-only session volume for sessions. Private-instance owner records live in `tracking/`.
+The primary keeps sessions, vector memory, primary browser profiles, and other non-workspace state in `agent_state/`, or on a separate primary-only session volume for sessions.
+Private-instance owner records live in `tracking/`.
 Worker runtimes also keep their own virtualenvs, caches, and scratch files, which are not agent data.
 
 What a worker can see depends on the backend:

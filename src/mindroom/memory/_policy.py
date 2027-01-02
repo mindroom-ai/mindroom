@@ -55,7 +55,7 @@ def _scope_dir_name(scope_user_id: str) -> str:
     # LEGACY_COMPAT: Team file copies named after their scope ID without a trailing underscore.
     # Legacy format: each member's `agents/<member>/memory_files/<dir>/` team copy, `<dir>` being the scope ID with
     #   characters outside `[a-zA-Z0-9._+-]` replaced by `_` and leading and trailing underscores dropped.
-    # Last legacy release: v2026.10.732; replacement: unreleased; the team's one directory below `team_memory/` keeps
+    # Last legacy release: v2026.10.732; replacement: v2026.10.733; the team's one directory below `team_memory/` keeps
     #   that name.
     # Handling: team directories keep the copies' name, shortened with a hash only past 255 bytes, so the startup merge
     #   moves each copy to the directory its team reads; scopes differing only in a trailing underscore share one
@@ -72,7 +72,7 @@ def _scope_dir_name(scope_user_id: str) -> str:
 
 
 def team_memory_root(runtime_paths: RuntimePaths) -> Path:
-    """Return the team memory root: the one Mem0 store every team scope shares, beside each team's file directory."""
+    """Return the team memory root: the one vector memory store every team scope shares, beside each team's file directory."""
     return runtime_paths.storage_root / _TEAM_MEMORY_DIRNAME
 
 
@@ -87,7 +87,7 @@ def caller_memory_backend(
     *,
     team_name: str | None = None,
 ) -> MemoryBackend:
-    """Resolve an agent or team's selector; only a mixture of built-ins defaults to Mem0."""
+    """Resolve an agent or team's selector; only a mixture of built-ins defaults to vector memory."""
     if isinstance(caller, str):
         return memory_backend(config, caller)
     config.assert_team_agents_supported(list(caller), team_name=team_name)

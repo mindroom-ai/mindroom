@@ -143,7 +143,7 @@ MindRoom opens each selected provider once for the serving runtime, even if mult
 
 `mindroom config validate` and `mindroom plugins check` import the declared module and check that the factory is async and accepts two positional arguments without calling it or checking connectivity.
 Every configured selector, including an overridden global choice, must name an enabled, compatible, loadable provider, even if its plugin is optional.
-MindRoom does not fall back to Mem0 or an empty store.
+MindRoom does not fall back to the built-in vector provider or an empty store.
 If activation fails, MindRoom closes the providers already opened for the candidate, fails startup or rejects the reload, and leaves any running config and providers in place.
 Returning an invalid or incomplete provider signals a permanent contract error and stops startup retries.
 Factory exceptions, including `MemoryBackendUnavailableError`, are treated as transient and allow startup to retry.

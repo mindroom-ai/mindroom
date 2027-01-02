@@ -51,7 +51,7 @@ const EMBEDDER_EDITOR_FIELDS = [
 ] as const;
 
 const DEFAULT_MEMORY_SETTINGS: MemorySettings = {
-  backend: "mem0",
+  backend: "vector",
   embedder: {
     provider: "openai",
     config: {
@@ -311,7 +311,7 @@ export function MemoryConfig() {
         <div className="space-y-4">
           <MemoryBackendSelect
             id="memory-backend"
-            value={memory.backend ?? "mem0"}
+            value={memory.backend ?? "vector"}
             onValidationChange={setMemoryBackendInvalid}
             onChange={(backend) =>
               updateMemoryConfig({ ...(config?.memory ?? memory), backend })
@@ -724,7 +724,7 @@ export function MemoryConfig() {
             <div className="flex justify-between">
               <span className="text-muted-foreground">Backend:</span>
               <span className="font-mono text-foreground">
-                {memory.backend || "mem0"}
+                {memory.backend || "vector"}
               </span>
             </div>
             {memory.embedder.config.credentials_service && (

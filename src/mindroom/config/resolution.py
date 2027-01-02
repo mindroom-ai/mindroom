@@ -17,7 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
-from mindroom.config.memory import MemoryBackend
+from mindroom.config.memory import MemoryBackend, canonical_memory_backend
 from mindroom.config.models import (
     TOOL_PRESETS,
     CompactionConfig,
@@ -64,7 +64,7 @@ __all__ = [
     "show_reasoning",
     "show_tool_calls",
     "team_memory_backend",
-    "team_uses_mem0",
+    "team_uses_vector",
     "uses_knowledge_graph",
 ]
 
@@ -170,8 +170,8 @@ def memory_backend(config: Config, name: str | None) -> MemoryBackend:
     """Return an agent's effective memory backend; every other scope uses the global one."""
     agent = config.agents.get(name) if name is not None else None
     if agent is not None and agent.memory_backend is not None:
-        return agent.memory_backend
-    return config.memory.backend
+        return canonical_memory_backend(agent.memory_backend)
+    return canonical_memory_backend(config.memory.backend)
 
 
 def memory_plugin_selectors(config: Config) -> dict[str, str]:
@@ -195,7 +195,7 @@ def memory_plugin_selectors(config: Config) -> dict[str, str]:
 
 
 def team_memory_backend(config: Config, members: Iterable[str], *, team_name: str | None = None) -> MemoryBackend:
-    """Use the shared selector or, for a mixture of built-ins only, Mem0."""
+    """Use the shared selector or, for a mixture of built-ins only, vector memory."""
     assignments = {name: memory_backend(config, name) for name in members}
     backends = set(assignments.values())
     if len(backends) > 1 and (plugin := next((b for b in assignments.values() if b.startswith("plugin:")), None)):
@@ -203,17 +203,17 @@ def team_memory_backend(config: Config, members: Iterable[str], *, team_name: st
         details = ", ".join(f"{name}={backend}" for name, backend in assignments.items())
         msg = f"{team} mixes memory backends: {details}. All members must use {plugin} or use only built-ins."
         raise ValueError(msg)
-    return backends.pop() if len(backends) == 1 else "mem0"
+    return backends.pop() if len(backends) == 1 else "vector"
 
 
-def team_uses_mem0(config: Config, name: str) -> bool:
+def team_uses_vector(config: Config, name: str) -> bool:
     """Defer incomplete plugin teams in offline audits without changing built-in destination accounting."""
     team = config.teams[name]
     if config.team_has_unexpanded_members(team) and any(
         memory_backend(config, member).startswith("plugin:") for member in team.agents
     ):
         return False
-    return team_memory_backend(config, team.agents, team_name=name) == "mem0"
+    return team_memory_backend(config, team.agents, team_name=name) == "vector"
 
 
 def entity_timezone(config: Config, name: str | None) -> str:

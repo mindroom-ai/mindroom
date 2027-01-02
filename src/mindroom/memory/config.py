@@ -1,185 +1,52 @@
-"""Memory configuration and setup."""
+"""Runtime settings for the built-in vector memory."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import threading
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
-from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.config.models import ModelConfig
+from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
-from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
-from mindroom.embeddings.factory import resolve_embedder_settings
-from mindroom.embeddings.health_state import capture_embedder_health_recorder
-from mindroom.embeddings.signatures import effective_mem0_embedder_signature, ensure_sentence_transformers_dependencies
-from mindroom.logging_config import get_logger
-from mindroom.memory._mem0_usage import install_mem0_usage_capture
+from mindroom.credentials.sync import get_ollama_host, get_openai_base_url, provider_key_with_source
+from mindroom.embeddings.factory import create_configured_embedder
+from mindroom.embeddings.health_state import INERT_EMBEDDER_HEALTH_RECORDER
+from mindroom.embeddings.signatures import effective_mem0_embedder_signature
 from mindroom.model_defaults import (
     ANTHROPIC_BASE_URL_DEFAULT,
     MEMORY_OLLAMA_LLM,
+    OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
     openai_rejects_sampling_controls,
 )
-from mindroom.timing import timed
-from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-    from pathlib import Path
-
-    from mem0 import AsyncMemory
+    from collections.abc import AsyncIterator, Callable
 
     from mindroom.config.main import Config
+    from mindroom.config.memory import _MemoryLLMConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.embeddings.base import Embedder, EmbeddingPurpose
-    from mindroom.llm.errors import ProviderError
+    from mindroom.embeddings.base import Embedder
 
 __all__ = [
     "MEM0_COLLECTION_PREFIX",
-    "create_memory_instance",
-    "mem0_chroma_path",
-    "mem0_collection_name",
-    "mem0_ollama_host",
-    "mem0_store_exists",
-    "recorded_embedder_failures",
+    "LegacyMemoryLLMBindingError",
+    "memory_model_config",
+    "open_memory_embedder",
+    "resolve_memory_llm_binding",
+    "vector_collection_name",
 ]
 
-_T = TypeVar("_T")
-
-logger = get_logger(__name__)
 MEM0_COLLECTION_PREFIX = "mindroom_memories"
-_CHROMA_DIRNAME = "chroma"
-# The calls into one Chroma store take turns, from building a memory on. Chroma publishes each store's shared system
-# before starting it, so a build that overlaps the first build of the same store can reach the unstarted system, and
-# both builds fail. A query that overlaps a new collection's first write can fail with "Error creating hnsw segment
-# reader: Nothing found on disk", as a first memory search beside the first save into a store did. Chroma keys that
-# shared state by store path, so different stores still work in parallel.
-_STORE_LOCKS: dict[str, threading.Lock] = {}
 
 
-@dataclass(frozen=True)
-class _Mem0NoLLM:
-    """An inert Mem0 LLM slot for operations that never extract facts."""
-
-    config: object
-
-
-@dataclass(frozen=True)
-class _Mem0StrictOpenAIEmbedder:
-    """Adapt MindRoom's strict OpenAI embedder, which raises typed embedder errors, to Mem0's embedding interface."""
-
-    embedder: Embedder
-
-    def embed(
-        self,
-        text: str,
-        memory_action: Literal["add", "search", "update"] | None = None,
-    ) -> list[float]:
-        return self.embed_batch([text], memory_action)[0]
-
-    def embed_batch(
-        self,
-        texts: list[str],
-        memory_action: Literal["add", "search", "update"] | None = "add",
-    ) -> list[list[float]]:
-        # Stored memories are documents; anything else, including the entities of a search query, is a query.
-        purpose: EmbeddingPurpose = "document" if memory_action in {"add", "update"} else "query"
-        return self.embedder.embed([text.replace("\n", " ") for text in texts], purpose=purpose)
-
-
-def _ollama_failure(error: Exception) -> ProviderError | None:
-    """Return the typed provider error of an Ollama SDK or transport failure, as MindRoom's Ollama embedder maps it."""
-    from mindroom.providers.ollama.errors import provider_error  # noqa: PLC0415 - loads the Ollama SDK
-
-    return provider_error(error, provider="ollama")
-
-
-def _ollama_embedder_error(error: Exception) -> EmbedderRequestError:
-    """Return the typed embedder error of a failure of Mem0's own Ollama embedder."""
-    return embedder_request_error(error, _ollama_failure(error))
-
-
-# The embedder failures of the Mem0 operation in progress, including those Mem0 catches: it drops the extracted facts
-# it could not embed and reports the add as done. Mem0 embeds in worker threads, which inherit this context.
-_operation_failures: ContextVar[list[EmbedderRequestError] | None] = ContextVar("mem0_embedder_failures", default=None)
-
-
-@contextmanager
-def recorded_embedder_failures() -> Iterator[list[EmbedderRequestError]]:
-    """Collect every embedder failure of the Mem0 operation run inside, in order."""
-    failures: list[EmbedderRequestError] = []
-    token = _operation_failures.set(failures)
-    try:
-        yield failures
-    finally:
-        _operation_failures.reset(token)
-
-
-def _recorded(error: EmbedderRequestError) -> EmbedderRequestError:
-    if (failures := _operation_failures.get()) is not None:
-        failures.append(error)
-    return error
-
-
-@dataclass(frozen=True)
-class _Mem0Embedder:
-    """The embedder every Mem0 memory calls, which raises typed embedder errors and records each failure.
-
-    ``embedder`` is Mem0's own embedder, whose requests go out unchanged so stored memories keep matching their
-    searches, or MindRoom's strict OpenAI embedder; ``classify`` returns the typed error of one failure of its SDK.
-    """
-
-    embedder: Any
-    classify: Callable[[Exception], EmbedderRequestError]
-
-    def embed(self, text: str, memory_action: Literal["add", "search", "update"] | None = None) -> list[float]:
-        return self._send(self.embedder.embed, text, memory_action)
-
-    def embed_batch(
-        self,
-        texts: list[str],
-        memory_action: Literal["add", "search", "update"] | None = "add",
-    ) -> list[list[float]]:
-        return self._send(self.embedder.embed_batch, texts, memory_action)
-
-    def _send(self, call: Callable[..., _T], *args: object) -> _T:
-        try:
-            return call(*args)
-        except EmbedderRequestError as error:
-            _recorded(error)
-            raise
-        except Exception as exc:
-            raise _recorded(self.classify(exc)) from exc
-
-
-def _hold_store_lock(vector_store: Any, lock: threading.Lock) -> None:  # noqa: ANN401 - Mem0's Chroma vector store
-    """Make each call Mem0 sends its vector store, from a worker thread, hold the store's lock.
-
-    The entity store Mem0 builds on first use keeps unlocked calls; Mem0 catches their failures.
-    """
-
-    def locked(call: Callable[..., _T]) -> Callable[..., _T]:
-        def locked_call(*args: object, **kwargs: object) -> _T:
-            with lock:
-                return call(*args, **kwargs)
-
-        return locked_call
-
-    vector_store.search = locked(vector_store.search)
-    vector_store.insert = locked(vector_store.insert)
-    vector_store.update = locked(vector_store.update)
-    vector_store.delete = locked(vector_store.delete)
-    vector_store.get = locked(vector_store.get)
-    vector_store.list = locked(vector_store.list)
-
-
-def mem0_collection_name(config: Config) -> str:
-    """Return a stable Chroma collection name for the active embedder settings."""
+def vector_collection_name(config: Config) -> str:
+    """Return a legacy-compatible collection key for the active embedder settings."""
     embedder = config.memory.embedder
     embedder_config = embedder.config
     signature = "|".join(
@@ -196,244 +63,195 @@ def mem0_collection_name(config: Config) -> str:
     return f"{MEM0_COLLECTION_PREFIX}_{digest}"
 
 
-def mem0_chroma_path(store_root: Path) -> Path:
-    """Return the Chroma directory of the Mem0 store under ``store_root``."""
-    return store_root / _CHROMA_DIRNAME
+class LegacyMemoryLLMBindingError(ValueError):
+    """A released memory credential or destination needs an explicit binding."""
 
 
-def mem0_store_exists(store_root: Path) -> bool:
-    """Return whether a Mem0 store was ever built under ``store_root``, without building one."""
-    return mem0_chroma_path(store_root).is_dir()
+@dataclass(frozen=True)
+class _MemoryLLMBinding:
+    """The extraction endpoint and credential, with safe labels for doctor."""
+
+    endpoint: str = field(repr=False)
+    endpoint_override: str | None
+    api_key: str | None = field(repr=False)
+    key_source: str
 
 
-def mem0_ollama_host(config: Config, runtime_paths: RuntimePaths) -> str:
-    """Return the server the Ollama memory LLM, configured or default, reaches.
-
-    Mem0's own ``ollama_base_url`` goes as written; otherwise the saved Ollama host wins over ``memory.llm.config.host``.
-    """
-    llm_config = {} if config.memory.llm is None else config.memory.llm.config
-    if base_url := llm_config.get("ollama_base_url"):
-        return base_url
-    return get_ollama_host(runtime_paths=runtime_paths, configured_host=llm_config.get("host"), saved_first=True)
+def _exported_openrouter_key(runtime_paths: RuntimePaths) -> str | None:
+    """Only a process export selected Mem0's OpenRouter request branch."""
+    return runtime_paths.process_env.get("OPENROUTER_API_KEY")
 
 
-def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, Any]:
-    """Build the Mem0 LLM config from ``memory.llm``, defaulting to local Ollama."""
-    memory_llm = config.memory.llm
-    if memory_llm is None:
-        logger.warning(f"No memory LLM configured, using default ollama/{MEMORY_OLLAMA_LLM}")
-        return {
-            "provider": "ollama",
-            "config": {
-                "model": MEMORY_OLLAMA_LLM,
-                "ollama_base_url": mem0_ollama_host(config, runtime_paths),
-                "temperature": 0.1,
-                "top_p": 1,
-            },
-        }
-
-    llm_provider = memory_llm.provider
-    # Mem0 names the Ollama server ``ollama_base_url``, and its other LLMs read no ``host``.
-    llm_provider_config = {key: value for key, value in memory_llm.config.items() if key != "host"}
-    if llm_provider == "ollama":
-        llm_provider_config["ollama_base_url"] = mem0_ollama_host(config, runtime_paths)
-    elif llm_provider == "openai" and not llm_provider_config.get("openai_base_url"):
-        llm_provider_config["openai_base_url"] = get_openai_base_url(runtime_paths)
-    elif llm_provider == "anthropic" and not llm_provider_config.get("anthropic_base_url"):
-        # Mem0's client would read ANTHROPIC_BASE_URL from the process env alone.
-        llm_provider_config["anthropic_base_url"] = (
-            get_secret_from_env("ANTHROPIC_BASE_URL", runtime_paths=runtime_paths) or ANTHROPIC_BASE_URL_DEFAULT
+def resolve_memory_llm_binding(llm: _MemoryLLMConfig, runtime_paths: RuntimePaths) -> _MemoryLLMBinding:
+    """Resolve the same cloud endpoint and key for extraction and doctor."""
+    provider, settings = llm.provider, llm.config
+    process = runtime_paths.process_env
+    exported = _exported_openrouter_key(runtime_paths)
+    if provider == "openai" and exported:
+        msg = (
+            "An exported OpenRouter credential redirected this memory configuration in earlier releases. "
+            "Review the endpoint, model, and API key before setting memory.llm.provider: openrouter to keep using "
+            "OpenRouter, or stop exporting the OpenRouter credential to use OpenAI for memory extraction."
         )
+        raise LegacyMemoryLLMBindingError(msg)
 
-    if memory_llm.uses_shared_provider_key and not llm_provider_config.get("api_key"):
-        api_key = get_api_key_for_provider(llm_provider, runtime_paths=runtime_paths)
-        if api_key:
-            llm_provider_config["api_key"] = api_key
+    endpoint, override = _memory_llm_endpoint(llm, runtime_paths, exported=bool(exported))
 
-    model = llm_provider_config.get("model")
-    if llm_provider == "anthropic":
-        # Mem0's Anthropic LLM sends its default temperature of 0.1, else a set top_p, and never top_k, and sends
-        # neither when both are None; the SDK takes no sampling argument, and API version 2026-10-21 none on any model.
-        llm_provider_config["temperature"] = None
-        llm_provider_config["top_p"] = None
+    if provider == "openrouter" and exported:
+        if settings.get("models"):
+            msg = (
+                "Vector memory does not support legacy OpenRouter fallback routing. "
+                "Replace memory.llm.config.models with a single memory.llm.config.model before extraction."
+            )
+            raise LegacyMemoryLLMBindingError(msg)
+        if exported != exported.strip() or ENV_PLACEHOLDER_PATTERN.fullmatch(exported):
+            msg = "Set OPENROUTER_API_KEY to a non-blank literal key without surrounding whitespace."
+            raise LegacyMemoryLLMBindingError(msg)
+        return _MemoryLLMBinding(endpoint, override, exported, "OPENROUTER_API_KEY")
+    if api_key := settings.get("api_key"):
+        if reference := ENV_PLACEHOLDER_PATTERN.fullmatch(api_key):
+            variable = reference[1]
+            if (api_key := get_secret_from_env(variable, runtime_paths)) is None:
+                msg = f"API key variable {variable} for memory.llm.config.api_key is not set."
+                raise LegacyMemoryLLMBindingError(msg)
+            return _MemoryLLMBinding(endpoint, override, api_key, variable)
+        return _MemoryLLMBinding(endpoint, override, api_key, "memory.llm.config.api_key")
+    api_key, variable = provider_key_with_source(provider, runtime_paths)
+    if provider == "openrouter" and not api_key and process.get("OPENAI_API_KEY"):
+        msg = (
+            "This OpenRouter memory configuration would have fallen back to an exported OpenAI credential. "
+            "Verify the intended endpoint and set memory.llm.config.api_key or a shared OpenRouter key before extraction."
+        )
+        raise LegacyMemoryLLMBindingError(msg)
+    return _MemoryLLMBinding(endpoint, override, api_key, variable or "key saved in the dashboard")
 
-    if llm_provider == "openrouter":
-        # Mem0's OpenAI LLM reads openrouter_base_url instead when OPENROUTER_API_KEY is exported.
-        llm_provider_config.setdefault("openai_base_url", OPENROUTER_BASE_URL_DEFAULT)
-        llm_provider_config.setdefault("openrouter_base_url", OPENROUTER_BASE_URL_DEFAULT)
 
-    logger.info("Configured memory LLM", provider=llm_provider, model=model)
-    return {
-        # Mem0 has no OpenRouter provider; its OpenAI LLM speaks the same API.
-        "provider": "openai" if llm_provider == "openrouter" else llm_provider,
-        "config": llm_provider_config,
-    }
-
-
-def _get_memory_config(
-    store_root: Path,
-    config: Config,
+def _memory_llm_endpoint(
+    llm: _MemoryLLMConfig,
     runtime_paths: RuntimePaths,
     *,
-    needs_llm: bool = True,
-) -> dict:
-    """Get Mem0 configuration with a ChromaDB backend and history database under ``store_root``.
-
-    Args:
-        store_root: The root of one Mem0 store: an agent's state root or the team memory root
-        config: Application configuration
-        runtime_paths: Explicit runtime context for credential-backed provider settings.
-        needs_llm: Include settings for the memory extraction model.
-
-    Returns:
-        Configuration dictionary for Mem0
-
-    """
-    # Canonicalize once so Chroma path is independent of runtime cwd changes.
-    resolved_store_root = store_root.expanduser().resolve()
-
-    # Ensure storage directories exist
-    chroma_path = mem0_chroma_path(resolved_store_root)
-    chroma_path.mkdir(parents=True, exist_ok=True)
-    # Mem0's history database keeps the text of changed and deleted memories, and the latest messages it adds to the
-    # next extraction prompt under keys that do not name the requester, so each store root needs its own.
-    history_dir = resolved_store_root / "mem0"
-    history_dir.mkdir(exist_ok=True)
-    resolved_embedder = resolve_embedder_settings(config, runtime_paths)
-    embedder_provider = resolved_embedder.provider
-
-    # Build embedder config from config.yaml
-    embedder_provider_config: dict[str, Any] = {
-        "model": resolved_embedder.model,
-    }
-    embedder_config: dict[str, Any] = {
-        "provider": "huggingface" if embedder_provider == "sentence_transformers" else embedder_provider,
-        "config": embedder_provider_config,
-    }
-
-    # Add provider-specific configuration
-    if embedder_provider == "openai":
-        embedder_provider_config["api_key"] = resolved_embedder.api_key
-        embedder_provider_config["openai_base_url"] = resolved_embedder.host
-        if resolved_embedder.dimensions is not None:
-            embedder_provider_config["embedding_dims"] = resolved_embedder.dimensions
-    elif embedder_provider == "ollama":
-        embedder_provider_config["ollama_base_url"] = resolved_embedder.host
-
-    return {
-        "embedder": embedder_config,
-        **({"llm": _mem0_llm_config(config, runtime_paths)} if needs_llm else {}),
-        "vector_store": {
-            "provider": "chroma",
-            "config": {
-                "collection_name": mem0_collection_name(config),
-                "path": str(chroma_path),
-            },
-        },
-        "history_db_path": str(history_dir / "history.db"),
-    }
-
-
-@timed("system_prompt_assembly.memory_search.mem0.async_memory_from_config")
-async def create_memory_instance(
-    store_root: Path,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    needs_llm: bool = True,
-) -> AsyncMemory:
-    """Create a Mem0 memory instance with ChromaDB backend.
-
-    Args:
-        store_root: The root of one Mem0 store: an agent's state root or the team memory root
-        config: Application configuration
-        runtime_paths: Explicit runtime context for credential-backed provider settings.
-        needs_llm: Enable the configured extraction model. Reads, deletes, and direct text edits do not need it.
-
-    Returns:
-        Configured AsyncMemory instance
-
-    """
-    require_embedder_allowed(config)
-    if needs_llm:
-        require_mem0_llm_allowed(config)
-    health_recorder = capture_embedder_health_recorder(config)
-    config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
-    store_path = config_dict["vector_store"]["config"]["path"]
-    store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
-
-    def build_memory() -> AsyncMemory:
-        # Mem0 and its Chroma store install on first use, and Mem0's huggingface embedder, which both local providers
-        # load, imports sentence-transformers. Building the memory imports Chroma and the provider SDKs, so it waits
-        # until no install runs. All of it runs in a worker thread, so the event loop keeps serving other tasks.
-        ensure_optional_deps(["mem0ai"], "mem0", runtime_paths)
-        ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
-        if config_dict["embedder"]["provider"] == "huggingface":
-            ensure_sentence_transformers_dependencies(runtime_paths)
-        with store_lock, optional_dependency_environment():
-            from mem0 import AsyncMemory  # noqa: PLC0415
-
-            if not needs_llm:
-                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
-                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
-                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
-
-                # Mem0 constructs an LLM even for reads.
-                # Register an inert slot and bypass the built-in provider-name validator.
-                provider = "mindroom-no-llm"
-                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
-                config_dict["llm"] = LlmConfig.model_construct(provider=provider)
-            try:
-                return AsyncMemory.from_config(config_dict)
-            except Exception as exc:
-                # Mem0's Ollama embedder asks the server for its model while the memory is built, the only request
-                # building it sends, so an Ollama failure here is the embedder's.
-                if config_dict["embedder"]["provider"] != "ollama" or (failure := _ollama_failure(exc)) is None:
-                    raise
-                raise embedder_request_error(exc, failure) from exc
-
-    memory = await asyncio.to_thread(build_memory)
-    if needs_llm:
-        _configure_mem0_llm(memory, config)
-    embedder_provider = config.memory.embedder.provider
-    if embedder_provider == "openai":
-        # Mem0's own OpenAI embedder indexes response.data[0] without validation
-        # and can expose raw provider errors. Reuse MindRoom's strict boundary.
-        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
-
-        mem0_embedder = _Mem0StrictOpenAIEmbedder(
-            create_configured_embedder(config, runtime_paths, health_recorder=health_recorder),
+    exported: bool,
+) -> tuple[str, str | None]:
+    # LEGACY_COMPAT: Keep the released OpenRouter endpoint/credential pairs, not two independent fallbacks.
+    # Legacy format: explicit OpenRouter routed through the embedded OpenAI client, with a process-only key switch.
+    # Last legacy release: v2026.12.828 at the pinned base; replacement: native extraction.
+    # Handling: keep the selected endpoint and credential together, and refuse ambiguous cross-provider fallback.
+    # Coverage: tests/test_memory_config.py::test_extraction_chat_wire_preserves_endpoint_auth_and_parameters.
+    provider, settings = llm.provider, llm.config
+    endpoint_field = f"{provider}_base_url"
+    if provider == "openrouter":
+        default = OPENROUTER_BASE_URL_DEFAULT
+        endpoint_field = "openrouter_base_url" if exported else "openai_base_url"
+        endpoint_env = "OPENROUTER_API_BASE" if exported else "OPENAI_BASE_URL"
+        # MindRoom supplied the OpenRouter default only when the field was omitted, not when it was explicitly empty.
+        configured = settings.get(endpoint_field, default)
+        endpoint = (
+            configured
+            or runtime_paths.process_env.get(endpoint_env)
+            or (default if exported else OPENAI_BASE_URL_DEFAULT)
         )
+    elif provider == "openai":
+        default, endpoint_env = OPENAI_BASE_URL_DEFAULT, "OPENAI_BASE_URL"
+        configured = settings.get(endpoint_field)
+        endpoint = configured or get_openai_base_url(runtime_paths)
     else:
-        mem0_embedder = memory.embedding_model
-    # Mem0's Ollama embedder fails through the Ollama SDK, and the embedders only Mem0 provides mostly use the OpenAI SDK;
-    # MindRoom's strict embedder raises typed errors itself.
-    classify = _ollama_embedder_error if embedder_provider == "ollama" else openai_embedder_error
-    cast("Any", memory).embedding_model = _Mem0Embedder(mem0_embedder, classify)
-    _hold_store_lock(memory.vector_store, store_lock)
+        default, endpoint_env = ANTHROPIC_BASE_URL_DEFAULT, "ANTHROPIC_BASE_URL"
+        configured = settings.get(endpoint_field)
+        endpoint = configured or get_secret_from_env(endpoint_env, runtime_paths) or default
+    endpoint_source = f"memory.llm.config.{endpoint_field}" if configured else endpoint_env
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        msg = f"Set {endpoint_source} to a non-blank memory extraction URL."
+        raise LegacyMemoryLLMBindingError(msg)
+    return endpoint, endpoint_source if endpoint.rstrip("/") != default else None
 
-    logger.info("created_memory_instance", path=store_path)
-    return memory
+
+def memory_model_config(config: Config, runtime_paths: RuntimePaths) -> ModelConfig:
+    """Translate the documented memory settings to the existing provider settings."""
+    llm = config.memory.llm
+    provider = llm.provider if llm is not None else "ollama"
+    settings = llm.config if llm is not None else {}
+    if provider == "ollama":
+        options = {
+            "temperature": settings.get("temperature", 0.1),
+            "top_p": settings.get("top_p", 1.0 if llm is None else 0.1),
+            "num_predict": settings.get("max_tokens", 2000),
+        }
+        return ModelConfig(
+            provider=provider,
+            id=settings.get("model") or (MEMORY_OLLAMA_LLM if llm is None else "llama3.1:70b"),
+            # The released SDK client took only the host; only its process export supplies auth.
+            host=settings.get("ollama_base_url")
+            or get_ollama_host(runtime_paths=runtime_paths, configured_host=settings.get("host"), saved_first=True),
+            extra_kwargs={"options": options},
+        )
+    if provider not in {"openai", "openrouter", "anthropic"}:
+        msg = f"Unsupported memory extraction provider: {provider}"
+        raise ValueError(msg)
+    assert llm is not None
+    binding = resolve_memory_llm_binding(llm, runtime_paths)
+    anthropic = provider == "anthropic"
+    model = settings.get("model") or ("claude-sonnet-4-6" if anthropic else "gpt-5-mini")
+    if anthropic:
+        wire = {"cache_system_prompt": False, "max_tokens": settings.get("max_tokens", 2000)}
+    else:
+        wire = _chat_extraction_parameters(model, settings)
+        if provider == "openrouter":
+            wire["cache_system_prompt"] = False
+        if _exported_openrouter_key(runtime_paths):
+            if (site_url := settings.get("site_url")) and (app_name := settings.get("app_name")):
+                wire["extra_headers"] = {"HTTP-Referer": site_url, "X-Title": app_name}
+        elif (store := settings.get("store")) is not None:
+            wire["store"] = store
+    return ModelConfig(
+        provider=provider,
+        id=model,
+        api=None if anthropic else "chat_completions",
+        extra_kwargs={"base_url": binding.endpoint, **wire},
+    ).model_copy(update={"api_key": binding.api_key})
 
 
-def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
-    memory_llm = config.memory.llm
-    provider = memory_llm.provider if memory_llm else "ollama"
-    llm_config = memory.llm.config
-    if (
-        provider in {"openai", "openrouter"}
-        and llm_config.is_reasoning_model is None
-        and openai_rejects_sampling_controls(str(llm_config.model))
-    ):
-        # Mem0 knows only a few GPT-5 IDs as reasoning models and sends every other model temperature, top_p, and a
-        # token cap. GPT-5 and GPT-6 models, directly or through OpenRouter, reject max_tokens and most of them those
-        # sampling values, and their max_completion_tokens cap would also count reasoning, so they get Mem0's
-        # reasoning-model request instead, unless the config sets ``is_reasoning_model`` itself.
-        llm_config.is_reasoning_model = True
-    if provider == "anthropic":
-        # Mem0 builds its own Claude client, whose key SDK 2 would send as a bearer; it goes in X-Api-Key as on the chat route.
-        from mindroom.providers.anthropic.messages import send_key_as_x_api_key  # noqa: PLC0415
+def _chat_extraction_parameters(model: str, settings: dict[str, Any]) -> dict[str, Any]:
+    base_model = model.lower().rsplit("/", 1)[-1]
+    reasoning = settings.get("is_reasoning_model")
+    if reasoning is None:
+        reasoning = (
+            openai_rejects_sampling_controls(model)
+            or base_model in {"o1", "o3", "gpt-5o", "gpt-5o-mini", "gpt-5o-micro"}
+            or base_model.startswith(("o1-", "o1.", "o3-", "o3."))
+        )
+    if reasoning:
+        return {"reasoning_effort": effort} if (effort := settings.get("reasoning_effort")) else {}
+    token_field = "max_completion_tokens" if base_model.startswith("gpt-5") else "max_tokens"
+    return {
+        "temperature": settings.get("temperature", 0.1),
+        "top_p": settings.get("top_p", 0.1),
+        token_field: settings.get("max_tokens", 2000),
+    }
 
-        client = cast("Any", memory.llm).client
-        send_key_as_x_api_key(client, client.api_key)
-    install_mem0_usage_capture(memory.llm, provider)
+
+@asynccontextmanager
+async def open_memory_embedder(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    before_request: Callable[[], None] | None = None,
+) -> AsyncIterator[Embedder]:
+    """Use shared model transports or close the Ollama SDK transport before returning."""
+    build = partial(
+        create_configured_embedder,
+        config,
+        runtime_paths,
+        health_recorder=INERT_EMBEDDER_HEALTH_RECORDER,
+        vector_memory=True,
+        before_memory_request=before_request,
+    )
+    # Local model/cache setup owns no client to close if the caller is cancelled.
+    if config.memory.embedder.provider in {"sentence_transformers", "huggingface"}:
+        embedder = await asyncio.to_thread(build)
+    else:
+        embedder = await run_blocking_until_complete(build)
+    try:
+        yield embedder
+    finally:
+        if (close := getattr(embedder, "aclose", None)) is not None:
+            await run_coroutine_until_complete(close())

@@ -138,7 +138,7 @@ models:
 ```
 
 This route uses the existing login; do not add a Codex token to the run's `.env`.
-To exercise Mem0 memory instead of `backend: file`, set `memory.backend: mem0`, an `embedder` with `provider: openai`, `config.host: http://localhost:9292/v1`, and a `config.model` the local server serves, such as `embeddinggemma:300m`, and an `llm` with `provider: openai`, `config.model: gpt-oss-low:20b`, and `config.openai_base_url: http://localhost:9292/v1` (see `docs/memory.md`).
+To exercise vector memory instead of `backend: file`, set `memory.backend: vector`, an `embedder` with `provider: openai`, `config.host: http://localhost:9292/v1`, and a `config.model` the local server serves, such as `embeddinggemma:300m`, and an `llm` with `provider: openai`, `config.model: gpt-oss-low:20b`, and `config.openai_base_url: http://localhost:9292/v1` (see `docs/memory.md`).
 Without the embedder `host`, embedding calls go to `OPENAI_BASE_URL` or api.openai.com, and without `memory.llm`, fact extraction expects Ollama `gemma4` on `OLLAMA_HOST` or `http://localhost:11434`.
 
 Then export an isolated runtime.

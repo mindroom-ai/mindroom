@@ -10,6 +10,8 @@ import pytest
 from pydantic import BaseModel
 
 from mindroom.config.models import ModelConfig
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
+from mindroom.history.idle_compaction import idle_policy_eligible
 from mindroom.history.request_size import RequestSizer
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
@@ -30,6 +32,20 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import stamp_request_identity
+
+
+def test_claude_code_cache_time_alone_does_not_prove_warmth_or_enable_idle_compaction() -> None:
+    """Planning and cold-cache judgment only know time, not whether the CLI is still running."""
+    policy = configured_prompt_cache_policy(ModelConfig(provider="claude_code", id="cache-test"))
+    assert policy is not None
+    touch = 1000.0
+    recent = assess_idle_prompt_cache(policy, last_touched_at=touch, now=touch + 60)
+    assert recent.status is PromptCacheStatus.UNKNOWN
+    assert recent.should_preserve_prefix
+    old = assess_idle_prompt_cache(policy, last_touched_at=touch, now=touch + CLAUDE_CODE_PARKED_TTL_SECONDS)
+    assert old.is_cold
+    assert not idle_policy_eligible(policy, None)
+    assert idle_policy_eligible(policy, 60)
 
 
 class _AnswerSchema(BaseModel):
@@ -130,6 +146,18 @@ def _cache_request() -> tuple[ScriptedModel, ModelRequest]:
     answer = Message(role="assistant", created_at=1000, meta=MessageMeta(model=provenance, aggregate_usage=True))
     stamp_request_identity(answer, model, sent)
     return model, replace(sent, messages=(*sent.messages, answer))
+
+
+def test_live_cache_mismatch_preserves_prefix_but_never_proves_warmth() -> None:
+    """An edited prefix is ineligible even though the process could still hold the original."""
+    model, request = _cache_request()
+    policy = configured_prompt_cache_policy(ModelConfig(provider="claude_code", id="cache-test"))
+    model.capabilities = replace(model.capabilities, prompt_cache=policy)
+    assert assess_request_prompt_cache(model, request, now=1100).is_warm
+    edited = replace(request, messages=(replace(request.messages[0], content="Edited prompt."), *request.messages[1:]))
+    cache = assess_request_prompt_cache(model, edited, now=1100)
+    assert cache.reason == "prefix_mismatch"
+    assert cache.should_preserve_prefix
 
 
 def test_memory_reload_does_not_mask_expiry_and_token_estimates_do_not_mask_warmth() -> None:

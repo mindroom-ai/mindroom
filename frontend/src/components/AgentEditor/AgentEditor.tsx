@@ -208,7 +208,7 @@ export function AgentEditor() {
   const selectedAgent = agents.find((a) => a.id === selectedAgentId);
   const defaultShowToolCalls = config?.defaults?.show_tool_calls ?? true;
   const defaultMarkdown = config?.defaults?.markdown ?? true;
-  const globalMemoryBackend = config?.memory?.backend ?? "mem0";
+  const globalMemoryBackend = config?.memory?.backend ?? "vector";
   const selectedAgentPolicy = selectedAgent
     ? (agentPoliciesByAgent[selectedAgent.id] ?? null)
     : null;

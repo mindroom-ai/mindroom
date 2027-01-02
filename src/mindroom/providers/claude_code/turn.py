@@ -78,6 +78,7 @@ class _Step:
     ``unoffered_rounds`` counts model messages with unoffered tool calls, grouped by ``unoffered_message``.
     """
 
+    fork: bool = False
     text: list[str] = field(default_factory=list)
     reasoning: list[str] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
@@ -134,17 +135,19 @@ class _Step:
         elif isinstance(message, RateLimitEvent):
             session.record_rate_limit(message.rate_limit_info)
         elif isinstance(message, UserMessage):
-            # Claude Code says which tool results it took before its model goes on with them.
-            blocks = message.content if isinstance(message.content, list) else []
-            confirmed = {block.tool_use_id for block in blocks if isinstance(block, ToolResultBlock)}
-            session.bridge.unconfirmed -= confirmed
-            session.bridge.ignored -= confirmed
+            self._accept_user(message, session)
         elif not session.inventoried:
             # Nothing a process says counts before it said that it runs with exactly MindRoom's tools.
             msg = "Claude Code did not start its turn with exactly MindRoom's tools, so the turn was stopped."
             raise ProviderError(msg, provider=session.provider)
-        elif isinstance(message, StreamEvent | AssistantMessage | ResultMessage) and session.bridge.undelivered:
-            msg = "Claude Code went on without the tool results MindRoom gave it."
+        elif isinstance(message, StreamEvent | AssistantMessage | ResultMessage) and (
+            session.bridge.undelivered or (self.fork and session.user_echo)
+        ):
+            msg = (
+                "Claude Code went on without the tool results MindRoom gave it."
+                if session.bridge.undelivered
+                else "Claude Code went on without reading the compaction directive."
+            )
             raise ResultsOutrun(msg, provider=session.provider)
         elif isinstance(message, StreamEvent) and message.parent_tool_use_id is None:
             return self._stream_event(message.event, session)
@@ -153,6 +156,15 @@ class _Step:
         elif isinstance(message, ResultMessage):
             self._end(message, session)
         return []
+
+    def _accept_user(self, message: UserMessage, session: LiveSession) -> None:
+        if session.accept_user_echo(message):
+            return
+        # Claude Code says which tool results it took before its model goes on with them.
+        blocks = message.content if isinstance(message.content, list) else []
+        confirmed = {block.tool_use_id for block in blocks if isinstance(block, ToolResultBlock)}
+        session.bridge.unconfirmed -= confirmed
+        session.bridge.ignored -= confirmed
 
     def _end(self, result: ResultMessage, session: LiveSession) -> None:
         """End the step with the result of Claude Code's turn, raising for a turn that failed."""
@@ -232,6 +244,9 @@ class _Step:
 
     def _keep_call(self, block: ToolUseBlock, session: LiveSession) -> bool:
         if (call := _tool_call(block, session)) is None:
+            if self.fork:
+                msg = "Claude Code called an unoffered tool instead of writing a compaction summary."
+                raise ProviderError(msg, provider=session.provider)
             return False
         self.calls.append(call)
         return True
@@ -352,12 +367,18 @@ def _only_mindrooms_tools(init: dict[str, Any], session: LiveSession) -> bool:
     ]
 
 
-async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTimer) -> AsyncIterator[ModelEvent]:
+async def read_step(
+    session: LiveSession,
+    identity: ModelIdentity,
+    timer: TurnTimer,
+    *,
+    fork: bool = False,
+) -> AsyncIterator[ModelEvent]:
     """Yield the events of the next model step of ``session``; the finished turn is the last one.
 
     ``session.answer`` holds the step's answer if the process can be reused, otherwise None.
     """
-    step = _Step()
+    step = _Step(fork=fork)
     while step.stop_reason is None:
         message = await session.process.messages.get()
         if isinstance(message, Exception):

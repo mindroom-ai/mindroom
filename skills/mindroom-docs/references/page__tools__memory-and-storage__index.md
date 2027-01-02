@@ -2,7 +2,7 @@
 
 The `mem0` and `zep` tools connect an agent directly to the external Mem0 and Zep Cloud memory services.
 They are separate from MindRoom's own memory: enabling them does not change `memory.backend`, automatic memory extraction, or the `memory` tool.
-To make MindRoom's built-in memory use Mem0, see [Memory System](https://docs.mindroom.chat/memory/); to let an agent explicitly add, search, or delete MindRoom memories, see the [`memory` tool](https://docs.mindroom.chat/memory/#memory).
+These tools are independent of [MindRoom’s built-in memory](https://docs.mindroom.chat/memory/); to add, search, or delete MindRoom memories, use the [`memory` tool](https://docs.mindroom.chat/memory/#memory).
 For conversation file attachments, see [Attachments](https://docs.mindroom.chat/attachments/).
 
 API keys are `password` fields, so set them in the dashboard or through the environment variables below, never inline in `config.yaml`; see [Security Restrictions](https://docs.mindroom.chat/tools/#security-restrictions).

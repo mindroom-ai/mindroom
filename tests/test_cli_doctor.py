@@ -531,29 +531,45 @@ def test_doctor_fails_an_ollama_server_that_rejects_the_request(
     assert [request.extensions["timeout"]["read"] for request in sent] == [5]
 
 
+@pytest.mark.parametrize("exported", [False, True])
 def test_doctor_checks_the_ollama_servers_memory_reaches_as_the_runtime_resolves_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    exported: bool,
 ) -> None:
-    """The saved Ollama host wins over the memory LLM's and embedder's own, and only the embedder sends the key."""
+    """Vector probes use the runtime's distinct hosts and only the SDK's process export for auth."""
+    probed = _ollama_servers(monkeypatch)
+    if exported:
+        monkeypatch.setenv("OLLAMA_API_KEY", "exported-key")
+    else:
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
     runtime_paths = _runtime_with_env(
         tmp_path,
         {"OLLAMA_HOST": "http://saved.example:11434", "OLLAMA_API_KEY": "embed-key"},
     )
-    probed = _ollama_servers(monkeypatch)
     config = Config(
         memory={
             "backend": "mem0",
-            "llm": {"provider": "ollama", "config": {"model": "qwen3.8:27b", "host": "http://llm.example:11434"}},
+            "llm": {
+                "provider": "ollama",
+                "config": {
+                    "model": "qwen3.8:27b",
+                    "ollama_base_url": "http://llm.example:11434",
+                    "api_key": "${IGNORED}",
+                },
+            },
             "embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text", "host": "http://embed.example"}},
         },
         router=RouterConfig(model="default"),
     )
 
     assert _check_memory_llm(config, runtime_paths) == (1, 0, 0)
+    assert _check_memory_embedder(config, runtime_paths, vector_memory=True) == (1, 0, 0)
     assert _check_memory_embedder(config, runtime_paths) == (1, 0, 0)
+    key = "Bearer exported-key" if exported else None
     assert _servers_and_keys(probed) == [
-        ("http://saved.example:11434/api/tags", None),
+        ("http://llm.example:11434/api/tags", key),
+        ("http://saved.example:11434/api/tags", key),
         ("http://saved.example:11434/api/tags", "Bearer embed-key"),
     ]
 
@@ -1208,12 +1224,12 @@ def test_doctor_skips_openai_key_with_process_authorization_override(
 @pytest.mark.parametrize(
     ("provider", "api_key", "probe", "diagnostic"),
     [
-        ("groq", "shared", True, "GROQ_API_KEY valid"),
+        ("anthropic", "shared", True, "ANTHROPIC_API_KEY valid"),
         ("openai", "shared", False, "OPENAI_CUSTOM_HEADERS"),
         ("openai", None, False, "OPENAI_API_KEY not set"),
     ],
 )
-def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
+def test_doctor_respects_which_extraction_routes_read_openai_custom_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1222,7 +1238,7 @@ def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
     probe: bool,
     diagnostic: str,
 ) -> None:
-    """Mem0's native Groq client does not read OpenAI's process-level authorization override."""
+    """The Anthropic route does not read OpenAI's process-level authorization override."""
     paths = _runtime_with_env(
         tmp_path,
         {f"{provider.upper()}_API_KEY": api_key} if api_key else {},
@@ -1515,14 +1531,13 @@ def test_doctor_checks_the_environment_variable_when_the_credential_store_is_unr
             [("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-dashboard"})],
             f"Memory LLM (openai/m): {_DASHBOARD} valid",
         ),
-        # Mem0 sends an exported OPENROUTER_API_KEY in place of the key it is given.
         (
             "openrouter",
             {"openrouter": "sk-dashboard"},
             {"OPENROUTER_API_KEY": "or-key"},
-            (0, 0, 1),
-            [],
-            f"Memory LLM (openrouter/m): {_DASHBOARD} not checked: OPENROUTER_API_KEY may send it elsewhere",
+            (1, 0, 0),
+            [("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer or-key"})],
+            "Memory LLM (openrouter/m): OPENROUTER_API_KEY valid",
         ),
     ],
 )
@@ -1537,7 +1552,7 @@ def test_memory_llm_shared_key_saved_in_the_dashboard_is_checked_like_one_from_t
     sent_request: list[tuple[str, dict[str, str]]],
     line: str,
 ) -> None:
-    """Mem0 gets the shared key the runtime reads, so a key saved in the dashboard is checked, or skipped, as such."""
+    """Doctor checks the credential that extraction actually sends."""
     runtime_paths = _runtime_with_env(tmp_path, {}, exported, dashboard=dashboard)
     sent = _record_key_checks(monkeypatch)
     config = Config(
@@ -1556,18 +1571,16 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
 @pytest.mark.parametrize(
     ("seeded", "env_file", "exported", "dashboard", "expected", "sent_request", "line"),
     [
-        # The seed's key replaces the variable's, but Mem0 sends the exported variable.
         pytest.param(
             "sk-seed",
             {},
-            {"OPENROUTER_API_KEY": "or-key"},
             {},
-            (0, 0, 1),
-            [],
-            "Memory LLM (openrouter/m): MINDROOM_CREDENTIAL_SEEDS_FILE not checked: OPENROUTER_API_KEY may send it",
-            id="seed-replaced-by-exported-variable",
+            {},
+            (1, 0, 0),
+            [(_OPENROUTER_KEY_CHECK, {"Authorization": "Bearer sk-seed"})],
+            "Memory LLM (openrouter/m): MINDROOM_CREDENTIAL_SEEDS_FILE valid",
+            id="seed-without-exported-variable",
         ),
-        # The exported variable supplies the key, so Mem0 sends the key doctor checks.
         pytest.param(
             None,
             {},
@@ -1578,7 +1591,6 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
             "Memory LLM (openrouter/m): OPENROUTER_API_KEY valid",
             id="exported-variable",
         ),
-        # Mem0 reads only the process environment, so OPENROUTER_API_KEY in .env replaces no key.
         pytest.param(
             None,
             {"OPENROUTER_API_KEY": "or-key"},
@@ -1591,7 +1603,7 @@ _OPENROUTER_KEY_CHECK = "https://openrouter.ai/api/v1/key"
         ),
     ],
 )
-def test_memory_llm_openrouter_key_is_not_checked_only_when_mem0_sends_the_exported_variable_instead(
+def test_memory_llm_openrouter_checks_key_from_the_shared_resolver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1603,7 +1615,7 @@ def test_memory_llm_openrouter_key_is_not_checked_only_when_mem0_sends_the_expor
     sent_request: list[tuple[str, dict[str, str]]],
     line: str,
 ) -> None:
-    """Mem0 sends an exported OPENROUTER_API_KEY in place of any other key, whatever name doctor gives the shared key."""
+    """The credential source and value match the OpenRouter adapter's shared resolver."""
     seeds = _seeds_file(tmp_path, "openrouter", seeded) if seeded else {}
     runtime_paths = _runtime_with_env(tmp_path, {**env_file, **seeds}, exported, dashboard=dashboard)
     sent = _record_key_checks(monkeypatch)
@@ -1615,6 +1627,36 @@ def test_memory_llm_openrouter_key_is_not_checked_only_when_mem0_sends_the_expor
     assert _check_memory_llm(config, runtime_paths) == expected
     assert sent == sent_request
     assert line in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(
+    ("llm", "guidance"),
+    [
+        ({"provider": "openai"}, "memory.llm.provider: openrouter"),
+        (
+            {"provider": "openrouter", "config": {"models": ["example/model-a", "example/model-b"]}},
+            "Replace memory.llm.config.models with a single memory.llm.config.model",
+        ),
+    ],
+)
+def test_doctor_reports_legacy_openrouter_binding_without_probing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    llm: dict[str, object],
+    guidance: str,
+) -> None:
+    """Doctor refuses implicit legacy redirects and ambiguous fallback model lists before probing."""
+    openai_key, openrouter_key = env_key_for_provider("openai"), env_key_for_provider("openrouter")
+    assert openai_key is not None
+    assert openrouter_key is not None
+    paths = _runtime_with_env(tmp_path, {}, {openai_key: "test-openai", openrouter_key: "test-openrouter"})
+    sent = _record_key_checks(monkeypatch)
+    config = Config(memory={"backend": "mem0", "llm": llm})
+
+    assert _check_memory_llm(config, paths) == (0, 1, 0)
+    assert guidance in " ".join(capsys.readouterr().out.split())
+    assert not sent
 
 
 def test_doctor_names_a_rejected_key_by_where_it_came_from(
@@ -1693,7 +1735,7 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
 @pytest.mark.parametrize(
     ("provider", "llm_config", "exported", "key_name", "reason"),
     [
-        # Mem0 sends the shared key to the memory LLM's configured endpoint.
+        # The memory LLM sends the shared key to its configured endpoint.
         (
             "openai",
             {"model": "m", "openai_base_url": "https://mem-gateway.example/v1"},
@@ -1724,7 +1766,7 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
             "memory.llm.config.api_key",
             "ANTHROPIC_BASE_URL",
         ),
-        # A configured key is skipped too: doctor never works out which endpoint Mem0 sends it to.
+        # A configured key is skipped too: doctor avoids probing when the route has endpoint overrides.
         (
             "openai",
             {"model": "m", "api_key": "sk-mem", "openai_base_url": "https://mem.example/v1"},
@@ -1732,38 +1774,20 @@ def test_memory_embedder_check_warns_when_endpoint_unreachable(
             "memory.llm.config.api_key",
             "memory.llm.config.openai_base_url",
         ),
-        # An OpenRouter gateway: an exported OPENROUTER_API_KEY sends Mem0's OpenAI client, for openrouter and openai
-        # alike, to openrouter_base_url with that key, which is the configured openrouter key here.
+        # The explicitly configured OpenRouter endpoint is not the provider's default API.
         (
             "openrouter",
             {"model": "m", "api_key": "gateway-key", "openrouter_base_url": "https://gateway.example/v1"},
-            {"OPENROUTER_API_KEY": "gateway-key"},
-            "memory.llm.config.api_key",
+            {"OPENROUTER_API_KEY": "exported-key"},
+            "OPENROUTER_API_KEY",
             "memory.llm.config.openrouter_base_url",
         ),
         (
-            "openai",
-            {"model": "m", "api_key": "gateway-key", "openrouter_base_url": "https://gateway.example/v1"},
-            {"OPENROUTER_API_KEY": "gateway-key"},
-            "memory.llm.config.api_key",
-            "memory.llm.config.openrouter_base_url, OPENROUTER_API_KEY",
-        ),
-        # The exported OPENROUTER_API_KEY alone takes an openai memory LLM to OpenRouter, even with that same key, and it
-        # replaces a configured openrouter key.
-        ("openai", {"model": "m"}, {"OPENROUTER_API_KEY": "or-key"}, "OPENAI_API_KEY", "OPENROUTER_API_KEY"),
-        (
-            "openai",
-            {"model": "m", "api_key": "or-key"},
-            {"OPENROUTER_API_KEY": "or-key"},
-            "memory.llm.config.api_key",
-            "OPENROUTER_API_KEY",
-        ),
-        (
             "openrouter",
-            {"model": "m", "api_key": "sk-or-config"},
-            {"OPENROUTER_API_KEY": "or-key"},
+            {"model": "m", "api_key": "gateway-key", "openai_base_url": "https://gateway.example/v1"},
+            {},
             "memory.llm.config.api_key",
-            "OPENROUTER_API_KEY",
+            "memory.llm.config.openai_base_url",
         ),
     ],
 )
@@ -1777,7 +1801,7 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
     key_name: str,
     reason: str,
 ) -> None:
-    """A memory LLM key that Mem0 may send to another server is sent nowhere, neither there nor to the provider."""
+    """A memory LLM key that may go to another server is sent nowhere, neither there nor to the provider."""
     env_key = env_key_for_provider(provider)
     assert env_key is not None
     runtime_paths = _runtime_with_env(tmp_path, {env_key: "shared"}, exported)
@@ -1805,10 +1829,9 @@ def test_memory_llm_key_is_not_checked_wherever_an_endpoint_setting_or_variable_
             {},
             ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-mem"}),
         ),
-        # Mem0 sends the exported OPENROUTER_API_KEY itself, which doctor checks at OpenRouter's own API.
         (
             "openrouter",
-            {"model": "m"},
+            {"model": "m", "api_key": "ignored-key", "openai_base_url": "https://unused.example/v1"},
             {"OPENROUTER_API_KEY": "or-key"},
             ("https://openrouter.ai/api/v1/key", {"Authorization": "Bearer or-key"}),
         ),
@@ -1899,27 +1922,26 @@ def test_memory_llm_of_a_provider_without_a_shared_key_is_not_probed(
 
 
 @pytest.mark.parametrize(
-    ("env_file", "expected", "urls"),
-    [
-        ({}, (1, 0, 0), ["https://generativelanguage.googleapis.com/v1beta/models"]),
-        ({"GOOGLE_GEMINI_BASE_URL": "https://embed-gateway.example"}, (0, 0, 1), []),
-    ],
+    "env_file",
+    [{}, {"GOOGLE_GEMINI_BASE_URL": "https://embed-gateway.example"}],
 )
-def test_memory_embedder_shared_key_is_checked_only_without_an_endpoint_variable(
+def test_legacy_mem0_only_embedder_is_reported_without_a_key_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     env_file: dict[str, str],
-    expected: tuple[int, int, int],
-    urls: list[str],
 ) -> None:
-    """A Mem0 gemini embedder reads GOOGLE_GEMINI_BASE_URL through google-genai, so doctor skips its key then."""
-    runtime_paths = _runtime_with_env(tmp_path, {"GOOGLE_API_KEY": "shared", **env_file})
+    """A working Gemini chat credential does not make the retired Mem0 embedder available."""
+    runtime_paths = _runtime_with_env(tmp_path, {"GOOGLE_API_KEY": "synthetic-test-key", **env_file})
     sent = _record_key_checks(monkeypatch)
     embedder = {"provider": "gemini", "config": {"model": "gemini-embedding-2"}}
     config = Config(memory={"backend": "mem0", "embedder": embedder}, router=RouterConfig(model="default"))
 
-    assert _check_memory_embedder(config, runtime_paths) == expected
-    assert [url for url, _headers in sent] == urls
+    assert _check_memory_embedder(config, runtime_paths, vector_memory=True) == (0, 1, 0)
+    assert not sent
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Unsupported memory.embedder.provider" in output
+    assert "synthetic-test-key" not in output
 
 
 def test_memory_config_probes_embedder_for_knowledge_only_config(
@@ -1929,8 +1951,14 @@ def test_memory_config_probes_embedder_for_knowledge_only_config(
     """Semantic knowledge bases without mem0 still get the embedder preflight."""
     embedder_checks: list[Config] = []
 
-    def fake_embedder_check(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+    def fake_embedder_check(
+        config: Config,
+        runtime_paths: RuntimePaths,
+        *,
+        vector_memory: bool,
+    ) -> tuple[int, int, int]:
         del runtime_paths
+        assert not vector_memory
         embedder_checks.append(config)
         return 1, 0, 0
 
@@ -2140,3 +2168,59 @@ def test_doctor_reports_invalid_memory_factory_and_keeps_loaded_config(
     output = capsys.readouterr().out
     assert "Config invalid:" in output
     assert "plugin:notes" in output
+
+
+def test_doctor_reports_unreadable_memory_credentials_without_probing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Do not probe a fallback key the extraction runtime cannot resolve."""
+    paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "fake-key"})
+    sent = _record_key_checks(monkeypatch)
+
+    def unreadable(*_args: object) -> None:
+        msg = "synthetic credentials read failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr("mindroom.memory.config.provider_key_with_source", unreadable)
+    config = Config(memory={"backend": "vector", "llm": {"provider": "openai"}})
+    assert _check_memory_llm(config, paths) == (0, 0, 1)
+    assert "could not resolve" in capsys.readouterr().out
+    assert not sent
+
+
+@pytest.mark.parametrize(
+    ("provider", "vector", "knowledge", "expected"),
+    [
+        ("huggingface", False, True, []),
+        ("huggingface", True, True, []),
+        ("huggingface", True, False, [True]),
+        ("sentence_transformers", True, False, [True]),
+        ("sentence_transformers", False, True, [False]),
+    ],
+)
+def test_doctor_probes_only_supported_local_embedder_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    vector: bool,
+    knowledge: bool,
+    expected: list[bool],
+) -> None:
+    """Match the backend's local embedder support and prompted versus unprompted mode."""
+    calls = []
+
+    def probe(_paths: RuntimePaths, _model: str, *, unprompted: bool) -> tuple[bool, str]:
+        calls.append(unprompted)
+        return True, ""
+
+    monkeypatch.setattr("mindroom.cli.doctor._validate_sentence_transformers_embedder", probe)
+    config = Config(
+        memory={"backend": "vector" if vector else "none", "embedder": {"provider": provider}},
+        knowledge_bases={"docs": {"mode": "semantic", "path": str(tmp_path)}} if knowledge else {},
+    )
+    assert _check_memory_embedder(config, _doctor_runtime_paths(tmp_path), vector_memory=vector) == (
+        (1, 0, 0) if expected else (0, 1, 0)
+    )
+    assert calls == expected

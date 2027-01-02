@@ -12,9 +12,9 @@ from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
     entity_ai_policy_scope,
-    is_mem0_extraction_allowed,
-    require_embedder_allowed,
-    require_mem0_llm_allowed,
+    is_vector_extraction_allowed,
+    require_memory_llm_allowed,
+    require_vector_embedder_allowed,
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
@@ -53,8 +53,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from ._backend import PromptMemoryOverlap
-    from .contracts import MemoryExposure, MemoryOperation, MemoryProvider
+    from ._backend import PromptMemoryOverlap, ResolvedMemoryProvider
+    from .contracts import MemoryExposure, MemoryOperation
     from .entrypoint_snapshots import ConversationRef
     from .runtime import MemoryRuntime
     from .shared import MemoryEntrypointContext, MemoryResult
@@ -124,18 +124,18 @@ def completed_conversation_destination(
 
 def allows_completed_conversation_write(selector: MemoryBackend, pinned_config: Config, live_config: Config) -> bool:
     """Recheck host extraction policy without changing the turn's pinned destination or config."""
-    if memory_provider_behavior(selector).enforces_mem0_extraction_policy:
-        return is_mem0_extraction_allowed(pinned_config, live_config)
+    if memory_provider_behavior(selector).enforces_vector_policy:
+        return is_vector_extraction_allowed(pinned_config, live_config)
     return True
 
 
 def prepare_tool_memory_add(config: Config, agent_name: str) -> bool:
     """Enforce host pre-add policy and report whether to run a host similarity search."""
     behavior = memory_provider_behavior(caller_memory_backend(config, agent_name))
-    if behavior.enforces_mem0_add_policy:
+    if behavior.enforces_vector_policy:
         # A rejected add must not send its content in the similar-memory lookup either.
-        require_embedder_allowed(config)
-        require_mem0_llm_allowed(config)
+        require_vector_embedder_allowed(config, None)
+        require_memory_llm_allowed(config)
     return behavior.uses_host_similar_lookup
 
 
@@ -167,7 +167,7 @@ def _resolve(
     config: Config,
     runtime_paths: RuntimePaths,
     plugins: ConfigPlugins | None,
-) -> tuple[str, MemoryProvider | None, MemoryRuntime | None]:
+) -> tuple[str, ResolvedMemoryProvider | None, MemoryRuntime | None]:
     selector = caller_memory_backend(config, caller)
     view = None
     if selector.startswith("plugin:"):
@@ -277,7 +277,7 @@ async def _memory_call(
     team_name: str | None = None,
     scope: str | None = None,
     source: MemorySource | None = None,
-) -> AsyncIterator[tuple[MemoryProvider, MemoryCallContext] | None]:
+) -> AsyncIterator[tuple[ResolvedMemoryProvider, MemoryCallContext] | None]:
     """Borrow before suspension; keep only provider calls inside the failure boundary."""
     selector, backend, owner = _resolve(caller, config, runtime_paths, source.plugins if source is not None else None)
     borrow = owner.borrow(selector.removeprefix("plugin:")) if owner is not None else nullcontext()
@@ -364,7 +364,7 @@ def append_agent_daily_memory(
 
 @timed("system_prompt_assembly.memory_search")
 async def _search(
-    backend: MemoryProvider,
+    backend: ResolvedMemoryProvider,
     ctx: MemoryCallContext,
     query: str,
     *,
@@ -589,14 +589,10 @@ async def build_memory_prompt_parts(
                 "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
             )
 
-    memory_context = (
-        format_memories_as_context(
-            agent_memories,
-            label,
-            prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
-        )
-        if agent_memories
-        else ""
+    memory_context = format_memories_as_context(
+        agent_memories,
+        label,
+        prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
     )
     transient_turn_context = "\n\n".join(part for part in (degradation_notice, memory_context) if part)
     return MemoryPromptParts(
@@ -623,7 +619,6 @@ async def store_conversation_memory(
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
         return
-    messages = build_memory_messages(prompt, thread_history, user_id, handoff_author_id=handoff_author_id)
     async with _memory_call(
         "store_conversation",
         caller,
@@ -638,4 +633,13 @@ async def store_conversation_memory(
         if call is not None:
             backend, ctx = call
             if backend.capabilities.stores_conversations:
-                await backend.store_conversation(ctx, messages)
+                await backend.store_conversation(
+                    ctx,
+                    build_memory_messages(
+                        prompt,
+                        thread_history,
+                        user_id,
+                        include_speakers=ctx.backend == "vector",
+                        handoff_author_id=handoff_author_id,
+                    ),
+                )

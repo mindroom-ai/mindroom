@@ -21,17 +21,24 @@ from mindroom.config.memory import MemoryConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
+from mindroom.memory import config as memory_config
+from mindroom.memory.functions import list_all_agent_memories
 from mindroom.path_confinement import read_regular_file_within_root
+from mindroom.providers import registry as provider_registry
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.memory_plugin_support import memory_provider, memory_turn
+from tests.memory_test_support import TestMemoryEmbedder, extraction_new_messages
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.base import EmbeddingPurpose
 
 AGENT = "helper"
 ROOM_ID = "!room:example.org"
@@ -307,7 +314,7 @@ async def test_finalize_logs_reference_failure_without_exception_text(
     with capture_logs() as logs:
         await transcript.finalize(config=_config(), runtime_paths=test_runtime_paths(tmp_path))
     [failure] = [log for log in logs if log["event"] == "call_memory_reference_failed"]
-    assert (failure["selector"], failure["operation"], failure["error_type"]) == ("mem0", "add", "OSError")
+    assert (failure["selector"], failure["operation"], failure["error_type"]) == ("vector", "add", "OSError")
     assert "private-value" not in str(failure)
 
 
@@ -338,21 +345,42 @@ async def test_finalize_stores_relative_transcript_memory_reference(
 
 
 @pytest.mark.asyncio
-async def test_finalize_removes_credentials_from_the_transcript_sent_to_mem0(
+@pytest.mark.parametrize("reload_during_embedding", [False, True])
+async def test_finalize_extracts_redacted_voice_facts_with_live_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    reload_during_embedding: bool,
 ) -> None:
-    """Mem0 extracts memories from the whole transcript, so a credential spoken or typed in the call is removed first."""
-    add_memory = AsyncMock()
-    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
-    transcript = _transcript(tmp_path)
+    """The real finalize path saves extracted facts but cannot send a transcript after policy changes."""
+    config = _config()
+    live = config
+    paths = test_runtime_paths(tmp_path)
+    transcript = _transcript(tmp_path, config)
     transcript.record("user", "the password=hunter2 and the launch is Friday", time.time())
+    model = ScriptedModel([answer('{"memory":[{"text":"The caller said the launch is Friday."}]}')])
 
-    await transcript.finalize(config=_config(), runtime_paths=test_runtime_paths(tmp_path))
+    class Embedder(TestMemoryEmbedder):
+        async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+            nonlocal live
+            if reload_during_embedding:
+                live = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+            return await super().aembed(texts, purpose=purpose)
 
-    memory_content = add_memory.await_args.args[0]
-    assert "hunter2" not in memory_content
-    assert "**user**: the password=" in memory_content
+    monkeypatch.setattr(memory_config, "create_configured_embedder", lambda *_args, **_kwargs: Embedder())
+    monkeypatch.setattr(provider_registry, "_build_adapter", lambda *_args, **_kwargs: model)
+    await transcript.finalize(config=config, runtime_paths=paths, policy_config_provider=lambda: live)
+    if reload_during_embedding:
+        assert model.requests == []
+        assert await list_all_agent_memories(AGENT, config, paths) == []
+    else:
+        [request] = model.requests
+        evidence = extraction_new_messages(request.messages[-1].get_content_string())
+        assert "hunter2" not in evidence
+        assert "**user**: the password=" in evidence
+        [fact] = await list_all_agent_memories(AGENT, config, paths)
+        assert fact["memory"] == "The caller said the launch is Friday."
+        assert fact["metadata"]["source"] == "matrix_rtc_call"
     assert "hunter2" in transcript.path.read_text()
 
 

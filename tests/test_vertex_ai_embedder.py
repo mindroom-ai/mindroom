@@ -416,17 +416,28 @@ def test_vertex_ai_embedder_config_accepts_only_the_fields_it_reads(tmp_path: Pa
 
 @pytest.mark.parametrize(
     ("memory_backend", "agent_memory_backends"),
-    [(None, [None]), ("mem0", [None]), ("file", ["mem0"]), ("file", [None, "none"])],
-    ids=["default_backend", "mem0_backend", "agent_mem0_backend", "team_of_file_and_none"],
+    [
+        (None, [None]),
+        ("vector", [None]),
+        ("file", ["vector"]),
+        ("mem0", [None]),
+        ("file", ["mem0"]),
+        ("file", [None, "none"]),
+    ],
+    ids=[
+        "default_backend",
+        "vector_backend",
+        "agent_vector_backend",
+        "legacy_alias",
+        "agent_legacy_alias",
+        "team_of_file_and_none",
+    ],
 )
-def test_vertex_ai_embedder_config_rejects_mem0_memory(
+def test_vertex_ai_embedder_config_rejects_vector_memory(
     memory_backend: str | None,
     agent_memory_backends: list[str | None],
 ) -> None:
-    """Mem0 cannot embed with vertex_ai, so a config whose memory would use Mem0 fails at load instead of at runtime.
-
-    A team whose members mix file and no memory remembers with Mem0, so agents that mix them are rejected too.
-    """
+    """Do not expand supported vector embedders, including mixed built-in teams and the legacy alias."""
     agents: dict[str, dict[str, str]] = {}
     for index, agent_memory_backend in enumerate(agent_memory_backends):
         agent = {"display_name": f"Helper {index}", "role": "Helps"}
@@ -436,12 +447,12 @@ def test_vertex_ai_embedder_config_rejects_mem0_memory(
     memory: dict[str, object] = {"embedder": {"provider": "vertex_ai", "config": {"model": "gemini-embedding-2"}}}
     if memory_backend is not None:
         memory["backend"] = memory_backend
-    with pytest.raises(ValidationError, match=r"the vertex_ai embedder does not serve the mem0 memory backend"):
+    with pytest.raises(ValidationError, match=r"the vertex_ai embedder does not serve the vector memory backend"):
         Config.model_validate({"models": {}, "agents": agents, "memory": memory})
 
 
 def test_vertex_ai_embedder_config_accepts_agents_that_all_use_file_memory() -> None:
-    """Agents whose memory is all file-backed, or all of it off with ``none``, never reach Mem0."""
+    """Agents whose memory is all file-backed, or all of it off with ``none``, never reach vector memory."""
     for backend in ("file", "none"):
         Config.model_validate(
             {

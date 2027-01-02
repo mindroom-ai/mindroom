@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.index_metadata import load_publication
 from mindroom.knowledge.indexing_config import storage_key_for_base
+from mindroom.knowledge.legacy_chroma import CHROMA_FILE, legacy_chroma_pages, open_legacy_chroma
 from mindroom.knowledge.refresh_policy import agent_knowledge_refresh_allowed
 from mindroom.knowledge.registry import (
     configured_knowledge_instances,
@@ -25,7 +26,7 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.requester_identity import agent_execution_instances
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
+from mindroom.tool_system.dependencies import ensure_optional_deps
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -42,7 +43,6 @@ __all__ = [
     "chroma_era_publication",
     "chroma_era_refreshes",
     "legacy_chroma_rows",
-    "legacy_chroma_store_exists",
     "remove_legacy_chroma_storage",
     "retry_chroma_era_refreshes",
 ]
@@ -103,7 +103,7 @@ def _has_released_private_chroma(
     root = Path(state_root.anchor)
     index = state_root.relative_to(root) / "knowledge_db" / storage_key_for_base(base_id, source_path)
     probe_error: OSError | None = None
-    for filename in ("chroma.sqlite3", "indexing_settings.json"):
+    for filename in (CHROMA_FILE, "indexing_settings.json"):
         try:
             with open_regular_file_within_root(root, index / filename):
                 return True
@@ -250,15 +250,7 @@ def retry_chroma_era_refreshes(
 # Handling: The first owned candidate copies the published Chroma collection's rows verbatim, so upgrading re-embeds
 # nothing; the sweep after that candidate is published removes the Chroma files.
 # Coverage: tests/test_knowledge_collection_cleanup.py::test_a_chroma_era_index_is_copied_without_embedding_again.
-_CHROMA_FILE = "chroma.sqlite3"
-_CHROMA_FILES = frozenset({_CHROMA_FILE, f"{_CHROMA_FILE}-journal", f"{_CHROMA_FILE}-wal", f"{_CHROMA_FILE}-shm"})
-#: Chroma rows read per page while copying a Chroma-era collection.
-_COPY_PAGE_ROWS = 500
-
-
-def legacy_chroma_store_exists(storage: Path) -> bool:
-    """Return whether one base's index directory still holds a Chroma database."""
-    return (storage / _CHROMA_FILE).is_file()
+_CHROMA_FILES = frozenset({CHROMA_FILE, f"{CHROMA_FILE}-journal", f"{CHROMA_FILE}-wal", f"{CHROMA_FILE}-shm"})
 
 
 @contextmanager
@@ -270,28 +262,14 @@ def legacy_chroma_rows(
 ) -> Iterator[Iterator[Sequence[StoredRow]]]:
     """Yield the rows of one Chroma-era collection, verbatim, a page at a time, for an owned collection to import.
 
-    Needs the ``chromadb`` extra, installed on first use like the Mem0 backend's; when it cannot be installed the
-    caller re-embeds instead.
+    Needs the ``chromadb`` extra; when it cannot be installed the caller re-embeds instead.
     """
     ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
-    with optional_dependency_environment():
-        import chromadb  # noqa: PLC0415
-
-    client = chromadb.PersistentClient(path=str(storage), settings=chromadb.Settings(anonymized_telemetry=False))
-    try:
-        collection = client.get_collection(collection_name)
+    with open_legacy_chroma(storage) as client:
+        collection = client.get_collection(collection_name, embedding_function=None)
 
         def pages() -> Iterator[Sequence[StoredRow]]:
-            offset = 0
-            while True:
-                page = collection.get(
-                    limit=_COPY_PAGE_ROWS,
-                    offset=offset,
-                    include=["embeddings", "documents", "metadatas"],
-                )
-                if not page["ids"]:
-                    return
-                offset += len(page["ids"])
+            for page in legacy_chroma_pages(collection, ["embeddings", "documents", "metadatas"]):
                 # Chroma types every field optional; this page asked for all three.
                 documents = cast("list[str | None]", page["documents"])
                 metadatas = cast("list[Mapping[str, Any]]", page["metadatas"])
@@ -313,8 +291,6 @@ def legacy_chroma_rows(
                 ]
 
         yield pages()
-    finally:
-        client.close()  # ty: ignore[missing-attribute] - `PersistentClient` returns a closable `Client` typed as `ClientAPI`
 
 
 def remove_legacy_chroma_storage(storage: Path, *, base_id: str) -> None:

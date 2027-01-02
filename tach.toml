@@ -65,6 +65,7 @@ depends_on = ["mindroom.runtime_env_policy"]
 path = "mindroom.embeddings.factory"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.embeddings.errors",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.ollama_embedder",
     "mindroom.embeddings.openai_embedder",
@@ -84,7 +85,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.embeddings.ollama_embedder"
-depends_on = ["mindroom.embeddings.errors", "mindroom.providers.ollama.errors", "mindroom.providers.ollama.settings"]
+depends_on = [
+    "mindroom.embeddings.errors",
+    "mindroom.providers.ollama.errors",
+    "mindroom.providers.ollama.settings",
+    "mindroom.ai_policy",
+]
 visibility = ["mindroom.embeddings.factory"]
 
 [[modules]]
@@ -127,7 +133,7 @@ visibility = [
     "mindroom.embeddings.factory",
     "mindroom.knowledge.refresh_runner",
     "mindroom.knowledge.refresh_scheduler",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.api.main",
 ]
 
@@ -139,6 +145,7 @@ depends_on = ["mindroom.llm", "mindroom.providers.openai"]
 path = "mindroom.embeddings.openai_embedder"
 depends_on = [
     "mindroom.embeddings.errors",
+    "mindroom.embeddings.retry",
     "mindroom.model_defaults",
     "mindroom.providers.errors",
     "mindroom.providers.model_http_client",
@@ -182,6 +189,7 @@ visibility = [
     "mindroom.requester_identity",
     "mindroom.thread_export.workspace_sync",
     "mindroom.usage.stats_storage",
+    "mindroom.memory.legacy_vector_memory",
 ]
 
 [[modules]]
@@ -956,9 +964,7 @@ depends_on = [
     "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
-    "mindroom.constants",
     "mindroom.run_metadata_keys",
-    "mindroom.providers.names",
     "mindroom.agent_cli.session",
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
@@ -1316,7 +1322,7 @@ visibility = [
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.ingestion",
     "mindroom.automations.exploration",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.orchestration.storage_preparation",
 ]
 
@@ -1346,7 +1352,7 @@ visibility = [
     "mindroom.call_transcripts",
     "mindroom.response_turn",
     "mindroom.memory.auto_flush",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.approval.execution",
     "mindroom.teams",
     "mindroom.teams.formation",
@@ -1674,6 +1680,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.providers.prompt_cache_policy"
 depends_on = [
+    "mindroom.constants",
     "mindroom.llm",
     "mindroom.providers.anthropic.settings",
     "mindroom.providers.names",
@@ -7103,6 +7110,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.config.memory",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7137,6 +7145,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.memory.functions",
     "mindroom.logging_config",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     "mindroom.bot",
@@ -7751,7 +7760,7 @@ depends_on = []
 visibility = [
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.memory.file_backend",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
 ]
 
 # The documented plugin compatibility facade has no internal callers.
@@ -7768,7 +7777,7 @@ visibility = [
     "mindroom.reply_turn.locked_turn",
     "mindroom.custom_tools.memory",
     "mindroom.memory._backend",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.memory.file_backend",
     "mindroom.memory.functions",
     "mindroom.memory.runtime",
@@ -7793,13 +7802,39 @@ depends_on = ["mindroom.config.resolution"]
 visibility = [
     "mindroom.memory.functions",
     "mindroom.memory.file_backend",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.legacy_vector_memory",
 ]
+
+[[modules]]
+path = "mindroom.memory.vector_store"
+depends_on = ["mindroom.constants", "mindroom.embeddings.errors", "mindroom.sqlite_utils", "mindroom.tool_system.dependencies"]
+visibility = ["mindroom.memory._vector_backend", "mindroom.memory.legacy_vector_memory"]
+
+[[modules]]
+path = "mindroom.memory.legacy_vector_memory"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.durable_write",
+    "mindroom.knowledge.legacy_chroma",
+    "mindroom.memory._policy",
+    "mindroom.memory.config",
+    "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.vector_store",
+    "mindroom.path_confinement",
+    "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.storage_format",
+    "mindroom.tool_system.dependencies",
+    "mindroom.tool_system.worker_routing",
+]
+visibility = ["mindroom.headless", "mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.memory.legacy_team_memory"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.embeddings.factory",
     "mindroom.memory.file_backend",
@@ -7814,15 +7849,15 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.logging_config",
     "mindroom.model_defaults",
+    "mindroom.knowledge.legacy_chroma",
 ]
-visibility = ["mindroom.orchestration.storage_preparation"]
+visibility = ["mindroom.memory.legacy_vector_memory"]
 
 [[modules]]
 path = "mindroom.memory._backend"
 depends_on = [
     "mindroom.memory.file_backend",
-    "mindroom.memory._mem0_backend",
-    "mindroom.memory.config",
+    "mindroom.memory._vector_backend",
     "mindroom.memory.contracts",
 ]
 visibility = ["mindroom.memory.functions"]
@@ -7907,7 +7942,7 @@ visibility = [
     "mindroom.plugin_api",
     "mindroom.memory.auto_flush",
     "mindroom.memory.file_backend",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.memory._semantic_file_search",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_team_memory",
@@ -7917,32 +7952,22 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
-    "mindroom.embeddings.health_state",
-    "mindroom.ai_policy",
+    "mindroom.background_tasks",
+    "mindroom.config.models",
+    "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
-    "mindroom.embeddings.errors",
     "mindroom.embeddings.factory",
-    "mindroom.memory._mem0_usage",
-    "mindroom.providers.anthropic.messages",
-    "mindroom.providers.ollama.errors",
-    "mindroom.tool_system.dependencies",
+    "mindroom.embeddings.health_state",
     "mindroom.embeddings.signatures",
-    "mindroom.logging_config",
     "mindroom.model_defaults",
-    "mindroom.timing",
 ]
 visibility = [
     "mindroom.cli.doctor",
-    "mindroom.memory._backend",
-    "mindroom.memory._mem0_backend",
+    "mindroom.memory._vector_backend",
     "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.legacy_vector_memory",
 ]
-
-[[modules]]
-path = "mindroom.memory._mem0_usage"
-depends_on = ["mindroom.llm", "mindroom.providers.names"]
-visibility = ["mindroom.memory._mem0_backend", "mindroom.memory.config"]
 
 [[modules]]
 path = "mindroom.memory.file_backend"
@@ -7991,13 +8016,12 @@ depends_on = [
 visibility = ["mindroom.memory.file_backend"]
 
 [[modules]]
-path = "mindroom.memory._mem0_backend"
+path = "mindroom.memory._vector_backend"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.errors",
     "mindroom.helper_usage",
-    "mindroom.memory._mem0_usage",
     "mindroom.memory._policy",
     "mindroom.memory.contracts",
     "mindroom.memory.shared",
@@ -8007,6 +8031,12 @@ depends_on = [
     "mindroom.session_storage.agent_storage",
     "mindroom.logging_config",
     "mindroom.timing",
+    "mindroom.agent_loop.helper",
+    "mindroom.background_tasks",
+    "mindroom.memory.vector_store",
+    "mindroom.providers.registry",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.workspaces",
 ]
 visibility = ["mindroom.memory._backend"]
 
@@ -9897,6 +9927,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]
@@ -12841,7 +12872,7 @@ depends_on = [
     "mindroom.knowledge.chunk_context",
     "mindroom.knowledge.collections",
     "mindroom.knowledge.corpus_signature",
-    "mindroom.knowledge.index_retry",
+    "mindroom.embeddings.retry",
     "mindroom.knowledge.readers",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -12878,6 +12909,16 @@ depends_on = [
 visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager", "mindroom.knowledge.status"]
 
 [[modules]]
+path = "mindroom.knowledge.legacy_chroma"
+depends_on = ["mindroom.tool_system.dependencies"]
+visibility = [
+    "mindroom.knowledge.legacy_chroma_storage",
+    "mindroom.knowledge.manager",
+    "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.legacy_vector_memory",
+]
+
+[[modules]]
 path = "mindroom.knowledge.legacy_chroma_storage"
 depends_on = [
     "mindroom.knowledge.refresh_policy",
@@ -12891,6 +12932,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.requester_identity",
+    "mindroom.knowledge.legacy_chroma",
 ]
 visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.manager", "mindroom.knowledge.watch"]
 
@@ -12903,9 +12945,9 @@ depends_on = [
 visibility = ["mindroom.knowledge.file_indexer", "mindroom.knowledge.manager"]
 
 [[modules]]
-path = "mindroom.knowledge.index_retry"
+path = "mindroom.embeddings.retry"
 depends_on = ["mindroom.embeddings.errors", "mindroom.logging_config"]
-visibility = ["mindroom.knowledge.file_indexer"]
+visibility = ["mindroom.embeddings.openai_embedder", "mindroom.knowledge.file_indexer"]
 
 [[modules]]
 path = "mindroom.knowledge.git_source"
@@ -13003,6 +13045,7 @@ depends_on = [
     "mindroom.knowledge.vector_store",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.knowledge.legacy_chroma",
 ]
 
 [[modules]]
@@ -13402,6 +13445,7 @@ expose = [
     "MemoryConfig",
     "MemorySearchConfig",
     "AgentMemorySearchConfig",
+    "canonical_memory_backend",
 ]
 from = ["mindroom.config.memory"]
 
@@ -13863,7 +13907,7 @@ visibility = ["mindroom.ai", "mindroom.providers.registry", "mindroom.tool_syste
 [[interfaces]]
 expose = ["live_config_context"]
 from = ["mindroom.tool_system.runtime_context"]
-visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
+visibility = ["mindroom.api.openai_compat", "mindroom.api.run_service", "mindroom.knowledge_graph.clients", "mindroom.matrix_rtc.transcript", "mindroom.reply_turn.locked_turn", "mindroom.response_runner", "mindroom.router.relay", "mindroom.teams"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -15537,6 +15581,7 @@ depends_on = [
     "mindroom.budgets.monitor",
     "mindroom.logging_config",
     "mindroom.providers.reasoning",
+    "mindroom.background_tasks",
 ]
 
 [[modules]]
@@ -15596,14 +15641,14 @@ depends_on = [
     "mindroom.providers.wire_options",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
+    "mindroom.background_tasks",
 ]
 
-# Importing this module loads the Ollama SDK, so only the Ollama modules, each imported on first use, and Mem0's
-# memory build, which imports it once Mem0's own Ollama embedder fails, may import it.
+# Importing this module loads the Ollama SDK, so only Ollama modules, each imported on first use, may import it.
 [[modules]]
 path = "mindroom.providers.ollama.errors"
 depends_on = ["mindroom.providers.errors"]
-visibility = ["mindroom.embeddings.ollama_embedder", "mindroom.memory.config", "mindroom.providers.ollama.adapter"]
+visibility = ["mindroom.embeddings.ollama_embedder", "mindroom.providers.ollama.adapter"]
 
 [[modules]]
 path = "mindroom.providers.ollama.settings"
@@ -16980,7 +17025,7 @@ visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestrat
 [[modules]]
 path = "mindroom.storage_format"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.path_confinement", "mindroom.startup_errors"]
-visibility = ["mindroom.cli.debug_report_collection", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
+visibility = ["mindroom.cli.debug_report_collection", "mindroom.headless", "mindroom.cli.config_bundle", "mindroom.cli.doctor", "mindroom.cli.main", "mindroom.memory.legacy_vector_memory", "mindroom.orchestration.agent_state_migration", "mindroom.orchestration.storage_preparation", "mindroom.orchestrator", "mindroom.workers.backends.docker"]
 
 # Stable startup gate and bridge metadata, including the release-invariant checks exercised by CI.
 [[interfaces]]
@@ -17033,7 +17078,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.mcp_gateway.store",
     "mindroom.memory.auto_flush",
-    "mindroom.memory.legacy_team_memory",
     "mindroom.oauth.spotify",
     "mindroom.orchestration.agent_state_migration",
     "mindroom.private_storage.legacy_private_storage",
@@ -17044,6 +17088,7 @@ depends_on = [
     "mindroom.storage_format",
     "mindroom.workers.backends.docker",
     "mindroom.workers.backends.legacy_state_root_mounts",
+    "mindroom.memory.legacy_vector_memory",
 ]
 
 [[modules]]
@@ -22792,6 +22837,7 @@ depends_on = [
     "mindroom.tool_jobs.detached",
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
+    "mindroom.memory.legacy_vector_memory",
 ]
 
 [[modules]]

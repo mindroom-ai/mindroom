@@ -6,7 +6,7 @@
 #   member's `agents/<member>/memory_files/team_<sorted members>/MEMORY.md`, each entry under one shared `[id=...]`.
 #   v2026.3.72 started both the copies and the replica key, so every native copy carries the key; only a planted
 #   record lacks one, and it counts as a turn of its own.
-# Last legacy release: v2026.10.732; replacement: unreleased; writes each team scope once, below `team_memory/`: every
+# Last legacy release: v2026.10.732; replacement: v2026.10.733; writes each team scope once, below `team_memory/`: every
 #   team's Mem0 records in one store, each team's file entries in its own directory.
 # Handling: before serving, once per storage root, each member's copies merge into team memory and leave the member:
 #   file entries by id, Mem0 copies as one extraction per turn, moved with their ids and embeddings. A copy the
@@ -17,21 +17,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 import stat
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.ai_policy import require_embedder_allowed
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import memory_backend
-from mindroom.constants import tracking_dir
+from mindroom.constants import AGENT_NAME_PATTERN, tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.knowledge.legacy_chroma import legacy_chroma_store_exists, open_legacy_chroma
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, open_directory_within_root, read_regular_file_within_root
@@ -39,21 +41,27 @@ from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dep
 from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 from ._policy import TEAM_SCOPE_PREFIX, team_memory_root, team_scope
-from .config import (
-    MEM0_COLLECTION_PREFIX,
-    create_memory_instance,
-    mem0_chroma_path,
-    mem0_collection_name,
-    mem0_store_exists,
-)
+from .config import MEM0_COLLECTION_PREFIX, open_memory_embedder, vector_collection_name
 from .file_backend import write_scope_markdown_file
 from .shared import FILE_MEMORY_ENTRY_PATTERN, FILE_MEMORY_ENTRYPOINT, FILE_MEMORY_ENTRYPOINT_HEADER
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from chromadb.api.client import Client
+    from chromadb.api.models.Collection import Collection
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["migrate_team_memory"]
+__all__ = [
+    "confined_subdirectories",
+    "legacy_chroma_tree_is_safe",
+    "legacy_team_members",
+    "legacy_team_memory_converged",
+    "mem0_chroma_path",
+    "migrate_team_memory",
+]
 
 logger = get_logger(__name__)
 
@@ -63,42 +71,39 @@ _MEM0_ENTITY_SUFFIX = "_entities"
 _MAX_COPY_BYTES = 64 << 20
 
 
-async def migrate_team_memory(
-    runtime_paths: RuntimePaths,
-    config: Config,
-    *,
-    blockers: list[str] | None = None,
-) -> None:
-    """Finish the one-time merge before any reply reads or writes team memory.
+def legacy_team_memory_converged(runtime_paths: RuntimePaths) -> bool:
+    """Return whether the release-era team merge has written its receipt."""
+    return (tracking_dir(runtime_paths) / _RECEIPT).exists()
 
-    ``config`` names the agents whose Mem0 stores hold copies anyone read and the embedder that wrote them.
-    """
+
+async def migrate_team_memory(runtime_paths: RuntimePaths, config: Config) -> list[str]:
+    """Merge release-era team copies before serving and return any blockers."""
+    if legacy_team_memory_converged(runtime_paths):
+        return []
     pending: list[str] = []
-    await _migrate_team_memory(runtime_paths, config, pending)
-    if blockers is not None:
-        blockers.extend(pending)
-
-
-async def _migrate_team_memory(runtime_paths: RuntimePaths, config: Config, pending: list[str]) -> None:
-    receipt = tracking_dir(runtime_paths) / _RECEIPT
-    if receipt.exists():
-        return
     await run_blocking_until_complete(_merge_file_copies, runtime_paths, pending)
     file_blockers = len(pending)
-    copies = await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config, pending)
-    if copies is None:
-        pending.append("legacy_team_memory: Chroma not installed")
-        return
-    # Do not choose which extraction to keep from an incomplete set of member stores.
-    if len(pending) != file_blockers:
-        return
-    size = await _trusted_embedding_size(runtime_paths, config) if copies else 0
-    if size is None:
-        pending.append("legacy_team_memory: configured embedder unavailable")
-        return
-    await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size)
+    owned = ExitStack()
+    try:
+        copies = await run_blocking_until_complete(_read_mem0_copies, runtime_paths, config, pending, owned)
+        # Do not choose which extraction to keep from an incomplete set of member stores.
+        if len(pending) != file_blockers:
+            return pending
+        size = await _trusted_embedding_size(runtime_paths, config) if copies else 0
+        if size is None:
+            pending.append("legacy_team_memory: configured embedder unavailable")
+            return pending
+        await run_blocking_until_complete(_merge_mem0_copies, runtime_paths, config, copies, size, owned)
+    finally:
+        await run_blocking_until_complete(owned.close)
     if not pending:
-        await run_blocking_until_complete(_write_receipt, receipt)
+        await run_blocking_until_complete(_write_receipt, tracking_dir(runtime_paths) / _RECEIPT)
+    return pending
+
+
+def mem0_chroma_path(store_root: Path) -> Path:
+    """Return the released Mem0 store's Chroma path under a state root."""
+    return store_root / "chroma"
 
 
 def _write_receipt(receipt: Path) -> None:
@@ -110,29 +115,35 @@ def _record_filesystem_failure(pending: list[str], path: Path, error: BaseExcept
         pending.append(f"legacy_team_memory: filesystem error at {path}")
 
 
-def _read_mem0_copies(runtime_paths: RuntimePaths, config: Config, pending: list[str]) -> list[_MemberCopy] | None:
-    """Return the Mem0 copies to merge; None while Chroma cannot be installed."""
+def _read_mem0_copies(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    pending: list[str],
+    owned: ExitStack,
+) -> list[_MemberCopy]:
     storage_root = runtime_paths.storage_root
     stores = [
-        storage_root / store
-        for store in _mem0_member_stores(config, runtime_paths)
-        if _holds_only_plain_files(storage_root, store, pending)
+        (member, storage_root / store)
+        for member, store in _mem0_member_stores(config, runtime_paths)
+        if legacy_chroma_tree_is_safe(storage_root, store, pending) and legacy_chroma_store_exists(storage_root / store)
     ]
     if not stores:
         return []
     try:
-        # Mem0's first use would install it too; installing now keeps old team memories visible from the first reply.
         ensure_optional_deps(["chromadb"], "chromadb", runtime_paths)
     except ImportError as error:
         logger.warning("Left Mem0 team memory in member stores until Chroma is installed", error=str(error))
-        return None
-    collection_name = mem0_collection_name(config)
+        pending.append("legacy_team_memory: Chroma not installed")
+        return []
+    collection_name = vector_collection_name(config)
     return [
-        copy for store in stores if (copy := _member_copy(storage_root, store, collection_name, pending)) is not None
+        copy
+        for member, store in stores
+        if (copy := _member_copy(member, store, collection_name, pending, owned)) is not None
     ]
 
 
-def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> list[str]:
+def confined_subdirectories(storage_root: Path, relative: Path) -> list[str]:
     """Return the sorted names of the directories in one directory below the storage root, reached without links."""
     try:
         with open_directory_within_root(storage_root, relative) as directory, os.scandir(directory) as entries:
@@ -143,6 +154,11 @@ def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> l
             )
     except FileNotFoundError:
         return []
+
+
+def _subdirectories(storage_root: Path, relative: Path, pending: list[str]) -> list[str]:
+    try:
+        return confined_subdirectories(storage_root, relative)
     except (OSError, ValueError) as error:
         _record_filesystem_failure(pending, relative, error)
         logger.warning("Left team memory in a directory that is not usable", path=str(relative), error=str(error))
@@ -282,12 +298,12 @@ class _MemberCopy:
     """One member store's team records in one Mem0 fact collection."""
 
     store: Path
-    client: Any
-    collection: Any
+    client: Client
+    collection: Collection
     records: list[_Record]
 
 
-def _mem0_member_stores(config: Config, runtime_paths: RuntimePaths) -> list[Path]:
+def _mem0_member_stores(config: Config, runtime_paths: RuntimePaths) -> list[tuple[str, Path]]:
     """Return the Mem0 stores the runtime itself opens below `agent_state/agents/`: those of configured shared agents on Mem0.
 
     Earlier releases read team copies only from these, so a copy anywhere else was already unread, and the merge opens
@@ -295,21 +311,36 @@ def _mem0_member_stores(config: Config, runtime_paths: RuntimePaths) -> list[Pat
     """
     storage_root = runtime_paths.storage_root.resolve()
     return [
-        mem0_chroma_path(
-            Path("agent_state") / agent_scope_root_path(storage_root, agent_name).relative_to(storage_root),
+        (
+            agent_name,
+            mem0_chroma_path(
+                Path("agent_state") / agent_scope_root_path(storage_root, agent_name).relative_to(storage_root),
+            ),
         )
         for agent_name, agent in sorted(config.agents.items())
-        if memory_backend(config, agent_name) == "mem0" and agent.private is None
+        if memory_backend(config, agent_name) == "vector" and agent.private is None
     ]
 
 
-def _names_member(storage_root: Path, scope_user_id: object, agent_dir: str) -> bool:
+def legacy_team_members(scope_user_id: object) -> tuple[str, ...]:
+    """Return the exact member names held in a canonical released team scope."""
+    if not isinstance(scope_user_id, str) or not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
+        return ()
+    members = tuple(scope_user_id.removeprefix(TEAM_SCOPE_PREFIX).split("+"))
+    return (
+        members
+        if all(AGENT_NAME_PATTERN.fullmatch(member) for member in members) and tuple(sorted(members)) == members
+        else ()
+    )
+
+
+def _names_member(storage_root: Path, scope_user_id: str, agent_dir: str) -> bool:
     """Return whether a team scope names the agent whose directory is ``agent_dir``, the only ones earlier releases read.
 
     The scope ID may be a file copy's directory name, which lost a trailing underscore, as an agent's directory name
     loses its leading and trailing ones, so the two compare as directory names.
     """
-    if not isinstance(scope_user_id, str) or not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
+    if not scope_user_id.startswith(TEAM_SCOPE_PREFIX):
         return False
     members = scope_user_id.removeprefix(TEAM_SCOPE_PREFIX).split("+")
     return agent_dir in {agent_scope_root_path(storage_root, member).name for member in members}
@@ -323,14 +354,24 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
     an embedder at OpenAI's own API, else from asking it once; settings that fix it keep an embedder outage from holding
     the merge back. Asking has no deadline, because building the embedder can install packages or download its model.
     """
-    team_root = team_memory_root(runtime_paths)
-    if (held := await asyncio.to_thread(_held_embedding_size, team_root, mem0_collection_name(config))) is not None:
+    destination = mem0_chroma_path(team_memory_root(runtime_paths))
+    if (destination.exists() or destination.is_symlink()) and not await run_blocking_until_complete(
+        legacy_chroma_tree_is_safe,
+        runtime_paths.storage_root,
+        destination.relative_to(runtime_paths.storage_root),
+        [],
+    ):
+        return None
+    if (
+        held := await run_blocking_until_complete(_held_embedding_size, destination, vector_collection_name(config))
+    ) is not None:
         return held
     if (configured := _configured_embedding_size(config, runtime_paths)) is not None:
         return configured
     try:
-        memory = await create_memory_instance(team_root, config, runtime_paths, needs_llm=False)
-        embedding = await asyncio.to_thread(cast("Any", memory).embedding_model.embed, "team memory", "search")
+        check_policy = partial(require_embedder_allowed, config)
+        async with open_memory_embedder(config, runtime_paths, before_request=check_policy) as embedder:
+            (embedding,) = await embedder.aembed(["team memory"], purpose="query")
     except Exception as error:
         logger.warning(
             "Left Mem0 team memory in member stores until the configured embedder answers",
@@ -353,15 +394,16 @@ def _configured_embedding_size(config: Config, runtime_paths: RuntimePaths) -> i
     return OPENAI_EMBEDDING_DIMENSIONS.get(settings.model)
 
 
-def _held_embedding_size(team_root: Path, collection_name: str) -> int | None:
+def _held_embedding_size(store: Path, collection_name: str) -> int | None:
     """Return the size of the embeddings the team store holds for the configured embedder, if it holds any."""
-    if not mem0_store_exists(team_root):
+    if not legacy_chroma_store_exists(store):
         return None
-    client = _chroma_client(mem0_chroma_path(team_root))
-    if collection_name not in {collection.name for collection in client.list_collections()}:
-        return None
-    payload = client.get_collection(collection_name, embedding_function=None).get(limit=1, include=["embeddings"])
-    return len(payload["embeddings"][0]) if payload["ids"] else None
+    with open_legacy_chroma(store) as client:
+        if collection_name not in {collection.name for collection in client.list_collections()}:
+            return None
+        payload = client.get_collection(collection_name, embedding_function=None).get(limit=1, include=["embeddings"])
+        embeddings = cast("Sequence[Sequence[float]]", payload["embeddings"])
+        return len(embeddings[0]) if payload["ids"] else None
 
 
 def _merge_mem0_copies(
@@ -369,16 +411,20 @@ def _merge_mem0_copies(
     config: Config,
     copies: list[_MemberCopy],
     size: int,
+    owned: ExitStack,
 ) -> None:
     """Merge Mem0 records of the trusted size and remove the superseded member copies."""
     copies = [_sized(copy, size) for copy in copies]
     kept = _kept_records(copies)
-    target = mem0_chroma_path(team_memory_root(runtime_paths))
-    collection_name = mem0_collection_name(config)
+    target_path = mem0_chroma_path(team_memory_root(runtime_paths))
+    target = None
+    collection_name = vector_collection_name(config)
     rejected: set[str] = set()
     merged: set[tuple[str, str, str]] = set()
     for scope, records in sorted(kept.items()):
         try:
+            if target is None:
+                target = owned.enter_context(open_legacy_chroma(target_path))
             merged |= _write_team_records(target, collection_name, records)
         except _rejected_record_errors() as error:
             # A planted record can make the team store reject a batch, such as one with malformed metadata. The copies
@@ -451,7 +497,7 @@ def _retryable_chroma_error(error: Exception) -> bool:
     )
 
 
-def _write_team_records(chroma_path: Path, collection_name: str, records: list[_Record]) -> set[tuple[str, str, str]]:
+def _write_team_records(target: Client, collection_name: str, records: list[_Record]) -> set[tuple[str, str, str]]:
     """Write the records whose fact the team store does not hold yet; return the keys of those whose fact it then holds.
 
     Mem0 keeps one record per fact in a scope, so a fact two turns' kept extractions share, or one an interrupted
@@ -459,15 +505,16 @@ def _write_team_records(chroma_path: Path, collection_name: str, records: list[_
     record shares another's ID, which Chroma refuses within one write, so a record whose ID the store already gave to
     another stays in its member's store.
     """
-    target = _chroma_client(chroma_path)
     collection = target.get_or_create_collection(collection_name, embedding_function=None)
     payload = collection.get(include=["metadatas"])
+    # Chroma types included fields as optional even when requested.
+    metadatas = cast("list[dict[str, Any] | None]", payload["metadatas"])
     held_ids = set(payload["ids"])
     held_facts = {
         (stored.team, stored.fact)
         for stored in (
             _Record(record_id, metadata or {}, None)
-            for record_id, metadata in zip(payload["ids"], payload["metadatas"], strict=True)
+            for record_id, metadata in zip(payload["ids"], metadatas, strict=True)
         )
     }
     written: list[_Record] = []
@@ -491,7 +538,7 @@ def _write_team_records(chroma_path: Path, collection_name: str, records: list[_
     return merged
 
 
-def _holds_only_plain_files(storage_root: Path, store: Path, pending: list[str]) -> bool:
+def legacy_chroma_tree_is_safe(storage_root: Path, store: Path, pending: list[str]) -> bool:
     """Return whether a member's Chroma store is a directory tree of directories and regular files, without links.
 
     Chroma opens a store's files by path, so a link planted in the store could send its reads and writes elsewhere.
@@ -523,7 +570,13 @@ def _plain_tree(directory: int) -> bool:
     return True
 
 
-def _member_copy(storage_root: Path, store: Path, collection_name: str, pending: list[str]) -> _MemberCopy | None:
+def _member_copy(
+    member: str,
+    store: Path,
+    collection_name: str,
+    pending: list[str],
+    owned: ExitStack,
+) -> _MemberCopy | None:
     """Return an agent store's records of its teams written by the configured embedder; none when Chroma cannot read it.
 
     The store is worker-writable in some deployments, so one Chroma cannot open leaves its copies where they are
@@ -531,7 +584,7 @@ def _member_copy(storage_root: Path, store: Path, collection_name: str, pending:
     size.
     """
     try:
-        client = _chroma_client(store)
+        client = owned.enter_context(open_legacy_chroma(store))
         copy = None
         for collection in client.list_collections():
             if not collection.name.startswith(f"{MEM0_COLLECTION_PREFIX}_") or collection.name.endswith(
@@ -540,10 +593,12 @@ def _member_copy(storage_root: Path, store: Path, collection_name: str, pending:
                 continue
             current = collection.name == collection_name
             payload = collection.get(include=["embeddings", "metadatas"] if current else ["metadatas"])
+            metadatas = cast("list[dict[str, Any] | None]", payload["metadatas"])
+            embeddings = cast("Sequence[Any]", payload["embeddings"])
             records = [
-                _Record(record_id, metadata or {}, payload["embeddings"][index] if current else None)
-                for index, (record_id, metadata) in enumerate(zip(payload["ids"], payload["metadatas"], strict=True))
-                if _names_member(storage_root, (metadata or {}).get("user_id"), store.parent.name)
+                _Record(record_id, metadata, embeddings[index] if current else None)
+                for index, (record_id, metadata) in enumerate(zip(payload["ids"], metadatas, strict=True))
+                if metadata and member in legacy_team_members(metadata.get("user_id"))
             ]
             if current and records:
                 copy = _MemberCopy(store, client, collection, records)
@@ -577,12 +632,3 @@ def _kept_records(copies: list[_MemberCopy]) -> dict[str, list[_Record]]:
         best = max(candidates, key=lambda records: len({record.fact for record in records}))
         kept.setdefault(scope, []).extend(best)
     return kept
-
-
-def _chroma_client(path: Path) -> Any:  # noqa: ANN401 - chromadb is an optional dependency
-    """Open one Chroma store with the settings Mem0 uses, so Mem0 later reuses the same cached system."""
-    with optional_dependency_environment():
-        from chromadb import Client  # noqa: PLC0415
-        from chromadb.config import Settings  # noqa: PLC0415
-
-        return Client(Settings(anonymized_telemetry=False, persist_directory=str(path), is_persistent=True))

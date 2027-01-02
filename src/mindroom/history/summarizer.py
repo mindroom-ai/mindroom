@@ -515,7 +515,12 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if committed_work.is_set():
             raise
         if isinstance(exc, WarmCacheUnavailableError):
-            log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
+            log_outcome(
+                "Compaction fork skipped",
+                info=True,
+                compaction_strategy="skipped" if state.fork_only else "xml",
+                fork_skip_reason=str(exc),
+            )
             return None
         if isinstance(exc, CodexIncludedUsageExhausted):
             # A separate compaction alias can list the provider that just ran the fork as a bound backup.

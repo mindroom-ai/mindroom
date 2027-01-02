@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING, Protocol, Self, cast
+from typing import TYPE_CHECKING, Literal, Protocol, Self, cast
 
 from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.tool_aliases import canonical_tool_name
@@ -33,16 +33,17 @@ __all__ = [
     "entity_ai_policy_scope",
     "immediate_switch_models",
     "intersect_allowlists",
-    "is_mem0_extraction_allowed",
     "is_model_allowed",
+    "is_vector_extraction_allowed",
     "narrowed_ai_policy",
     "payload_logging_opted_out",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
-    "require_mem0_llm_allowed",
+    "require_memory_llm_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
+    "require_vector_embedder_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
     "retained_model_tags",
@@ -50,6 +51,7 @@ __all__ = [
     "subagent_ai_policy_scope",
     "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
+    "vector_reload_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
 ]
@@ -72,6 +74,17 @@ class AIPolicyScope:
 type _Scope = AbstractContextManager[None]
 
 _POLICY_SCOPE: ContextVar[AIPolicyScope | None] = ContextVar("ai_policy_scope", default=None)
+_VECTOR_RELOAD_POLICY: ContextVar[Callable[[], Config] | None] = ContextVar("vector_reload_policy", default=None)
+
+
+@contextmanager
+def vector_reload_policy_scope(provider: Callable[[], Config] | None) -> Iterator[None]:
+    """Let a pending reload veto deferred vector extraction without replacing published policy."""
+    token = _VECTOR_RELOAD_POLICY.set(provider)
+    try:
+        yield
+    finally:
+        _VECTOR_RELOAD_POLICY.reset(token)
 
 
 def intersect_allowlists(*allowlists: Collection[str] | None) -> frozenset[str] | None:
@@ -377,23 +390,54 @@ def require_embedder_allowed(config: Config) -> None:
     require_tags_allowed(config.ai_policy, purpose="embedding", destination="memory.embedder", tags=tags)
 
 
-def require_mem0_llm_allowed(config: Config) -> None:
-    """Refuse to use the configured or implicit Mem0 extraction model."""
-    tags = llm.tags if (llm := config.memory.llm) is not None else ()
-    require_tags_allowed(config.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
+def _vector_destination_denial(
+    config: Config,
+    live: Config | None,
+    *,
+    purpose: Literal["embedding", "memory"] | None = None,
+    report: bool = False,
+) -> AIPolicyError | None:
+    """Check pinned vector routes against published policy and any pending reload's veto."""
+    live = live or config
+    incoming = provider() if (provider := _VECTOR_RELOAD_POLICY.get()) is not None else live
+    for current in (live,) if incoming is live else (live, incoming):
+        # If the write is doomed, do not dispatch any further request for it.
+        purposes = (purpose,) if current is live and purpose is not None else ("embedding", "memory")
+        with refresh_active_ai_policy_scope(current):
+            for request_purpose in purposes:
+                if request_purpose == "embedding":
+                    destination = "memory.embedder"
+                    tags = retained_destination(config.memory.embedder, current.memory.embedder).tags
+                else:
+                    destination = "memory.llm"
+                    llm = config.memory.llm
+                    tags = retained_destination(llm, current.memory.llm).tags if llm is not None else ()
+                if denial := check_tags_allowed(
+                    current.ai_policy,
+                    purpose=request_purpose,
+                    destination=destination,
+                    tags=tags,
+                    site=destination if report else None,
+                ):
+                    return denial
+    return None
 
 
-def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
-    """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
-    policy = live.ai_policy
-    if (embed := allowed_tags(policy, "embedding")) is not None and embed.isdisjoint(
-        retained_destination(config.memory.embedder, live.memory.embedder).tags,
-    ):
-        return False
-    if (extract_tags := allowed_tags(policy, "memory")) is None:
-        return True
-    llm = config.memory.llm
-    return llm is not None and not extract_tags.isdisjoint(retained_destination(llm, live.memory.llm).tags)
+def require_memory_llm_allowed(config: Config, *, live: Config | None = None) -> None:
+    """Refuse to use the configured or implicit vector memory extraction model."""
+    if denial := _vector_destination_denial(config, live, purpose="memory", report=True):
+        raise denial
+
+
+def require_vector_embedder_allowed(config: Config, live: Config | None) -> None:
+    """Check the same pinned embedding route when a memory operation crosses a reload."""
+    if denial := _vector_destination_denial(config, live, purpose="embedding", report=True):
+        raise denial
+
+
+def is_vector_extraction_allowed(config: Config, live: Config, *, report: bool = False) -> bool:
+    """Check both retained vector memory destinations, optionally reporting the first denial."""
+    return _vector_destination_denial(config, live, report=report) is None
 
 
 def _model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]:

@@ -7,7 +7,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import allowed_tags
-from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_vector
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -117,15 +117,17 @@ def embedder_in_use(config: Config) -> bool:
     return config.memory.embedder.provider in {"openai", "vertex_ai"} and semantic_embedder_configured(config)
 
 
-def semantic_embedder_configured(config: Config) -> bool:
+def semantic_embedder_configured(config: Config, *, include_vector: bool = True) -> bool:
     """Return whether memory, a knowledge base, or a knowledge graph uses the shared embedder."""
     if config.knowledge_graph_agents() or any(base.mode == "semantic" for base in config.knowledge_bases.values()):
         return True
     for name in config.agents or (None,):
         backend = memory_backend(config, name)
-        if backend == "mem0" or (backend == "file" and memory_search(config, name).mode == "semantic"):
+        if (include_vector and backend == "vector") or (
+            backend == "file" and memory_search(config, name).mode == "semantic"
+        ):
             return True
-    return any(team_uses_mem0(config, name) for name in config.teams) or any(
+    return (include_vector and any(team_uses_vector(config, name) for name in config.teams)) or any(
         policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values()
     )
 

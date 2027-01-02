@@ -5,12 +5,12 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 
 | Backend | What it does | Use it when |
 |---|---|---|
-| `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
+| `vector` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
 | `none` | No memory through MindRoom's memory system | The agent should keep no memories |
 | `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](https://docs.mindroom.chat/plugins/#memory-backends) | You want the storage and access rules of a specific provider |
 
-In standard mode, before each reply, the `mem0` and `file` backends add the three memories most relevant to the message to the prompt (in minimal mode, agents read memory files or call the `memory` tool on demand instead).
+In standard mode, before each reply, the `vector` and `file` backends add the three memories most relevant to the message to the prompt (in minimal mode, agents read memory files or call the `memory` tool on demand instead).
 File memory in `semantic` [search mode](#searching-file-memory) adds up to five of the agent's own semantic matches instead: the closest match and any scored within 0.05 of it, at most 800 tokens together, so a closest match longer than that adds nothing; its teams' three best keyword matches follow, each only if it fits what is left of those 800 tokens, and until the semantic index is ready its own three best keyword matches are used.
 With [`rerank`](#searching-file-memory), on by default with an `openai_decisions` or `typesafe` [`reranker`](https://docs.mindroom.chat/knowledge/#reranking), a reranker chooses the semantic matches instead.
 `memory(action="search", ...)` returns up to its own `limit` in every mode.
@@ -22,16 +22,18 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 ## Choosing a Backend
 
-Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Set the global backend with `memory.backend` (default `vector`), and override it for one agent with `agents.<name>.memory_backend`.
+Either field accepts `vector`, `file`, `none`, or `plugin:<name>`.
+The old `mem0` selector is accepted as an alias for `vector` in both fields and does not select a separate store.
+For example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](https://docs.mindroom.chat/plugins/#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
-Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
+Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
 
 ```yaml
 memory:
-  backend: mem0
+  backend: vector
 
 agents:
   coder:
@@ -45,8 +47,8 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
-What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `vector`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `vector`; the transcript file itself is kept as spoken.
+Agent-initiated writes are not automatically redacted: vector-memory additions use extraction, while explicit edits and [dreaming](#dreaming) writes to files are stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
@@ -87,25 +89,31 @@ A configured team picks one backend from the members' effective backends, includ
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
-- Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
+- Any other built-in combination, including `file` plus `none`, uses vector memory with the configured `memory.embedder` and `memory.llm`.
 - If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
 With built-in backends, a member's `none` setting disables only its own memory, so team conversations it takes part in can still be remembered in the team scope.
-A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
+A `file` member of a team that uses vector memory does not see that team's vector memories in its own conversations.
 A plugin controls the visibility of its own records and whether it saves completed conversations.
 Ad hoc teams do not save shared team memory.
 
-## Backend: `mem0`
+## Backend: `vector`
 
-Before each standard-mode reply, Mem0 retrieves memories relevant to the message and adds them to the prompt (in minimal mode, automatic recall is skipped; on-demand recall uses the `memory` tool when configured).
-After each turn, the [memory LLM](#memory-llm) extracts durable facts into a Chroma vector store under the agent's storage directory, or, for a team's turn, once into the one Mem0 store under `team_memory/` that holds every team's memories, with each team's records kept apart.
-The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` is set; otherwise install `mindroom[mem0,chromadb]`.
+Before each standard-mode reply, vector memory retrieves up to three relevant facts from the agent and its visible teams and adds them to the prompt (in minimal mode, on-demand recall uses the `memory` tool when configured).
+After each completed Matrix turn, the [memory LLM](#memory-llm) extracts new durable facts, using recent messages and existing facts in the write scope as context, without rewriting or deleting those facts.
+Explicit `memory` additions and redacted voice-call transcripts also use extraction, while edits target one specific ID without extraction.
+An add that finds no new facts reports that nothing was stored.
+MindRoom keeps each agent's facts in `vector_memory/facts.sqlite3` under its primary-owned state directory, and one database under `team_memory/vector_memory/` keeps each team's facts in a separate scope.
+MindRoom imports released embedded Mem0 facts automatically on startup after the team-memory merge, retaining the old Chroma storage for recovery.
+No Mem0 or Chroma package is needed to run native vector memory after the import.
+Vector memory loads NumPy on first use and installs it if needed; if automatic dependency installation is disabled, pre-install the `numpy` extra (`mindroom[numpy]`).
+The independent [Mem0 toolkit](https://docs.mindroom.chat/tools/memory-and-storage/#mem0) does not read or write this store.
 
 ### Embedder
 
-`memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](https://docs.mindroom.chat/knowledge/#embedder-configuration).
-Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](https://docs.mindroom.chat/knowledge/#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+`memory.embedder` sets the embedding model used by vector memory, semantic file-memory search, and [knowledge bases](https://docs.mindroom.chat/knowledge/#embedder-configuration).
+Vector memory supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](https://docs.mindroom.chat/knowledge/#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
+Config load rejects `vertex_ai` if the global backend or an effective agent backend is `vector`, or if effective backends include both `file` and `none`, since a team mixing those backends uses vector memory.
 Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |
@@ -124,7 +132,7 @@ Config load also rejects `dimensions` for `ollama` and `sentence_transformers`, 
 
 ```yaml
 memory:
-  backend: mem0
+  backend: vector
   embedder:
     provider: openai
     config:
@@ -155,8 +163,8 @@ memory:
 MindRoom installs the optional `sentence_transformers` extra the first time the `sentence_transformers` or `huggingface` embedder is used.
 
 Some models expect a prompt in front of each text, different for queries and documents.
-With a local `sentence_transformers` model, knowledge, file-memory and knowledge-graph searches get the model's own prompts automatically, while Mem0 embeds without them.
-For the same model behind an OpenAI-compatible server such as llama.cpp, set the prompts as prefixes; the `openai` provider applies them everywhere, Mem0 included.
+With a local `sentence_transformers` model, knowledge, file-memory and knowledge-graph searches get the model's own prompts automatically, while vector memory embeds without them.
+For the same model behind an OpenAI-compatible server such as llama.cpp, set the prompts as prefixes; the `openai` provider applies them everywhere, including vector memory.
 For EmbeddingGemma 2:
 
 ```yaml
@@ -172,7 +180,8 @@ memory:
 ```
 
 Knowledge-graph texts all get the query prefix, because Graphiti embeds names, facts and searches through the same calls.
-Changing the embedder provider, model, host, dimensions, or prefixes switches Mem0 to a separate collection, so memories stored with the previous embedder are no longer retrieved.
+Changing the embedder provider, model, host, dimensions, or prefixes switches vector memory to a separate collection.
+Earlier facts stay available if you switch back to their embedding settings; MindRoom does not re-embed them automatically.
 
 The `openai` embedder takes its API key from the first of these that is set:
 
@@ -185,20 +194,22 @@ With no key at all, keyless local OpenAI-compatible endpoints still work, while 
 
 An Ollama server that requires a key gets `OLLAMA_API_KEY`.
 For knowledge bases, the knowledge graph, and semantic file-memory search, MindRoom reads it from the process environment, then the `.env` beside `config.yaml`.
-Mem0's own Ollama clients, for its embedder and an `ollama` memory LLM, read it only from the process environment.
+Vector memory reads the key only from the MindRoom process environment, both for its Ollama embedder and for an Ollama extraction model.
 When the embedder rejects its credential, semantic memory search reports the cause in `memory` tool output and in the agent's prompt instead of returning empty results, and `/api/health` includes an `embedder` block until a request succeeds again.
 
 ### Memory LLM
 
-`memory.llm` sets the model Mem0 uses to extract memories.
+`memory.llm` sets the model vector memory uses to extract memories.
 Supported providers are `ollama`, `openai`, `openrouter`, and `anthropic`.
 When `memory.llm` is omitted, MindRoom uses `gemma4` on the Ollama server set by `OLLAMA_HOST` (default `http://localhost:11434`).
-With `provider: ollama`, `config.host` names the Ollama server only when no `OLLAMA_HOST` is configured, unlike a model's `host`; without either, extraction uses `http://localhost:11434`, and other providers ignore `host`.
+With `provider: ollama`, `config.ollama_base_url` sets the server explicitly, otherwise the saved Ollama endpoint takes precedence over `config.host`; other memory LLM providers ignore `host`.
 With `provider: openai`, use `gpt-6-luna`; other GPT-5 and GPT-6 models that support Chat Completions also work.
 With `provider: openai`, `config.openai_base_url` sets the server; without it, extraction uses [`OPENAI_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else OpenAI's API.
 With `provider: anthropic`, `config.anthropic_base_url` sets the server; without it, extraction uses [`ANTHROPIC_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else Anthropic's API.
-With `provider: anthropic`, Mem0 sends no `temperature`, `top_p`, or `top_k`, which Claude API version `2026-10-21` rejects on every model, so `config` sampling values have no effect.
-For GPT-5 and GPT-6 models, with `provider: openai` or as `openai/<model>` with `provider: openrouter`, Mem0 sends no `temperature`, `top_p`, or `max_tokens` from `config` unless `config.is_reasoning_model` is `false`; set `config.reasoning_effort`, for example `low`, to choose their reasoning effort.
+With `provider: anthropic`, memory extraction sends no `temperature`, `top_p`, or `top_k`, which Claude API version `2026-10-21` rejects on every model, so `config` sampling values have no effect.
+For the o1, o3, GPT-5 and GPT-6 model families on `openai` or `openrouter`, extraction omits sampling and the token cap unless `config.is_reasoning_model` is `false`.
+Set `config.reasoning_effort`, for example `low`, for reasoning requests.
+For a non-reasoning GPT-5 request, `config.max_tokens` sets the Chat Completions `max_completion_tokens` limit.
 
 ```yaml
 memory:
@@ -225,8 +236,12 @@ memory:
       model: openai/gpt-6-luna
 ```
 
-The LLM uses `memory.llm.config.api_key` when set and not blank, and otherwise the provider's credential (for example `openrouter`, or a dashboard credential stored as `OPENROUTER_API_KEY`).
-When `OPENROUTER_API_KEY` is set in the process environment, the `openai` and `openrouter` memory LLMs send that key to OpenRouter, overriding `memory.llm.config.api_key`.
+For explicit `provider: openrouter` with a process-exported `OPENROUTER_API_KEY`, extraction uses that key and `config.openrouter_base_url`, defaulting to `https://openrouter.ai/api/v1` when the field is omitted.
+Without that process export, it uses `config.openai_base_url` with the same default, and `config.api_key` if set, otherwise the shared OpenRouter credential.
+Keep the active endpoint field non-empty when overriding the default.
+A key loaded from the dashboard, `.env` or a secret file is not a process export.
+For `openai` and `anthropic`, extraction uses `config.api_key` when set, otherwise the configured provider's shared credential.
+If an exported OpenRouter key previously redirected an `openai` memory LLM, follow the [upgrade instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-built-in-vector-memory).
 
 ## Backend: `file`
 
@@ -244,7 +259,7 @@ memory:
     enabled: true
 ```
 
-For a single agent, the file backend writes memory only when the agent uses the [`memory` tool](#memory) or edits the files, or when [auto-flush](#file-auto-flush-worker) is enabled; it does not extract memories after every turn like `mem0`.
+For a single agent, the file backend writes memory only when the agent uses the [`memory` tool](#memory) or edits the files, or when [auto-flush](#file-auto-flush-worker) is enabled; it does not extract memories after every turn like `vector`.
 A team whose members all use `file` appends each message it answers to the team's `MEMORY.md`, even without auto-flush.
 Before each standard-mode reply, MindRoom inlines `MEMORY.md` into the prompt under a header with its path, so the agent does not need to re-read it, and adds memories that match the message (in minimal mode, agents read `MEMORY.md` and `memory/` or call the `memory` tool on demand instead).
 An ongoing conversation's inlined copy can miss lines added to `MEMORY.md` since it last loaded the file, for example from another conversation: lines added anywhere while the file fits the preload limit below, and lines added at the end of a file the limit cuts, until the model route's cache or live session expires from inactivity, or the conversation's history is compacted; edited or deleted lines apply from its next reply, new conversations load the current file (its first lines that fit, when the limit cuts it), and the agent can read the file directly.
@@ -427,7 +442,7 @@ memory(action="delete", memory_id="abc123")
 ```
 
 The tool searches scopes made visible by the selected backend, as described in [Memory Scopes](#memory-scopes).
-Mem0 memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
+Vector memory IDs and file-backed `file:<path>:<line>` IDs work with `get`, `update`, and `delete`.
 Semantic file-memory matches use read-only `semantic:<source_file>:<rank>` locators that those actions do not accept.
 After storing with a built-in backend, `memory(action="add", ...)` lists up to three similar existing memories with their IDs, so the agent can rewrite an entry the new memory corrects; file memory finds them by keyword even in `semantic` mode, because semantic matches cannot be edited.
 File-memory result metadata includes `search_mode` (`keyword` or `semantic`), showing which search produced each result.

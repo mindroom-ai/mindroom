@@ -154,10 +154,10 @@ def test_team_memory_rejects_the_members_team_validation_rejects(
     [
         ("file", "file", "file"),
         ("none", "none", "none"),
-        ("mem0", "mem0", "mem0"),
-        ("file", "none", "mem0"),
-        ("file", "mem0", "mem0"),
-        ("none", "mem0", "mem0"),
+        ("mem0", "mem0", "vector"),
+        ("file", "none", "vector"),
+        ("file", "mem0", "vector"),
+        ("none", "mem0", "vector"),
     ],
 )
 def test_caller_memory_backend_of_a_team_is_file_or_none_only_when_every_member_agrees(
@@ -166,13 +166,15 @@ def test_caller_memory_backend_of_a_team_is_file_or_none_only_when_every_member_
     calculator_backend: MemoryBackend,
     team_backend: MemoryBackend,
 ) -> None:
-    """A team uses file memory when all members do, none when all do, and Mem0 otherwise; agents use their own."""
+    """A team uses file memory when all members do, none when all do, and vector otherwise; agents use their own."""
     config.memory.backend = "mem0"
     config.agents["general"].memory_backend = general_backend
     config.agents["calculator"].memory_backend = calculator_backend
 
-    assert caller_memory_backend(config, "general") == general_backend
-    assert caller_memory_backend(config, "calculator") == calculator_backend
+    assert caller_memory_backend(config, "general") == ("vector" if general_backend == "mem0" else general_backend)
+    assert caller_memory_backend(config, "calculator") == (
+        "vector" if calculator_backend == "mem0" else calculator_backend
+    )
     assert caller_memory_backend(config, ["general", "calculator"]) == team_backend
 
 
@@ -182,7 +184,7 @@ def test_caller_memory_backend_of_an_agent_without_its_own_backend_is_the_global
     config.agents["general"].memory_backend = "none"
 
     assert caller_memory_backend(config, "calculator") == "file"
-    assert caller_memory_backend(config, ["general", "calculator"]) == "mem0"
+    assert caller_memory_backend(config, ["general", "calculator"]) == "vector"
 
 
 @pytest.mark.parametrize("other", ["file", "none", "mem0", "plugin:other"])
@@ -197,7 +199,7 @@ def test_plugin_team_is_uniform_or_refused_with_member_assignments(other: str) -
 
     config.agents["editor"].memory_backend = other
     config.assert_team_agents_supported(members)  # Ad hoc collaboration still works.
-    assignments = f"writer=plugin:notes-v2.*editor={other}"
+    assignments = f"writer=plugin:notes-v2.*editor={'vector' if other == 'mem0' else other}"
     with pytest.raises(ValueError, match=assignments):
         team_memory_backend(config, iter(members))
     with pytest.raises(ValueError, match=f"research.*{assignments}"):
@@ -214,4 +216,4 @@ def test_builtin_team_choices_are_unchanged() -> None:
         agents={name: AgentConfig(display_name=name, memory_backend=name) for name in ("file", "mem0", "none")},
     )
     for members in (("file", "none"), ("file", "mem0"), ("none", "mem0"), ("none", "mem0", "file")):
-        assert team_memory_backend(config, members) == "mem0"
+        assert team_memory_backend(config, members) == "vector"

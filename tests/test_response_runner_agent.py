@@ -20,7 +20,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
-from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
@@ -153,8 +153,7 @@ from tests.test_sandbox_proxy import (
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Sequence
-    from contextvars import Context
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -1920,18 +1919,6 @@ class TestAgentBot(AgentBotTestBase):
         tmp_path: Path,
     ) -> None:
         """Top-level response generation should preserve current-turn time as request data."""
-        scheduled_tasks: list[asyncio.Task[None]] = []
-
-        def schedule_background_task(
-            coro: Coroutine[Any, Any, None],
-            *,
-            name: str,
-            owner: object | None = None,  # noqa: ARG001
-        ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
-            scheduled_tasks.append(task)
-            return task
-
         config = self._config_for_storage(tmp_path)
         config.timezone = "America/Los_Angeles"
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
@@ -1960,7 +1947,6 @@ class TestAgentBot(AgentBotTestBase):
             patch.object(LockedTurns, "_run_cancellable_response", new=attempt_in_place()),
             patch("mindroom.response_runner.should_use_streaming", new_callable=AsyncMock, return_value=False),
             patch("mindroom.response_runner.stream_agent_response", new=streamed_answer(answer)),
-            patch("mindroom.reply_turn.locked_turn.create_background_task", side_effect=schedule_background_task),
             patch(
                 "mindroom.reply_turn.locked_turn.store_conversation_memory",
                 new_callable=AsyncMock,
@@ -1992,9 +1978,7 @@ class TestAgentBot(AgentBotTestBase):
                     ),
                 ),
             )
-
-            if scheduled_tasks:
-                await asyncio.gather(*scheduled_tasks)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2010,21 +1994,10 @@ class TestAgentBot(AgentBotTestBase):
         tmp_path: Path,
     ) -> None:
         """Memory storage should receive the raw conversation, not the model-prefixed version."""
-        scheduled_tasks: list[asyncio.Task[None]] = []
         stored_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
         async def fake_store_conversation_memory(*args: object, **kwargs: object) -> None:
             stored_calls.append((args, kwargs))
-
-        def schedule_background_task(
-            coro: Coroutine[Any, Any, None],
-            *,
-            name: str,
-            owner: object | None = None,  # noqa: ARG001
-        ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
-            scheduled_tasks.append(task)
-            return task
 
         config = self._config_for_storage(tmp_path)
         config.memory.backend = "mem0"
@@ -2064,7 +2037,6 @@ class TestAgentBot(AgentBotTestBase):
                 should_use_streaming=AsyncMock(return_value=False),
                 stream_agent_response=streamed_answer(answer),
             ),
-            patch("mindroom.reply_turn.locked_turn.create_background_task", side_effect=schedule_background_task),
             patch(
                 "mindroom.reply_turn.locked_turn.store_conversation_memory",
                 side_effect=fake_store_conversation_memory,
@@ -2095,9 +2067,7 @@ class TestAgentBot(AgentBotTestBase):
                     ),
                 ),
             )
-
-            if scheduled_tasks:
-                await asyncio.gather(*scheduled_tasks)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2556,18 +2526,7 @@ class TestAgentBot(AgentBotTestBase):
         tmp_path: Path,
     ) -> None:
         """Thinking placeholders should use the canonical thread root from the response envelope."""
-        scheduled_tasks: list[asyncio.Task[None]] = []
         sent_contents: list[dict[str, object]] = []
-
-        def schedule_background_task(
-            coro: Coroutine[Any, Any, None],
-            *,
-            name: str,
-            owner: object | None = None,  # noqa: ARG001
-        ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
-            scheduled_tasks.append(task)
-            return task
 
         async def record_send(
             _client: object,
@@ -2615,7 +2574,6 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             ),
             patch("mindroom.response_runner.should_use_streaming", new_callable=AsyncMock, return_value=False),
-            patch("mindroom.reply_turn.locked_turn.create_background_task", side_effect=schedule_background_task),
             patch(
                 "mindroom.reply_turn.locked_turn.store_conversation_memory",
                 new_callable=AsyncMock,
@@ -2636,9 +2594,7 @@ class TestAgentBot(AgentBotTestBase):
                     correlation_id="$request:localhost",
                 ),
             )
-
-            if scheduled_tasks:
-                await asyncio.gather(*scheduled_tasks)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         assert len(sent_contents) == 1
         content = sent_contents[0]
@@ -2653,21 +2609,6 @@ class TestAgentBot(AgentBotTestBase):
         tmp_path: Path,
     ) -> None:
         """Threaded agent replies should queue summary generation once the threshold is reached."""
-        scheduled_tasks: list[asyncio.Task[None]] = []
-        scheduled_names: list[str] = []
-
-        def schedule_background_task(
-            coro: Coroutine[Any, Any, None],
-            *,
-            name: str,
-            owner: object | None = None,  # noqa: ARG001
-            context: Context | None = None,
-        ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
-            scheduled_tasks.append(task)
-            scheduled_names.append(name)
-            return task
-
         config = self._config_for_storage(tmp_path)
         config.defaults.thread_summary_first_threshold = 1
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
@@ -2706,8 +2647,10 @@ class TestAgentBot(AgentBotTestBase):
                 "fetch_thread_history",
                 new=AsyncMock(return_value=thread_history_result(thread_history, is_full_history=True)),
             ) as mock_fetch_thread_history,
-            patch("mindroom.reply_turn.locked_turn.create_background_task", side_effect=schedule_background_task),
-            patch("mindroom.post_response_effects.create_background_task", side_effect=schedule_background_task),
+            patch(
+                "mindroom.post_response_effects.create_background_task",
+                wraps=create_background_task,
+            ) as schedule_summary,
             patch(
                 "mindroom.reply_turn.locked_turn.store_conversation_memory",
                 new_callable=AsyncMock,
@@ -2737,9 +2680,7 @@ class TestAgentBot(AgentBotTestBase):
                     ),
                 ),
             )
-
-            if scheduled_tasks:
-                await asyncio.gather(*scheduled_tasks)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         assert mock_fetch_thread_history.await_count >= 1
         assert all(
@@ -2761,7 +2702,9 @@ class TestAgentBot(AgentBotTestBase):
             retitle=False,
             use_global_ai_policy=None,
         )
-        assert "thread_summary_!test:localhost_$thread" in scheduled_names
+        assert "thread_summary_!test:localhost_$thread" in [
+            call.kwargs["name"] for call in schedule_summary.call_args_list
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["ordinary-queued", "ordinary", "visible-automation"])
@@ -2790,21 +2733,6 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
             return "ok"
-
-        scheduled_tasks: list[asyncio.Task[None]] = []
-        scheduled_names: list[str] = []
-
-        def schedule_background_task(
-            coro: Coroutine[Any, Any, None],
-            *,
-            name: str,
-            owner: object | None = None,  # noqa: ARG001
-            context: Context | None = None,
-        ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
-            scheduled_tasks.append(task)
-            scheduled_names.append(name)
-            return task
 
         config = self._config_for_storage(tmp_path)
         config.defaults.thread_summary_first_threshold = 1
@@ -2848,8 +2776,10 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
             ),
-            patch("mindroom.reply_turn.locked_turn.create_background_task", side_effect=schedule_background_task),
-            patch("mindroom.post_response_effects.create_background_task", side_effect=schedule_background_task),
+            patch(
+                "mindroom.post_response_effects.create_background_task",
+                wraps=create_background_task,
+            ) as schedule_summary,
             patch(
                 "mindroom.reply_turn.locked_turn.store_conversation_memory",
                 new_callable=AsyncMock,
@@ -2877,9 +2807,7 @@ class TestAgentBot(AgentBotTestBase):
                     silent_schedule=schedule,
                 ),
             )
-
-            if scheduled_tasks:
-                await asyncio.gather(*scheduled_tasks)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         mock_thread_summary.assert_awaited_once_with(
             client=bot.client,
@@ -2898,7 +2826,9 @@ class TestAgentBot(AgentBotTestBase):
         compaction_notice_kwargs = mock_send_compaction_lifecycle_start.await_args.kwargs
         assert compaction_notice_kwargs["target"].resolved_thread_id == root_event_id
         assert compaction_notice_kwargs["reply_to_event_id"] == ("$response" if mode == "ordinary" else root_event_id)
-        assert "thread_summary_!test:localhost_$root_event" in scheduled_names
+        assert "thread_summary_!test:localhost_$root_event" in [
+            call.kwargs["name"] for call in schedule_summary.call_args_list
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("delivery", ["collected", "streamed", "recovered"])

@@ -30,6 +30,7 @@ from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.pricing import PricedModel
 from mindroom.config.models import ModelPricing, ModelPricingTier
+from mindroom.history.summary_call import CompactionForkToolCallError, request_compaction_summary
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     STREAM_DEGENERATE,
@@ -39,6 +40,7 @@ from mindroom.llm.errors import (
     ModelStageError,
     ProviderError,
     ProviderUnavailable,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -90,6 +92,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import StreamEvent, ToolChoice
     from mindroom.llm.usage import ProviderCall
+    from mindroom.providers.claude_code.session import LiveSession
 
 
 pytestmark = pytest.mark.asyncio
@@ -1896,6 +1899,63 @@ async def test_claimed_session_document_retry_waits_for_its_slot(
     assert "att_bad" in retry["content"][0]["text"]
 
 
+async def test_failed_rebuild_reports_retirement_of_the_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    [old] = SESSIONS.resting.values()
+    closing, release = asyncio.Event(), asyncio.Event()
+    close = ClaudeProcess.close
+    error = InvalidRequest("The rebuilt input was rejected.", provider="claude_code")
+
+    async def hold_replacement_close(process: ClaudeProcess) -> None:
+        if process is not old.process:
+            closing.set()
+            await release.wait()
+        await close(process)
+
+    async def reject_rebuild(body: dict[str, Any]) -> None:
+        assert body["mode"] == "rebuild"
+        raise error
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_replacement_close)
+    request = replace(base, messages=[*base.messages, prior.message], on_send=reject_rebuild)
+    try:
+        with pytest.raises(InvalidRequest) as raised:
+            await complete(provider, request)
+        assert raised.value is error
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        retirement = error.session_retirement
+        assert retirement is not None
+        assert not retirement.done()
+        assert SESSIONS._slots == 1
+        assert len(cli.events("spawn")) == 2
+    finally:
+        release.set()
+    await retirement
+    assert SESSIONS._slots == 0
+
+
+async def test_a_rebuild_accepts_an_echo_with_more_than_32_mib_of_base64_media(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Read the attachments.")]})
+    # Six inline documents total 30 MiB before encoding, and 40 MiB in the echoed user message.
+    pdf = b"%PDF-1.4\n".ljust(5 * 1024 * 1024, b" ")
+    history = replace(
+        user("Please read these."),
+        files=[File(id=f"attachment-{i}", content=pdf, mime_type="application/pdf") for i in range(6)],
+    )
+    request = ModelRequest(messages=[history, Message(role="assistant", content="Ready."), user("What did you read?")])
+
+    assert (await complete(cli.provider(), request)).content == "Read the attachments."
+    [echo] = cli.events("user_echo")
+    assert echo["uuid"]
+
+
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"turns": [[{"tools": [call("toolu_a", "a")]}]]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()
@@ -1909,6 +1969,329 @@ async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_u
     assert cli.events("tool_result") == []
     # It follows the history as the user's own message, not inside a tool result.
     assert cli.events("user")[1]["content"][-1]["text"].endswith("</conversation-checkpoint>\nStop, look up c instead.")
+
+
+_FORK_USAGE = {
+    "input_tokens": 7,
+    "cache_creation_input_tokens": 21,
+    "cache_read_input_tokens": 900,
+    "output_tokens": 19,
+}
+_DIRECTIVE = "Summarize the progress so far. Do not call tools."
+
+
+@pytest.mark.parametrize("waiting", [0, 1, 2])
+async def test_a_warm_fork_sends_the_directive_before_releasing_results_and_retires_the_process(
+    tmp_path: Path,
+    waiting: int,
+) -> None:
+    waiting_calls = _TWO_CALLS[0]["tools"][:waiting]
+    initial = text_turn("Looking.", tools=waiting_calls, usage={"cache_creation_input_tokens": 900})
+    summary = text_turn("Summary with {toolu_a}{toolu_b}." if waiting else "Summary.", usage=_FORK_USAGE)
+    turns = [initial + summary] if waiting else [initial, summary]
+    cli = fake_cli(tmp_path, {"turns": turns}, {"turns": [text_turn("New process.")]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[_SYSTEM, user("Collect markers.")], tools=[LOOKUP])
+    answer = await complete(provider, base)
+    results = [result(item["id"], str(i)) for i, item in enumerate(waiting_calls)]
+    media = []
+    if waiting == 1:
+        results[0].images = [Image(content=PNG, format="png")]
+        follow_up = media_follow_up(results)
+        assert follow_up is not None
+        media.append(follow_up)
+    fork = replace(
+        base,
+        messages=[*base.messages, answer.message, *results, *media, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    turn = await complete(provider, fork)
+
+    assert turn.content == ("Summary.", "Summary with 0{toolu_b}.", "Summary with 01.")[waiting]
+    tokens = turn.usage.tokens
+    assert (tokens.input_tokens, tokens.cache_write_tokens, tokens.cache_read_tokens, tokens.output_tokens) == (
+        7,
+        21,
+        900,
+        19,
+    )
+    [spawn] = cli.events("spawn")
+    assert "--replay-user-messages" in spawn["args"]
+    initial_user, directive = cli.events("user")
+    assert directive["content"] == [{"type": "text", "text": _DIRECTIVE}]
+    assert directive["uuid"]
+    assert directive["uuid"] != initial_user["uuid"]
+    received = [json.loads(line) for line in cli.log.read_text().splitlines()]
+    assert [entry["event"] for entry in received if entry["event"] in {"user", "user_echo", "tool_result"}] == [
+        "user",
+        "user_echo",
+        "user",
+        *(["tool_result"] * waiting),
+        "user_echo",
+    ]
+    if waiting == 1:
+        [delivered] = cli.events("tool_result")
+        text, image = delivered["result"]["content"]
+        assert text == {"type": "text", "text": "0"}
+        assert image["mimeType"] == "image/png"
+        assert base64.b64decode(image["data"]) == PNG
+    assert not SESSIONS.resting
+    await _closed()
+    assert SESSIONS._slots == 0
+    ordinary = replace(base, messages=[*base.messages, answer.message, *results, user("Continue the work.")])
+    assert (await complete(provider, ordinary)).content == "New process."
+    assert len(cli.events("spawn")) == 2
+
+
+async def test_a_warm_fork_of_a_process_whose_event_loop_ended_does_not_cancel_the_caller(tmp_path: Path) -> None:
+    """A second ``asyncio.run`` still finds the first one's process, whose owner that loop cancelled as it ended."""
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {"turns": [text_turn("New process.")]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    [resting] = SESSIONS.resting.values()
+    resting.process.owner.cancel()
+    await asyncio.wait({resting.process.owner})
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    with pytest.raises(WarmCacheUnavailableError, match="no_matching_live_session"):
+        await complete(provider, fork)
+
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
+    ordinary = replace(base, messages=[*base.messages, prior.message, user("Continue the work.")])
+    assert (await complete(provider, ordinary)).content == "New process."
+
+
+@pytest.mark.parametrize("other_parked", [False, True], ids=["other-active", "other-parked"])
+@pytest.mark.parametrize("expired", [False, True], ids=["completed-fork", "expired-claim"])
+async def test_a_start_at_capacity_waits_for_another_conversations_exiting_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_parked: bool,
+    expired: bool,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 2)
+    other = fake_cli(tmp_path / "other", {"turns": [text_turn("Unrelated reply.")]})
+    await complete(other.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("Another task.")]))
+    [(other_key, other_session)] = SESSIONS.resting.items()
+    if not other_parked:
+        assert SESSIONS.claim(other_key) is other_session
+    parked = SESSIONS.resting.copy()
+    release = tmp_path / "release-exit"
+    cli = fake_cli(
+        tmp_path,
+        {"turns": [text_turn("Ready."), text_turn("Summary.")], "exit_after_file": str(release)},
+        {"turns": [text_turn("Next reply.")]},
+    )
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    starting = asyncio.Event()
+    start = SESSIONS.start
+
+    async def observe_start(**kwargs: Any) -> LiveSession:  # noqa: ANN401 - forward SDK launch options
+        starting.set()
+        return await start(**kwargs)
+
+    monkeypatch.setattr(SESSIONS, "start", observe_start)
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            if expired:
+                [candidate] = set(SESSIONS.resting.values()) - {other_session}
+                candidate.rested_at -= SESSIONS.idle_ttl_seconds + 1
+                with pytest.raises(WarmCacheUnavailableError, match="no_matching_live_session"):
+                    await complete(provider, fork)
+            else:
+                summary = await request_compaction_summary(
+                    model=provider,
+                    request=fork,
+                    timeout_seconds=2,
+                    on_usage=None,
+                )
+                assert summary == "Summary."
+            assert not cli.events("exit")
+            assert SESSIONS.resting == parked
+            assert SESSIONS.live == {other_session}
+            assert SESSIONS._slots == 2
+
+            next_request = ModelRequest(messages=[user("Start unrelated work.")])
+            reply = tasks.create_task(complete(cli.provider(), next_request))
+            await asyncio.wait_for(starting.wait(), timeout=2)
+            assert not reply.done()
+            assert len(cli.events("spawn")) == 1
+            assert SESSIONS.resting == parked
+            assert SESSIONS._slots == 2
+        finally:
+            release.touch()
+
+    assert reply.result().content == "Next reply."
+    await _closed()
+    events = [json.loads(line)["event"] for line in cli.log.read_text().splitlines()]
+    assert [event for event in events if event in {"spawn", "exit"}] == ["spawn", "exit", "spawn", "exit"]
+    assert SESSIONS.resting == parked
+    assert SESSIONS._slots == 1
+
+
+@pytest.mark.parametrize("case", ["missing", "late", "wrong_id", "undelivered", "offered_tool", "unoffered_tool"])
+async def test_a_warm_fork_rejects_unproven_output_or_tool_calls(tmp_path: Path, case: str) -> None:
+    waiting = {**call("toolu_a", "a"), "unused": case == "undelivered"}
+    another = call("toolu_b", "b") if case == "offered_tool" else {**call("toolu_b", "b"), "name": "invented"}
+    step: dict[str, Any] = {"text": "Not a summary."}
+    if case in {"offered_tool", "unoffered_tool"}:
+        step["tools"] = [another]
+    elif case != "undelivered":
+        step["user_echo"] = case
+    cli = fake_cli(tmp_path, {"turns": [[{"tools": [waiting]}, step]]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Collect a marker.")], tools=[LOOKUP])
+    prior = await complete(provider, base)
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, result("toolu_a", "LILAC-HERON"), user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    error, reason = {
+        "offered_tool": (CompactionForkToolCallError, "attempted a tool call"),
+        "unoffered_tool": (ProviderError, "called an unoffered tool"),
+        "undelivered": (ProviderUnavailable, "without the tool results"),
+    }.get(case, (ProviderUnavailable, "without reading the compaction directive"))
+    with pytest.raises(error, match=reason):
+        await request_compaction_summary(
+            model=provider,
+            request=fork,
+            timeout_seconds=10,
+            on_usage=None,
+            reject_tool_calls=True,
+        )
+    assert len(cli.events("spawn")) == 1
+    assert not SESSIONS.resting
+    await _closed()
+    assert SESSIONS._slots == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no_process", "prefix", "document", "missing_result", "wrong_result", "changed_answer", "dispatch"],
+)
+async def test_a_refused_warm_fork_does_not_start_or_consume_the_process(tmp_path: Path, case: str) -> None:
+    cli = fake_cli(tmp_path, {"turns": [[{"tools": [call("toolu_a", "a")]}, {"text": "Continuing {toolu_a}."}]]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Collect a marker.")], tools=[LOOKUP])
+    if case == "no_process":
+        cold = replace(base, overrides=RequestOverrides(warm_cache_only=True))
+        with pytest.raises(WarmCacheUnavailableError, match="no_matching_live_session"):
+            await complete(provider, cold)
+        assert not cli.events("spawn")
+        assert SESSIONS._slots == 0
+        return
+    prior = await complete(provider, base)
+    tool_result = result("toolu_a", "LILAC-HERON")
+    ordinary = replace(base, messages=[*base.messages, prior.message, tool_result])
+    messages = [*ordinary.messages, user(_DIRECTIVE)]
+    match = "no_matching_live_session"
+    if case == "prefix":
+        messages[0] = user("Edited request.")
+    elif case == "document":
+        messages[-2] = replace(tool_result, files=[File(id="mock-document", content=b"invented")])
+    elif case == "missing_result":
+        del messages[-2]
+    elif case == "wrong_result":
+        messages[-2] = replace(tool_result, tool_call_id="toolu_b")
+    elif case == "changed_answer":
+        messages[1] = replace(prior.message, content="Edited answer.")
+    else:
+        match = "dispatch refused"
+
+    async def guard(_body: object) -> None:
+        if case == "dispatch":
+            reason = "dispatch refused"
+            raise WarmCacheUnavailableError(reason)
+
+    with pytest.raises(WarmCacheUnavailableError, match=match):
+        await complete(
+            provider,
+            replace(ordinary, messages=messages, overrides=RequestOverrides(warm_cache_only=True), on_send=guard),
+        )
+    assert len(cli.events("user")) == 1
+    assert cli.events("tool_result") == []
+    assert len(SESSIONS.resting) == SESSIONS._slots == 1
+    assert (await complete(provider, ordinary)).content == "Continuing LILAC-HERON."
+    assert len(cli.events("spawn")) == 1
+
+
+@pytest.mark.parametrize("when", ["guard", "after_write", "timeout"])
+async def test_an_interrupted_fork_restores_only_an_untouched_process(tmp_path: Path, when: str) -> None:
+    next_turn = text_turn("Still here.") if when == "guard" else [{"text": "Interrupted."}, {"wait": True}]
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready."), next_turn]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    reached = asyncio.Event()
+
+    async def guard(_body: object) -> None:
+        if when == "guard":
+            reached.set()
+            await asyncio.Future()
+
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+        on_send=guard,
+    )
+
+    async def stream_fork() -> None:
+        async for event in provider.stream(fork):
+            if isinstance(event, TextDelta):
+                reached.set()
+
+    if when == "timeout":
+        with pytest.raises(TimeoutError):
+            await request_compaction_summary(model=provider, request=fork, timeout_seconds=0.5, on_usage=None)
+    else:
+        task = asyncio.create_task(stream_fork())
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    expected = int(when == "guard")
+    async with asyncio.timeout(5):
+        while SESSIONS._slots != expected:  # noqa: ASYNC110 - summary timeout detaches process cleanup
+            await asyncio.sleep(0.01)
+    assert len(SESSIONS.resting) == expected
+    assert len(cli.events("user")) == 2 - expected
+    if when == "guard":
+        ordinary = replace(base, messages=[*base.messages, prior.message, user("Still ready?")])
+        assert (await complete(provider, ordinary)).content == "Still here."
+    assert len(cli.events("spawn")) == 1
+
+
+async def test_a_late_ordinary_user_echo_does_not_break_an_idle_process(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"ordinary_echo_after_result": True, "turns": [text_turn("One."), text_turn("Two.")]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("One?")])
+    prior = await complete(provider, base)
+    # Let the initial echo reach the inbox after the ordinary result has already parked the process.
+    [session] = SESSIONS.resting.values()
+    async with asyncio.timeout(5):
+        while session.process.messages.empty():  # noqa: ASYNC110 - wait for an unread echo
+            await asyncio.sleep(0.01)
+    turn = await complete(provider, replace(base, messages=[*base.messages, prior.message, user("Two?")]))
+    assert turn.content == "Two."
+    assert len(cli.events("spawn")) == 1
 
 
 async def test_a_conversation_that_starts_over_gives_the_slot_of_its_idle_process_to_the_new_one(

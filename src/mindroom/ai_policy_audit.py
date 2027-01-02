@@ -19,7 +19,7 @@ from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.personal_agents import AI_ZONE, apply_user_overrides
-from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
+from mindroom.config.resolution import memory_backend, memory_search, team_uses_vector
 from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.history.policy import static_compaction_fallbacks
 from mindroom.matrix_identifiers import authored_rooms_match
@@ -436,7 +436,7 @@ def _embedder_target(config: Config) -> _Target:
     return _Target(embed.config.model, embed.provider, embed.tags, embed.config.host)
 
 
-def _mem0_llm_target(config: Config) -> _Target:
+def _memory_llm_target(config: Config) -> _Target:
     if (llm := config.memory.llm) is None:
         return _Target("ollama/default", "ollama", [], None)
     host = llm.config.get(f"{llm.provider}_base_url")
@@ -451,32 +451,34 @@ def _mem0_llm_target(config: Config) -> _Target:
     )
 
 
-def _scoped_mem0_sites(config: Config, embedder: _Target, mem0_llm: _Target) -> Iterator[_Site]:
+def _scoped_vector_sites(config: Config, embedder: _Target, memory_llm: _Target) -> Iterator[_Site]:
     for name in config.agents:
-        if memory_backend(config, name) == "mem0" and _has_zone(config, name):
+        if memory_backend(config, name) == "vector" and _has_zone(config, name):
             site = _agent_site(name)
             yield _Site(f"{site}.memory.embedder", "embedding", embedder, owner=name)
-            yield _Site(f"{site}.memory.llm", "memory", mem0_llm, owner=name)
+            yield _Site(f"{site}.memory.llm", "memory", memory_llm, owner=name)
     for name in config.teams:
-        if team_uses_mem0(config, name) and _has_zone(config, name):
+        if team_uses_vector(config, name) and _has_zone(config, name):
             yield _Site(f"teams.{name}.memory.embedder", "embedding", embedder, owner=name)
-            yield _Site(f"teams.{name}.memory.llm", "memory", mem0_llm, owner=name)
+            yield _Site(f"teams.{name}.memory.llm", "memory", memory_llm, owner=name)
 
 
 def _memory_sites(config: Config) -> Iterator[_Site]:
     memory = config.memory
     embedder = _embedder_target(config)
-    mem0_llm = _mem0_llm_target(config)
+    memory_llm = _memory_llm_target(config)
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-    uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
+    uses_vector = "vector" in (backends or {memory.backend}) or any(
+        team_uses_vector(config, name) for name in config.teams
+    )
     graph = bool(config.knowledge_graph_agents())
     if config.recall.enabled or semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
-    if uses_mem0:
-        yield _Site("memory.llm", "memory", mem0_llm)
-    yield from _scoped_mem0_sites(config, embedder, mem0_llm)
+    if uses_vector:
+        yield _Site("memory.llm", "memory", memory_llm)
+    yield from _scoped_vector_sites(config, embedder, memory_llm)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":

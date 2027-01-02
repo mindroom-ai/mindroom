@@ -6,4 +6,5 @@ assets/logo/*.svgz binary linguist-generated=true
 frontend/public/logo.svg linguist-generated=true
 macos/MindRoom/Sources/MindRoom/Resources/logo.svg linguist-generated=true
 docs/assets/logo.svg linguist-generated=true
+src/mindroom/memory/_mem0_2_2_1_extraction.txt text eol=lf -whitespace
 saas-platform/platform-frontend/public/res/branding/mindroom.svg linguist-generated=true

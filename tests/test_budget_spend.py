@@ -8,11 +8,10 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
-from anthropic.types import Usage
 
 from mindroom.budgets.pricing import PricedModel, cost_usd, model_prices
 from mindroom.budgets.spend import SpendSnapshot, _UnpricedModelUsage, collect_monthly_spend, month_bounds
@@ -20,14 +19,15 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
-from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
+from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix_rtc.call_tools import record_call_token_usage
 from mindroom.matrix_rtc.voice_agent import RealtimeCallUsage, _RealtimeResponseUsage
-from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
+from mindroom.memory.functions import add_agent_memory
 from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -48,6 +48,8 @@ from mindroom.usage.stats_storage import (
     retained_evidence,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
+from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.memory_test_support import offline_vector_memory
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs, persist_session
 from tests.support.usage import usage_paths
@@ -592,10 +594,7 @@ def test_monthly_spend_uses_supplied_rates_at_retained_request_boundaries(
 
 
 @pytest.mark.asyncio
-async def test_anthropic_memory_extraction_charges_and_exports_one_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_anthropic_memory_extraction_charges_and_exports_one_request(tmp_path: Path) -> None:
     config = _config()
     paths = usage_paths(tmp_path)
     model = "claude-sonnet-5-6"
@@ -608,23 +607,29 @@ async def test_anthropic_memory_extraction_charges_and_exports_one_request(
             tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)],
         ),
     )
-    reply = SimpleNamespace(usage=Usage(input_tokens=120_000, output_tokens=0))
-    llm = SimpleNamespace(
-        config=SimpleNamespace(model=model),
-        client=SimpleNamespace(messages=SimpleNamespace(create=lambda: reply)),
-    )
-    monkeypatch.setattr("mindroom.memory._mem0_usage.time", NOW.timestamp)
-    install_mem0_usage_capture(llm, "anthropic")
-    with counted_mem0_usage() as calls:
-        llm.client.messages.create()
-    extraction = mem0_usage(calls)
-    assert extraction is not None
+    steps = answer('{"memory":[{"text":"Settled memory"}]}', usage(120_000, 0))
+    final = steps[-1]
+    assert isinstance(final, TurnCompleted)
+    final.message.created_at = NOW.timestamp()
+    runner = ScriptedModel([steps], identity=ModelIdentity(id=model, provider="Anthropic"))
+
     owner = HelperUsageOwner(
         storage_factory=lambda: create_session_storage("code", config, paths, None),
         session_id="session",
         initial_session=ConversationSession(kind="agent", session_id="session", owner_id="code"),
     )
-    await record_helper_usage(extraction, owner=owner, kind="memory_extraction", requester_id=ALICE)
+    caller = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="code",
+        requester_id=ALICE,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id="session",
+    )
+    with helper_usage_owner_context(owner):
+        async with offline_vector_memory(runner):
+            await add_agent_memory("Settled memory", "code", config, paths, execution_identity=caller)
 
     assert collect_monthly_spend(config, paths, NOW, model_prices(config)).spend_usd == {ALICE: pytest.approx(0.60)}
     report = collect_admin_usage(config=config, runtime_paths=paths, include_requests=True)

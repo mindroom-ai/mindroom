@@ -6,9 +6,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from mindroom.memory.config import create_memory_instance
-
-from ._mem0_backend import Mem0MemoryBackend
+from ._vector_backend import VectorMemoryBackend
 from .contracts import MemoryBackendUnavailableError
 from .file_backend import FileMemoryBackend
 
@@ -19,7 +17,10 @@ if TYPE_CHECKING:
 
     from .contracts import MemoryProvider
 
-__all__ = ["PromptMemoryOverlap", "memory_provider_behavior", "resolve_memory_backend"]
+__all__ = ["PromptMemoryOverlap", "ResolvedMemoryProvider", "memory_provider_behavior", "resolve_memory_backend"]
+
+# Native extraction may produce no durable fact; plugins keep their existing non-optional write result.
+type ResolvedMemoryProvider = MemoryProvider | VectorMemoryBackend
 
 
 class PromptMemoryOverlap(Enum):
@@ -48,25 +49,22 @@ class _ProviderBehavior:
     defers_solo_completed_conversation: bool = False
     uses_host_similar_lookup: bool = False
     uses_core_embedder_degradation: bool = False
-    enforces_mem0_extraction_policy: bool = False
-    enforces_mem0_add_policy: bool = False
+    enforces_vector_policy: bool = False
 
 
 _DEFAULT_BEHAVIOR = _ProviderBehavior()
 _BUILTIN_BEHAVIOR = {
-    "none": _DEFAULT_BEHAVIOR,
     "file": _ProviderBehavior(
         prompt_overlap=PromptMemoryOverlap.WHEN_WORKSPACE_READY,
         defers_solo_completed_conversation=True,
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
     ),
-    "mem0": _ProviderBehavior(
+    "vector": _ProviderBehavior(
         prompt_overlap=PromptMemoryOverlap.PARALLEL,
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
-        enforces_mem0_extraction_policy=True,
-        enforces_mem0_add_policy=True,
+        enforces_vector_policy=True,
     ),
 }
 
@@ -81,14 +79,14 @@ def resolve_memory_backend(
     runtime_paths: RuntimePaths,
     *,
     plugins: ConfigPlugins | None = None,
-) -> MemoryProvider | None:
+) -> ResolvedMemoryProvider | None:
     """Resolve the backend of an agent, or of the team its members form; None disables memory."""
     if backend == "none":
         return None
     if backend == "file":
         return FileMemoryBackend()
-    if backend == "mem0":
-        return Mem0MemoryBackend(create_memory=create_memory_instance)
+    if backend == "vector":
+        return VectorMemoryBackend()
     if backend.startswith("plugin:"):
         if plugins is None or plugins.runtime_paths != runtime_paths or (owner := plugins.generation.memory) is None:
             raise MemoryBackendUnavailableError

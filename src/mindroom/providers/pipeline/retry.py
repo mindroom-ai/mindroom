@@ -63,12 +63,19 @@ class _RetryBudget:
     stalls: int = 0
 
 
-def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudget, model_id: str) -> Retry | None:
+def _reissue(
+    error: ProviderError,
+    *,
+    request: ModelRequest,
+    budget: _RetryBudget,
+    model_id: str,
+    wire_retries: int | None,
+) -> Retry | None:
     """Return how to reissue ``request`` after ``error``, or None when the error must propagate."""
     if not error.retryable:
         return None
     if error.code in {STREAM_STALLED, STREAM_DEGENERATE}:
-        if budget.stalls >= _MAX_STALL_RETRIES:
+        if wire_retries is not None or budget.stalls >= _MAX_STALL_RETRIES:
             return None
         budget.stalls += 1
         _log_retry(
@@ -80,7 +87,8 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
             delay_seconds=0.0,
         )
         return Retry(request)
-    if budget.transient >= _MAX_TRANSIENT_RETRIES:
+    limit = _MAX_TRANSIENT_RETRIES if wire_retries is None else wire_retries
+    if budget.transient >= limit:
         return None
     hint = error.retry_after_seconds
     delay = (
@@ -92,8 +100,9 @@ def _reissue(error: ProviderError, *, request: ModelRequest, budget: _RetryBudge
         model_id=model_id,
         reason="transient_error",
         attempt=budget.transient,
-        max_retries=_MAX_TRANSIENT_RETRIES,
+        max_retries=limit,
         delay_seconds=delay,
+        include_error_detail=wire_retries is None,
     )
     return Retry(request, delay)
 
@@ -106,6 +115,7 @@ def _log_retry(
     attempt: int,
     max_retries: int,
     delay_seconds: float,
+    include_error_detail: bool = True,
 ) -> None:
     """Log one reissued request as the documented operator event, the same fields for either reason."""
     logger.warning(
@@ -114,7 +124,7 @@ def _log_retry(
         reason=reason,
         error_type=type(error).__name__,
         status_code=error.status_code,
-        error=redact_sensitive_text(str(error), max_length=500),
+        error=redact_sensitive_text(str(error), max_length=500) if include_error_detail else None,
         attempt=attempt,
         max_retries=max_retries,
         delay_seconds=delay_seconds,
@@ -142,6 +152,8 @@ async def _fail_empty_incomplete(inner: ModelProvider, request: ModelRequest) ->
 def retrying_stream(
     inner: ModelProvider,
     request: ModelRequest,
+    *,
+    wire_retries: int | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it after a retryable failure that came before the attempt committed.
 
@@ -151,19 +163,20 @@ def retrying_stream(
     the transient retries the request has left. So a rate limit that used them all up gets the one resend, and a
     rejection on the first attempt leaves its resend every retry. The budget goes with the failure, so a stage that
     rewrites a request already sent without that state, such as the media fallback, reissues it with what is left.
+    ``wire_retries`` caps transient resends for a helper, without chat recovery or logging upstream error text.
     """
     if request.overrides.transient_retries != "pipeline":
         return inner.stream(request)
     identity, recover = inner.identity, inner.capabilities.sticky_replay_recovery
     budget = request.retry_budget if isinstance(request.retry_budget, _RetryBudget) else _RetryBudget()
-    transient = partial(_reissue, request=request, budget=budget, model_id=identity.id)
+    transient = partial(_reissue, request=request, budget=budget, model_id=identity.id, wire_retries=wire_retries)
 
     async def reissue(error: ProviderError) -> Retry | None:
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
             return None
         error.retry_budget = budget
         retry = transient(error)
-        if retry is not None or error.replay_stripped or recover is None:
+        if retry is not None or wire_retries is not None or error.replay_stripped or recover is None:
             return retry
         if (recovered := await asyncio.to_thread(recover, request, error)) is None:
             return None
@@ -177,4 +190,6 @@ def retrying_stream(
         )
         return Retry(recovered)
 
-    return attempts(WrappedProvider(inner, _fail_empty_incomplete), request, reissue)
+    if wire_retries is None:
+        inner = WrappedProvider(inner, _fail_empty_incomplete)
+    return attempts(inner, request, reissue)

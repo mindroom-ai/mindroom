@@ -141,9 +141,17 @@ async def complete_prompt_with_failed_usage[T: BaseModel](
     tool_choice: ToolChoice | None = None,
     run_id: str | None = None,
     on_failed_usage: Callable[[HelperUsage], None] | None = None,
+    repair_json: bool = True,
+    system_prompt: str | None = None,
 ) -> HelperResult[T]:
-    """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure."""
-    system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
+    """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure.
+
+    Disable ``repair_json`` to validate one JSON answer, optionally fenced, without repairing or merging objects.
+    Supply ``system_prompt`` to replace the composed system message verbatim, without appending JSON instructions.
+    """
+    system = system_prompt
+    if system is None:
+        system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
     usage_id = run_id or str(uuid4())
     provider_calls: list[ProviderCall] = []
@@ -172,8 +180,10 @@ async def complete_prompt_with_failed_usage[T: BaseModel](
     metrics = RunMetrics(duration=perf_counter() - started)
     answered = count_turn_usage(metrics, turn, provider.identity)
     text = turn.content if schema is None else structured_answer_text(turn, capabilities)
-    lenient = capabilities.structured_output == "json_mode"
-    parsed = None if schema is None else parse_structured(text, schema, lenient=lenient)
+    lenient = repair_json and capabilities.structured_output == "json_mode"
+    parsed = (
+        None if schema is None else parse_structured(text, schema, lenient=lenient, allow_fenced_json=not repair_json)
+    )
     if schema is not None and parsed is None:
         logger.warning("helper_structured_output_unparsed", schema=schema.__name__)
     requests = ()

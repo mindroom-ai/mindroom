@@ -22,7 +22,7 @@ from mindroom.embeddings.errors import (
 )
 from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.ollama_embedder import OllamaEmbedder
-from mindroom.knowledge.index_retry import EmbeddingRetryPolicy, run_with_embedding_retry
+from mindroom.embeddings.retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -63,9 +63,10 @@ def test_ollama_embedder_returns_vectors_of_the_models_own_width() -> None:
     embedder = _embedder([[vector]], requests)
 
     assert embedder.embed(["first", "second"], purpose="document") == [vector, vector]
+    assert asyncio.run(embedder.aembed(["third", "fourth"], purpose="document")) == [vector, vector]
     assert asyncio.run(embedder.aembed(["query"], purpose="query")) == [vector]
-    # One text per request, queries and documents alike.
-    assert [request["input"] for request in requests] == ["first", "second", "query"]
+    # One text per request for the default (non-memory) embedder, queries and documents alike.
+    assert [request["input"] for request in requests] == ["first", "second", "third", "fourth", "query"]
     assert all("dimensions" not in request for request in requests)
 
 
@@ -75,6 +76,30 @@ def test_ollama_embedder_rejects_an_empty_reply() -> None:
 
     with pytest.raises(EmbedderRequestError, match=EMBEDDER_EMPTY_VECTOR_DETAIL):
         embedder.embed(["text"], purpose="document")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vectors", "detail", "kind"),
+    [
+        ([[0.5]], "embedder returned 1 embeddings for 2 inputs", "cardinality"),
+        ([[0.5], [0.75], [1.0]], "embedder returned 3 embeddings for 2 inputs", "cardinality"),
+        ([[0.5], []], EMBEDDER_EMPTY_VECTOR_DETAIL, "other"),
+    ],
+    ids=["missing", "extra", "empty"],
+)
+async def test_ollama_batched_embeddings_reject_invalid_vectors(
+    vectors: list[list[float]],
+    detail: str,
+    kind: str,
+) -> None:
+    """Never return a partial or misaligned list of document vectors."""
+    embedder = _embedder([vectors], [])
+    embedder.sends_batches = True
+
+    with pytest.raises(EmbedderRequestError, match=detail) as excinfo:
+        await embedder.aembed(["first", "second"], purpose="document")
+    assert excinfo.value.kind == kind
 
 
 @pytest.mark.parametrize(

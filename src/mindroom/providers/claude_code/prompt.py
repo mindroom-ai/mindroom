@@ -91,17 +91,17 @@ def plan_continuation(
     answer: Answer,
     tail: Sequence[Message],
     provider: str,
+    *,
+    fork: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]] | None:
     """Render the waiting MCP results or new user blocks, or None if the process must be rebuilt."""
-    plan = session_prompt.plan_continuation(answer, tail)
+    plan = session_prompt.plan_continuation(answer, tail, allow_users_after_results=fork)
     if plan is None:
         return None
-    if plan.results:
-        results = {call_id: _mcp_result(message, provider) for call_id, message in plan.results.items()}
-        if plan.media is not None:
-            results[answer.call_ids[0]]["content"] += _mcp_images(plan.media, provider)
-        return results, []
+    results = {call_id: _mcp_result(message, provider) for call_id, message in plan.results.items()}
+    if plan.media is not None:
+        results[answer.call_ids[0]]["content"] += _mcp_images(plan.media, provider)
     rejected: set[str] = set()
     blocks = _blocks(session_prompt.user_parts(plan.users), provider, rejected)
     _reject_documents(rejected, provider)
-    return ({}, _merged(blocks)) if blocks else None
+    return (results, _merged(blocks)) if blocks or (results and not fork) else None

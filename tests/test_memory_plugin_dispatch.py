@@ -427,9 +427,9 @@ async def test_deferred_save_freezes_at_completion_not_preparation_or_execution(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["file", "mem0"])
+@pytest.mark.parametrize("backend", ["file", "vector"])
 async def test_completed_turn_routes_builtin_writes_by_scope_and_live_policy(tmp_path: Path, backend: str) -> None:
-    """File writes only shared team memory here and a queued Mem0 write still needs live extraction permission."""
+    """File writes only shared team memory here and a queued vector write still needs live extraction permission."""
     async with memory_turn(tmp_path) as turn:
         turn.config.memory.backend = backend
         locked = LockedTurns(MagicMock(runtime_paths=turn.runtime_paths))
@@ -449,7 +449,7 @@ async def test_completed_turn_routes_builtin_writes_by_scope_and_live_policy(tmp
             live.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
             locked.deps.runtime.config = live
             with (
-                patch("mindroom.memory._backend.create_memory_instance") as create,
+                patch("mindroom.memory._vector_backend.open_memory_embedder") as create,
                 patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule,
             ):
                 solo()

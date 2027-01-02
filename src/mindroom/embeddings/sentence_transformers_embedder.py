@@ -25,7 +25,11 @@ __all__ = ["create_sentence_transformers_embedder"]
 
 
 class _SentenceTransformerModel(Protocol):
-    """The two encode calls MindRoom makes on a loaded ``SentenceTransformer``."""
+    """The encode calls MindRoom makes on a loaded ``SentenceTransformer``."""
+
+    def encode(self, text: str) -> np.ndarray:
+        """Embed a vector-memory input with the historical unprompted encoding and NumPy default."""
+        ...
 
     def encode_query(self, text: str, *, normalize_embeddings: bool) -> np.ndarray:
         """Embed a search query with the model's query prompt."""
@@ -63,6 +67,7 @@ class _SentenceTransformersEmbedder:
     """Embed one text per call with the model's own query or document prompt, one call at a time per process."""
 
     client: _SentenceTransformerModel = field(repr=False)
+    unprompted: bool = False
 
     @property
     def sends_batches(self) -> bool:
@@ -71,12 +76,15 @@ class _SentenceTransformersEmbedder:
 
     def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text; raise a classified error when the model fails."""
-        encode = self.client.encode_query if purpose == "query" else self.client.encode_document
         vectors: list[list[float]] = []
         for text in texts:
             with _LOCAL_EMBEDDING_LOCK:
                 try:
-                    embedding = encode(text, normalize_embeddings=False)
+                    if self.unprompted:
+                        embedding = self.client.encode(text)
+                    else:
+                        encode = self.client.encode_query if purpose == "query" else self.client.encode_document
+                        embedding = encode(text, normalize_embeddings=False)
                 except Exception as exc:
                     # The model runs in this process, with no provider transport to fail, so its failures are final.
                     raise embedder_request_error(exc, None) from exc
@@ -98,6 +106,8 @@ class _SentenceTransformersEmbedder:
 def create_sentence_transformers_embedder(
     runtime_paths: RuntimePaths,
     model: str,
+    *,
+    unprompted: bool = False,
 ) -> _SentenceTransformersEmbedder:
     """Create a local sentence-transformers embedder after ensuring its optional extra exists."""
     ensure_sentence_transformers_dependencies(runtime_paths)
@@ -105,4 +115,4 @@ def create_sentence_transformers_embedder(
     with optional_dependency_environment(), _LOCAL_EMBEDDING_LOCK:
         if _SENTENCE_TRANSFORMER_CLIENT is None or _SENTENCE_TRANSFORMER_CLIENT[0] != model:
             _SENTENCE_TRANSFORMER_CLIENT = (model, _load_sentence_transformer(model))
-        return _SentenceTransformersEmbedder(client=_SENTENCE_TRANSFORMER_CLIENT[1])
+        return _SentenceTransformersEmbedder(client=_SENTENCE_TRANSFORMER_CLIENT[1], unprompted=unprompted)

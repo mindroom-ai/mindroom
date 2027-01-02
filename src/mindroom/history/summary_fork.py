@@ -138,6 +138,8 @@ def prepare_fork_request(
 
     base = fork.request
     caps = fork.sizer.model.capabilities
+    assert caps.prompt_cache is not None  # _static_skip_reason checks this.
+    warm_only = fork_only or caps.prompt_cache.live_session_only
     native = base.native_compaction
     if native is not None and caps.native_compaction_trigger_optional:
         native = replace(native, threshold=None)
@@ -154,7 +156,7 @@ def prepare_fork_request(
             native_compaction=native,
             overrides=replace(base.overrides, prompt_cache_ttl="5m"),
         ),
-        warm_only=fork_only,
+        warm_only=warm_only,
     )
 
     size = fork.sizer.size(fork_request, now=clock() if now is None else now)
@@ -170,7 +172,7 @@ def prepare_fork_request(
         and size.tokens + 4_096 >= native.threshold
     ):
         return None, "near_native_trigger"
-    return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
+    return pin_warm_dispatch(fork, fork_request, clock) if warm_only else (fork_request, None)
 
 
 def compaction_fork_request(base: ModelRequest, *, warm_only: bool, on_demand: bool = False) -> ModelRequest:

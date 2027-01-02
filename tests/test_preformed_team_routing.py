@@ -55,7 +55,6 @@ from tests.support.turn_mocks import make_visible_message, patch_response_runner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable
-    from contextvars import Context
     from pathlib import Path
 
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
@@ -249,21 +248,9 @@ async def _team_memory_saves(
     install_runtime_journal_support(bot)
 
     store_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    scheduled_tasks: list[asyncio.Task[Any]] = []
 
     async def fake_store_conversation_memory(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         store_calls.append((args, kwargs))
-
-    def schedule_background_task(
-        coro: object,
-        name: str | None = None,
-        owner: object | None = None,  # noqa: ARG001
-        context: Context | None = None,
-    ) -> asyncio.Task[Any]:
-        assert asyncio.iscoroutine(coro)
-        task = asyncio.create_task(coro, name=name, context=context)
-        scheduled_tasks.append(task)
-        return task
 
     async def team_response_stream(
         _spec: TeamTurnSpec,
@@ -301,7 +288,6 @@ async def _team_memory_saves(
         typing_indicator=_noop_typing_indicator,
         team_response_stream=team_response_stream,
         store_conversation_memory=fake_store_conversation_memory,
-        create_background_task=schedule_background_task,
     ):
         bot.client.room_send.side_effect = [
             nio.RoomSendResponse.from_dict({"event_id": "$placeholder"}, "!room:localhost"),
@@ -316,8 +302,7 @@ async def _team_memory_saves(
                 team_mode="coordinate",
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+        assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=bot._response_runner.deps.runtime)
     return store_calls
 
 

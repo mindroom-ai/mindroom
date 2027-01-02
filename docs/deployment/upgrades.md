@@ -246,19 +246,41 @@ In runtime chart values, enable the [egress broker](https://github.com/mindroom-
 A `helm upgrade` of a release that ran the chart-managed Agent Vault server deletes that server, its Jobs, and its data claim, so first back up the volume and its bootstrap Secret if you still need the stored secrets.
 Helm leaves behind the CA ConfigMap (`workers.kubernetes.agentVault.workerCaConfigMapName`) and the admin token Secret (default `agent-vault-access-admin`) that the bootstrap Job created, so delete them yourself, and remove the archived `agent-vault-bridge` plugin from `plugins:` if you use it.
 
+## Upgrading to built-in vector memory
+
+MindRoom replaces the embedded Mem0 backend with `vector`, and treats existing `mem0` selectors as aliases.
+On startup, after the older team-memory merge, it imports compatible facts with their original IDs and vectors, without paid re-embedding or extraction.
+Back up the storage volume before the first upgraded start, and install `mindroom[chromadb]` if automatic dependency installation is disabled and the volume holds legacy memory.
+Missing Chroma, unsafe or unreadable sources, and malformed records in an owned scope can block startup even for retired agents, inactive embedding collections and verified private stores.
+Fix the reported prerequisite or restore a known-good pre-upgrade backup and restart; MindRoom does not serve a partial import.
+Foreign rows and unsupported member copies are not imported and do not by themselves block startup.
+The retained Chroma files are not updated, so an older release cannot see native additions, edits, or deletions.
+To roll back a cutover, stop MindRoom and restore the full pre-upgrade backup; deleting migration receipts does not recover native changes.
+The standalone `mem0` toolkit is unchanged.
+
+Built-in vector memory does not support legacy Mem0-only embedding providers such as `gemini`; the configuration still loads, but semantic recall is unavailable with that setting.
+If you used one, back up the storage volume and finish any pending team-memory merge on the old release with the original embedding settings before upgrading or changing the embedder.
+Choose a supported `memory.embedder.provider` to restore recall; changing the embedder selects a different collection and does not automatically re-embed or move the old facts.
+
+If you used `memory.llm.provider: openai` with an exported OpenRouter credential, the embedded backend sent extraction to OpenRouter even when an OpenAI credential was also configured.
+Vector memory refuses extraction with that combination rather than silently sending memory to OpenAI, and `mindroom doctor` reports it without probing the memory LLM if AI policy permits the `memory.llm` check.
+To keep OpenRouter, review the model, endpoint and API key, and replace any fallback list the exported credential activated in `memory.llm.config.models` with a single `memory.llm.config.model` before explicitly setting `memory.llm.provider: openrouter`.
+To use OpenAI instead, stop exporting the OpenRouter credential, review the OpenAI endpoint and API key, and choose an OpenAI-compatible `memory.llm.config.model`.
+Rerun `mindroom doctor` after changing the configuration.
+
 ## Upgrading to shared team memory
 
 Earlier releases kept a copy of each team's memory in every member's storage directory; the first start after this upgrade merges those copies into team memory under `team_memory/` before any agent comes online, and removes each copy it merged from its member; the exceptions below stay where they are.
 Each member had extracted every team turn on its own, so each turn keeps the member's extraction that holds the most facts, as a team turn now writes one; a turn only one member stored stays, and file team memory keeps every `MEMORY.md` entry once.
 Mem0 copies merge from the agents the config lists with Mem0 memory, the only stores they were read from; to keep the team memories of an agent you switched to `file` or `none` for now, switch it back to `mem0` before upgrading.
 A member's team file copy holding anything MindRoom did not write, such as a hand-written line or another file, stays where it is, no longer read, and startup logs a warning starting with `Left` with its path; to keep a note from it, add it to the team's `MEMORY.md` as a `- [id=<unique id>] <note>` line, since team memory finds only such entries.
-A member's Mem0 store holding a link or special file, or one Chroma cannot read, is not merged either, and its warning also starts with `Left`; its team memories stay there, no longer read.
+A member's Mem0 store holding a link or special file, or one Chroma cannot read, is not merged; a `Left` warning identifies the source, which can still block the native import.
 Only Mem0 team memories of the configured embedder merge; those an earlier embedder wrote, which the runtime no longer read, stay with a `Left` warning, as does a memory whose embedding size the configured embedder never gives.
 A storage error while writing team memory stops startup before any member's Mem0 copy is removed, and the next start merges the rest.
-The first start installs Chroma for this when any agent the config lists has a Mem0 store; with `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` and no `chromadb` extra, the Mem0 copies stay until the first start with Chroma.
-With any embedder other than OpenAI's own API, such as a local or Ollama embedder or an OpenAI-compatible server set as `host` or through `OPENAI_BASE_URL`, the first start asks the embedder once for the size of its embeddings, and the Mem0 copies wait for a start whose embedder answers; after fixing the embedder, restart MindRoom to merge them.
-An older release does not read `team_memory/`; after going back and upgrading again, delete `tracking/team_memory_merged.json` before the start so the copies that release wrote merge too.
-That start also checks again every copy a `Left` warning named, so first remove any of them whose memories you do not want back.
+If the [native import](#upgrading-to-built-in-vector-memory) needs a pending team merge, first run a configured MindRoom startup with the original members and embedder, not standalone headless mode.
+Startup waits for unresolved merge prerequisites, such as missing Chroma or a configured embedder that cannot supply a needed embedding size.
+Fix the reported prerequisite and restart; unsupported copies left behind by a completed merge are not retried as native facts.
+Releases from before the shared-team upgrade do not read `team_memory/`; use the pre-upgrade backup to roll back rather than deleting migration receipts.
 
 ## Upgrading to progress kept in conversation order
 
@@ -483,7 +505,9 @@ Smaller changes that need operator action:
   The proxy must allow `CONNECT` to ports 80 and 443, and for the primary also to IP addresses; the chart-managed approved egress proxy needs the [minimum proxy image version](approved-egress.md#enable-with-the-runtime-chart).
   In a sandbox runner, set every proxy variable, or only `all_proxy`, to the same HTTP(S) proxy, or the browser does not start.
   See [Egress Proxy for Browsers](../tools/web-scraping-and-browser.md#egress-proxy-for-browsers) for the full rules.
-- **Mem0 history file**: Mem0 memory keeps its history in `mem0/` in each agent's state root, and stored memories carry over; MindRoom does not read the `history.db` in Mem0's own directory (`~/.mem0/`, or `MEM0_DIR` when set), which can hold the text of deleted memories, so delete that file unless an agent uses the [`mem0` tool](../tools/memory-and-storage.md#mem0) without an API key, which keeps its history there.
+- **Legacy Mem0 history**: Built-in vector memory stores facts in `vector_memory/`; it does not read the retained per-agent `mem0/` history.
+  MindRoom does not read `history.db` from Mem0's own directory (`~/.mem0/`, or `MEM0_DIR` when set) either, unless an agent uses the optional [`mem0` tool](../tools/memory-and-storage.md#mem0) without an API key.
+  That history can hold deleted memories.
   `mem0` is now a reserved name, so an agent whose `private.root` starts with `mem0` fails config load until you rename it.
 - **Boolean tool settings**: stored tool config values for boolean fields, including credential seeds read from environment variables or files, must be JSON booleans, JSON `null`, or exactly `true` or `false`; any other value makes the tool fail to load with an error naming the field.
 - **Retired Agno settings and unsupported model keys**: when you upgrade, delete `learning` and `learning_mode`, `compress_tool_results`, and the `website` tool's `knowledge` option from `config.yaml`, since each fails config load.

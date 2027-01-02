@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import mindroom.embeddings.sentence_transformers_embedder as local_embedder
+from mindroom.config.main import Config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
@@ -23,6 +24,7 @@ from mindroom.embeddings.signatures import (
     effective_knowledge_embedder_signature,
     effective_mem0_embedder_signature,
 )
+from mindroom.memory.config import open_memory_embedder
 from mindroom.model_defaults import _OPENAI_EMBEDDING_LARGE, SENTENCE_TRANSFORMERS_DEFAULT
 
 TEST_RUNTIME_PATHS = resolve_primary_runtime_paths(config_path=Path("config.yaml"))
@@ -133,6 +135,28 @@ def test_sentence_transformers_embedder_reuses_one_model_client_across_concurren
     assert model_constructions == 1
     assert len({id(embedder) for embedder in embedders}) == 8
     assert len({id(embedder.client) for embedder in embedders}) == 1
+
+
+@pytest.mark.parametrize("provider", ["sentence_transformers", "huggingface"])
+@pytest.mark.asyncio
+async def test_vector_memory_uses_the_released_unprompted_encoding(
+    provider: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both local selectors use unprompted, unnormalized vectors compatible with imported facts."""
+    calls: list[str] = []
+
+    class ModelClient:
+        def encode(self, text: str) -> np.ndarray:
+            calls.append(text)
+            return np.array([2.0, -0.25])
+
+    monkeypatch.setattr(local_embedder, "_load_sentence_transformer", lambda _model: ModelClient())
+    config = Config(memory={"embedder": {"provider": provider, "config": {"model": "example/model"}}})
+    async with open_memory_embedder(config, TEST_RUNTIME_PATHS) as embedder:
+        assert await embedder.aembed(["query"], purpose="query") == [[2.0, -0.25]]
+        assert await embedder.aembed(["fact"], purpose="document") == [[2.0, -0.25]]
+    assert calls == ["query", "fact"]
 
 
 def test_sentence_transformers_embedder_releases_retired_cached_model(
