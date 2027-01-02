@@ -21,6 +21,7 @@ from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeCaptureConfig,
+    NativeControllerEntry,
     NativeDesktopConfig,
     native_config_path,
     save_native_config,
@@ -66,9 +67,13 @@ def _save_pairing_setup(tmp_path: Path, *, cloudflare_access: bool = False) -> N
         NativeDesktopConfig(
             revision=0,
             enabled=True,
-            controller=PinnedMatrixDevice("@controller:example.org", "CONTROLLER", "key"),
-            allowed_requester_ids=("@me:example.org",),
-            allowed_agent_names=("assistant",),
+            controllers=(
+                NativeControllerEntry(
+                    PinnedMatrixDevice("@controller:example.org", "CONTROLLER", "key"),
+                    ("@me:example.org",),
+                    ("assistant",),
+                ),
+            ),
             allowed_app_ids=("com.example.Editor",),
             capture=NativeCaptureConfig(),
             browser=NativeBrowserConfig(),

@@ -3539,7 +3539,8 @@ def _dashboard_cors_test_client(runtime_paths: constants.RuntimePaths) -> TestCl
     async def _health_check() -> dict[str, str]:
         return {"status": "healthy"}
 
-    main._add_dashboard_cors_middleware(api_app, runtime_paths)
+    main.initialize_api_app(api_app, runtime_paths)
+    api_app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=api_app)
     return TestClient(api_app)
 
 

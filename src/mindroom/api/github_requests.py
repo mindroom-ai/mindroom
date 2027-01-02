@@ -29,13 +29,9 @@ from mindroom import github_client as ghc
 from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import authenticated_client_user_id, presented_session
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers
+from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.logging_config import get_logger
-from mindroom.oauth.credential_lifecycle import (
-    load_oauth_credentials_status,
-    oauth_credentials_usable,
-    oauth_verified_claim,
-)
+from mindroom.oauth.credential_lifecycle import oauth_verified_claim
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.outbound_http.pool import LoopHttpPool, stateless_http_client
 
@@ -45,7 +41,6 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI, Response
 
-    from mindroom.credentials.manager import CredentialsManager
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
 
 __all__ = [
@@ -185,23 +180,6 @@ def _credential_context(request: Request, user_id: str) -> OAuthCredentialContex
     return ghc.build_user_github_oauth_context(user_id, snapshot.runtime_config, snapshot.runtime_paths)
 
 
-async def _usable_credentials(context: OAuthCredentialContext | None) -> dict[str, Any] | None:
-    """Return the stored connection while it can authenticate, without refreshing it or creating a store."""
-    fn = ghc.load_usable_github_oauth_credentials
-    return await fn(context, load_status=load_oauth_credentials_status, is_usable=oauth_credentials_usable)
-
-
-async def _access_token(context: OAuthCredentialContext | None) -> str | None:
-    """Return a current access token, refreshing one about to expire, or None while the user is not connected."""
-    fn = ghc.refresh_github_oauth_access_token
-    return await fn(context, load_status=load_oauth_credentials_status, is_usable=oauth_credentials_usable)
-
-
-def _token_store(context: OAuthCredentialContext) -> CredentialsManager:
-    """Return the user's primary-only store, the one their GitHub App connection is in, without any shared layer."""
-    return ghc.github_user_token_store(context, get_layers=credential_layers)
-
-
 async def _stored_token(context: OAuthCredentialContext | None) -> dict[str, str] | None:
     """Return the user's saved `{token, login}`, or None when they saved none or the session names no user.
 
@@ -211,7 +189,7 @@ async def _stored_token(context: OAuthCredentialContext | None) -> dict[str, str
     if context is None:
         return None
     try:
-        return await asyncio.to_thread(ghc.read_saved_github_token, context, get_layers=credential_layers)
+        return await asyncio.to_thread(ghc.read_saved_github_token, context)
     except CredentialsUnreadableError:
         logger.warning("github_token_unreadable")
         raise
@@ -227,7 +205,11 @@ def _token_lock(user_id: str) -> asyncio.Lock:
 
 def _save_token(context: OAuthCredentialContext, document: dict[str, str]) -> None:
     """Save ``document`` as the user's token, replacing even one that cannot be read; blocks on the filesystem."""
-    _token_store(context).save_credentials(ghc.GITHUB_USER_TOKEN_SERVICE, document, replace_unreadable=True)
+    ghc.github_user_token_store(context).save_credentials(
+        ghc.GITHUB_USER_TOKEN_SERVICE,
+        document,
+        replace_unreadable=True,
+    )
 
 
 async def _status(context: OAuthCredentialContext | None) -> dict[str, object] | JSONResponse:
@@ -237,7 +219,7 @@ async def _status(context: OAuthCredentialContext | None) -> dict[str, object] |
     except CredentialsUnreadableError:
         return _error(503, _TOKEN_UNREADABLE)
     try:
-        credentials = await _usable_credentials(context)
+        credentials = await ghc.load_usable_github_oauth_credentials(context)
     except OAuthProviderError:
         if saved is None:
             return _error(503, _UNAVAILABLE)
@@ -323,7 +305,7 @@ async def delete_github_token(request: Request) -> dict[str, object] | JSONRespo
         async with _token_lock(user_id):
             try:
                 await run_blocking_until_complete(
-                    lambda: _token_store(context).delete_credentials(ghc.GITHUB_USER_TOKEN_SERVICE),
+                    lambda: ghc.github_user_token_store(context).delete_credentials(ghc.GITHUB_USER_TOKEN_SERVICE),
                 )
             except (OSError, ValueError) as exc:
                 # As on save, the store may refuse with `ValueError`; the answer names neither path nor error.
@@ -345,7 +327,7 @@ async def github_request(payload: GitHubRequest, request: Request) -> dict[str, 
         return _error(400, "github_path_not_allowed")
     try:
         saved = await _stored_token(context)
-        token = saved["token"] if saved is not None else await _access_token(context)
+        token = saved["token"] if saved is not None else await ghc.refresh_github_oauth_access_token(context)
     except (CredentialsUnreadableError, OAuthProviderError) as exc:
         return _error(503, _TOKEN_UNREADABLE if isinstance(exc, CredentialsUnreadableError) else _UNAVAILABLE)
     if token is None:

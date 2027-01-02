@@ -13,7 +13,7 @@ from fastapi import FastAPI
 
 from mindroom.api import computers, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
-from mindroom.api.main import _RuntimeDashboardCorsMiddleware
+from mindroom.api.main import _RuntimeDashboardCorsMiddleware, initialize_api_app
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.worker_computer.runtime import ComputerControlError, WorkerComputerRuntime
@@ -171,10 +171,7 @@ def computer_app(peer: ComputerPeer, tmp_path: Path) -> FastAPI:
             await runner.cleanup()
 
     app = FastAPI(lifespan=lifespan)
+    initialize_api_app(app, resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path))
     app.include_router(computers.router)
-    app.add_middleware(
-        _RuntimeDashboardCorsMiddleware,
-        api_app=app,
-        fallback_runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-    )
+    app.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=app)
     return app

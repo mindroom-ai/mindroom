@@ -55,7 +55,6 @@ from mindroom.desktop.protocol import (
 from mindroom.desktop.provider import (
     DesktopProviderError,
     LocalDesktopProvider,
-    _capture_macos_window,
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.desktop_helpers import APP_ID, FakeProvider, SyntheticDesktopBridge, _command, virtual_ax_clock
@@ -2390,7 +2389,6 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
         accessibility_backend=fake_ax,  # type: ignore[arg-type]
     )
     provider._display_geometry = provider._primary_display_geometry
-    assert provider._capture_app_window is _capture_macos_window
 
     monkeypatch.setattr("mindroom.desktop.provider._capture_macos_window_cgimage", lambda *_a, **_kw: "raw-cgimage")
     pillow_decode_called = Mock()

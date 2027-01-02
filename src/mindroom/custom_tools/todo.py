@@ -702,21 +702,7 @@ _ALLOWED_TODO_PARAMS: dict[str, frozenset[str]] = {
 }
 
 
-def _validate_todo_params(
-    action: str,
-    *,
-    tasks: str | None,
-    todo_id: str | None,
-    title: str | None,
-    priority: str | None,
-    status: str | None,
-    depends_on: str | None,
-    assigned_agent: str | None,
-    show_all: bool,
-    template_name: str | None,
-    params: dict[str, str | int | bool] | None,
-    dry_run: bool,
-) -> str | None:
+def _validate_todo_params(action: str, args: Mapping[str, Any]) -> str | None:
     """Validate required and allowed parameters for a ``todo`` action."""
     allowed = _ALLOWED_TODO_PARAMS.get(action)
     if allowed is None:
@@ -724,26 +710,19 @@ def _validate_todo_params(
             f"Error: unsupported todo action {action!r}. "
             "Expected one of: plan, add, list, update, apply_template, list_templates."
         )
-    provided = {
-        "tasks": tasks is not None,
-        "todo_id": todo_id is not None,
-        "title": title is not None,
-        "priority": priority is not None,
-        "status": status is not None,
-        "depends_on": depends_on is not None,
-        "assigned_agent": assigned_agent is not None,
-        "show_all": show_all,
-        "template_name": template_name is not None,
-        "params": params is not None,
-        "dry_run": dry_run,
-    }
-    unexpected = [name for name, is_set in provided.items() if is_set and name not in allowed]
+    unexpected = [
+        name
+        for name, value in args.items()
+        if name not in allowed and (bool(value) if name in {"show_all", "dry_run"} else value is not None)
+    ]
     if unexpected:
         names = ", ".join(f"`{name}`" for name in unexpected)
         return f"Error: parameter(s) {names} cannot be used with action={action!r}."
+    todo_id = args["todo_id"]
+    template_name = args["template_name"]
     missing_checks = {
-        "plan": ("tasks", tasks is None),
-        "add": ("title", title is None),
+        "plan": ("tasks", args["tasks"] is None),
+        "add": ("title", args["title"] is None),
         "update": ("todo_id", todo_id is None or not todo_id.strip()),
         "apply_template": ("template_name", template_name is None or not template_name.strip()),
     }
@@ -807,20 +786,8 @@ class TodoTools(Toolkit):
             dry_run: Preview without saving (`apply_template`).
 
         """
-        if err := _validate_todo_params(
-            action,
-            tasks=tasks,
-            todo_id=todo_id,
-            title=title,
-            priority=priority,
-            status=status,
-            depends_on=depends_on,
-            assigned_agent=assigned_agent,
-            show_all=show_all,
-            template_name=template_name,
-            params=params,
-            dry_run=dry_run,
-        ):
+        args = {name: value for name, value in locals().items() if name not in {"self", "action"}}
+        if err := _validate_todo_params(action, args):
             return err
         if action == "plan":
             assert tasks is not None

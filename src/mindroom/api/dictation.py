@@ -81,42 +81,26 @@ class _DictationRefusedError(Exception):
 class DictationLimiter:
     """In-flight concurrency and sliding-window rate limits for dictation uploads."""
 
-    def __init__(
-        self,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-        max_in_flight_per_user: int = _MAX_IN_FLIGHT_PER_USER,
-        max_in_flight_total: int = _MAX_IN_FLIGHT_TOTAL,
-        window_seconds: float = _WINDOW_SECONDS,
-        max_requests_per_minute: int = _MAX_REQUESTS_PER_MINUTE,
-        max_audio_seconds_per_minute: float = _MAX_AUDIO_SECONDS_PER_MINUTE,
-    ) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self.max_in_flight_per_user = max_in_flight_per_user
-        self.max_in_flight_total = max_in_flight_total
-        self.window_seconds = window_seconds
-        self.max_requests_per_minute = max_requests_per_minute
-        self.max_audio_seconds_per_minute = max_audio_seconds_per_minute
-        self._in_flight_total = 0
         self._in_flight_by_user: dict[str, int] = {}
         self._history: OrderedDict[str, deque[tuple[float, float]]] = OrderedDict()
 
     def _acquire_slot(self, user_id: str) -> None:
         user_in_flight = self._in_flight_by_user.get(user_id, 0)
-        if user_in_flight >= self.max_in_flight_per_user:
+        if user_in_flight >= _MAX_IN_FLIGHT_PER_USER:
             raise _DictationRefusedError(
                 code="too-many-requests",
                 message="Too many dictation requests in progress; try again shortly.",
                 retry_after=_CONCURRENCY_RETRY_AFTER_SECONDS,
             )
-        if self._in_flight_total >= self.max_in_flight_total:
+        if sum(self._in_flight_by_user.values()) >= _MAX_IN_FLIGHT_TOTAL:
             raise _DictationRefusedError(
                 code="too-many-requests",
                 message="Dictation is busy; try again shortly.",
                 retry_after=_CONCURRENCY_RETRY_AFTER_SECONDS,
             )
         self._in_flight_by_user[user_id] = user_in_flight + 1
-        self._in_flight_total += 1
 
     def _release_slot(self, user_id: str) -> None:
         remaining = self._in_flight_by_user.get(user_id, 0) - 1
@@ -124,7 +108,6 @@ class DictationLimiter:
             self._in_flight_by_user[user_id] = remaining
         else:
             self._in_flight_by_user.pop(user_id, None)
-        self._in_flight_total = max(0, self._in_flight_total - 1)
 
     def _prune_history(self, user_id: str, cutoff: float) -> deque[tuple[float, float]] | None:
         while self._history:
@@ -145,26 +128,26 @@ class DictationLimiter:
 
     def _audio_retry_after(self, entries: deque[tuple[float, float]], needed: float, now: float) -> int:
         freed = 0.0
-        unlock_at = now + self.window_seconds
+        unlock_at = now + _WINDOW_SECONDS
         for ts, sec in entries:
             freed += sec
             if freed + 1e-9 >= needed:
-                unlock_at = ts + self.window_seconds
+                unlock_at = ts + _WINDOW_SECONDS
                 break
         return max(1, math.ceil(unlock_at - now))
 
     def _check_and_record(self, user_id: str, audio_seconds: float) -> None:
         now = self._clock()
-        entries = self._prune_history(user_id, now - self.window_seconds)
-        if entries is not None and len(entries) >= self.max_requests_per_minute:
+        entries = self._prune_history(user_id, now - _WINDOW_SECONDS)
+        if entries is not None and len(entries) >= _MAX_REQUESTS_PER_MINUTE:
             raise _DictationRefusedError(
                 code="too-many-requests",
                 message="Too many dictation requests; try again shortly.",
-                retry_after=max(1, math.ceil(entries[0][0] + self.window_seconds - now)),
+                retry_after=max(1, math.ceil(entries[0][0] + _WINDOW_SECONDS - now)),
             )
         used_seconds = sum(sec for _, sec in entries) if entries is not None else 0.0
-        if used_seconds + audio_seconds > self.max_audio_seconds_per_minute:
-            needed = used_seconds + audio_seconds - self.max_audio_seconds_per_minute
+        if used_seconds + audio_seconds > _MAX_AUDIO_SECONDS_PER_MINUTE:
+            needed = used_seconds + audio_seconds - _MAX_AUDIO_SECONDS_PER_MINUTE
             retry_after = self._audio_retry_after(entries or deque(), needed, now)
             raise _DictationRefusedError(
                 code="too-many-requests",

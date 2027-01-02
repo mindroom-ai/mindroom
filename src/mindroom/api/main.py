@@ -217,16 +217,9 @@ class _DashboardCorsSettings:
 class _RuntimeDashboardCorsMiddleware:
     """Apply dashboard CORS settings from the app's current runtime context."""
 
-    def __init__(
-        self,
-        app: ASGIApp,
-        *,
-        api_app: FastAPI,
-        fallback_runtime_paths: constants.RuntimePaths,
-    ) -> None:
+    def __init__(self, app: ASGIApp, *, api_app: FastAPI) -> None:
         self.app = app
         self.api_app = api_app
-        self.fallback_runtime_paths = fallback_runtime_paths
         self._middleware_by_settings: dict[_DashboardCorsSettings, CORSMiddleware] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -236,7 +229,7 @@ class _RuntimeDashboardCorsMiddleware:
             # Default local-origin policy can allow arbitrarily many origins; don't cache per-Origin middleware.
             middleware = CORSMiddleware(
                 self.app,
-                allow_origins=connections_api_cors_origins(Request(scope), self._current_runtime_paths()),
+                allow_origins=connections_api_cors_origins(Request(scope), _app_runtime_paths(self.api_app)),
                 allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE"],
                 allow_headers=["Authorization", "Content-Type", "If-None-Match", CONNECTIONS_USER_HEADER],
                 expose_headers=["WWW-Authenticate"],
@@ -260,7 +253,7 @@ class _RuntimeDashboardCorsMiddleware:
         await middleware(scope, receive, forcing_send)
 
     def _middleware_for_current_runtime(self, path: str) -> CORSMiddleware:
-        paths = self._current_runtime_paths()
+        paths = _app_runtime_paths(self.api_app)
         origins = (
             allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
             if _is_client_origin_path(path)
@@ -287,12 +280,6 @@ class _RuntimeDashboardCorsMiddleware:
             )
             self._middleware_by_settings[settings] = middleware
         return middleware
-
-    def _current_runtime_paths(self) -> constants.RuntimePaths:
-        try:
-            return _app_runtime_paths(self.api_app)
-        except TypeError:
-            return self.fallback_runtime_paths
 
 
 class DraftAgentPolicyDefaultsRequest(BaseModel):
@@ -577,15 +564,6 @@ def _dashboard_cors_settings(runtime_paths: constants.RuntimePaths) -> _Dashboar
     return _DashboardCorsSettings(allow_origins=origins, allow_credentials="*" not in origins)
 
 
-def _add_dashboard_cors_middleware(api_app: FastAPI, runtime_paths: constants.RuntimePaths) -> None:
-    """Add dashboard CORS middleware without wildcard credential defaults."""
-    api_app.add_middleware(
-        _RuntimeDashboardCorsMiddleware,
-        api_app=api_app,
-        fallback_runtime_paths=runtime_paths,
-    )
-
-
 _runtime_paths = constants.resolve_primary_runtime_paths()
 _api_docs = _api_docs_kwargs(_runtime_paths)
 app = FastAPI(
@@ -600,7 +578,7 @@ initialize_api_app(app, _runtime_paths)
 # Added before CORS, so a 413 still carries the dashboard's CORS headers.
 app.add_middleware(RequestBodyLimitMiddleware)
 app.add_middleware(FramedWebsocketDenials)
-_add_dashboard_cors_middleware(app, _runtime_paths)
+app.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=app)
 
 
 def _set_config_generation_header(response: Response, generation: int) -> None:

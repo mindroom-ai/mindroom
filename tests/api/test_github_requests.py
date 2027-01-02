@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
+from mindroom import github_client
 from mindroom.api import config_lifecycle, github_requests
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_api import create_client_api_app
@@ -25,16 +26,13 @@ from mindroom.api.main import _RuntimeDashboardCorsMiddleware
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_manager
-from mindroom.credentials.manager import credential_layers, get_runtime_credentials_manager
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.http_validation import validation_error_response
 from mindroom.matrix import http_receiver
-from mindroom.oauth.credential_lifecycle import (
-    load_oauth_credentials_snapshot_sync,
-    oauth_credentials_usable,
-    resolve_oauth_credential_context,
-)
+from mindroom.oauth import credential_lifecycle as oauth_lc
+from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync, resolve_oauth_credential_context
 from mindroom.oauth.github import github_oauth_provider
-from mindroom.oauth.providers import OAuthProviderError
+from mindroom.oauth.providers import OAuthProvider, OAuthProviderError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.matrix.http_receiver_support import EPOCH, NOW, make_bot
 from tests.matrix.http_wire_fixtures import POST_REQUEST
@@ -47,6 +45,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
+    from mindroom.oauth.providers import OAuthClientConfig
 
 ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
@@ -133,7 +132,7 @@ def app(paths: RuntimePaths, github: GitHubPeer) -> FastAPI:
         config_lifecycle.ApiSnapshot(1, paths, runtime_config=Config()),
     )
     api.include_router(github_requests.router)
-    api.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=api, fallback_runtime_paths=paths)
+    api.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=api)
     return api
 
 
@@ -388,19 +387,19 @@ def test_credential_files_are_read_off_the_event_loop(
 ) -> None:
     """Checking a connection reads the GitHub App's client file, which must not block the API's event loop."""
     connect(paths, ALICE)
-    real = oauth_credentials_usable
+    real = OAuthProvider.client_config
     on_loop: list[bool] = []
 
-    def usable(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+    def client_config(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthClientConfig | None:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             on_loop.append(False)
         else:
             on_loop.append(True)
-        return real(*args, **kwargs)
+        return real(provider, runtime_paths)
 
-    monkeypatch.setattr(github_requests, "oauth_credentials_usable", usable)
+    monkeypatch.setattr(OAuthProvider, "client_config", client_config)
 
     client.get("/api/github/status", headers=session(app, ALICE))
     ask(client, session(app, ALICE))
@@ -725,11 +724,11 @@ def test_a_connection_store_that_fails_can_be_retried(
     """When the stored connection cannot be read for a passing reason, both routes answer 503."""
     connect(paths, ALICE)
 
-    async def fail(*_args: object, **_kwargs: object) -> NoReturn:
+    def fail(_context: OAuthCredentialContext) -> NoReturn:
         msg = "store busy"
         raise OAuthProviderError(msg)
 
-    monkeypatch.setattr(github_requests, "load_oauth_credentials_status", fail)
+    monkeypatch.setattr(oauth_lc, "oauth_credentials_may_exist", fail)
 
     status = client.get("/api/github/status", headers=session(app, ALICE))
     request = ask(client, session(app, ALICE))
@@ -1314,11 +1313,11 @@ def test_a_token_is_used_when_the_app_connection_cannot_be_read(
     github.handler = user_answer()
     save_token(client, session(app, ALICE))
 
-    async def fail(*_args: object, **_kwargs: object) -> NoReturn:
+    def fail(_context: OAuthCredentialContext) -> NoReturn:
         msg = "store busy"
         raise OAuthProviderError(msg)
 
-    monkeypatch.setattr(github_requests, "load_oauth_credentials_status", fail)
+    monkeypatch.setattr(oauth_lc, "oauth_credentials_may_exist", fail)
 
     assert client.get("/api/github/status", headers=session(app, ALICE)).json() == {
         "connected": True,
@@ -1855,15 +1854,12 @@ def test_a_token_store_its_path_guards_refuse_is_unreadable(
 ) -> None:
     """A store that refuses with `ValueError` reads as an unreadable token, so nothing falls back to the App."""
     connect(paths, ALICE)
-    real = credential_layers
 
-    def guarded(service: str, **kwargs: Any) -> credentials_manager.CredentialLayers:  # noqa: ANN401
-        if service == "github_user_token":
-            msg = "Path must stay within its authorized root."
-            raise ValueError(msg)
-        return real(service, **kwargs)
+    def guarded(_context: OAuthCredentialContext) -> NoReturn:
+        msg = "Path must stay within its authorized root."
+        raise ValueError(msg)
 
-    monkeypatch.setattr(github_requests, "credential_layers", guarded)
+    monkeypatch.setattr(github_client, "github_user_token_store", guarded)
 
     status = client.get("/api/github/status", headers=session(app, ALICE))
     response = ask(client, session(app, ALICE))

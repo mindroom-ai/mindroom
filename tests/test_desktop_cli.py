@@ -138,9 +138,13 @@ def _run_config(
     return NativeDesktopConfig(
         revision=1,
         enabled=True,
-        controller=PinnedMatrixDevice("@cloud:example.org", "CLOUD", "fingerprint"),
-        allowed_requester_ids=("@alice:example.org",),
-        allowed_agent_names=("computer",),
+        controllers=(
+            NativeControllerEntry(
+                PinnedMatrixDevice("@cloud:example.org", "CLOUD", "fingerprint"),
+                ("@alice:example.org",),
+                ("computer",),
+            ),
+        ),
         allowed_app_ids=apps,
         capture=NativeCaptureConfig(max_screenshot_width=1600, jpeg_quality=80),
         browser=NativeBrowserConfig(),
@@ -1292,9 +1296,7 @@ def test_desktop_setup_single_replace_multi_rotate_and_multi_refusal(
     initial = NativeDesktopConfig(
         revision=0,
         enabled=True,
-        controller=ctrl_a,
-        allowed_requester_ids=("@alice:example.org",),
-        allowed_agent_names=("computer",),
+        controllers=(NativeControllerEntry(ctrl_a, ("@alice:example.org",), ("computer",)),),
         allowed_app_ids=("com.apple.TextEdit",),
         capture=NativeCaptureConfig(max_screenshot_width=1280, jpeg_quality=72),
         browser=NativeBrowserConfig(enabled=True, timeout_seconds=45),

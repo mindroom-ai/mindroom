@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import ClientSessionStore
-from mindroom.api.main import _RuntimeDashboardCorsMiddleware
+from mindroom.api.main import _RuntimeDashboardCorsMiddleware, initialize_api_app
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.plugin_http import ClientUser, require_client_user
@@ -104,6 +104,7 @@ def client(tmp_path: Path, peer: HomeserverPeer) -> Iterator[TestClient]:
             await runner.cleanup()
 
     app = FastAPI(lifespan=lifespan)
+    initialize_api_app(app, resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path))
     app.include_router(client_sessions.router)
 
     @app.get("/api/plugins/x/whoami")
@@ -114,11 +115,7 @@ def client(tmp_path: Path, peer: HomeserverPeer) -> Iterator[TestClient]:
     async def page() -> HTMLResponse:
         return HTMLResponse("<script>steal()</script>", headers={"Content-Security-Policy": "default-src *"})
 
-    app.add_middleware(
-        _RuntimeDashboardCorsMiddleware,
-        api_app=app,
-        fallback_runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-    )
+    app.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=app)
     with TestClient(app) as test_client:
         yield test_client
 
