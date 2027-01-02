@@ -12,7 +12,7 @@ Use these tools to inspect and edit files, run shell commands or Python, manage 
 - [`shell`] - Shell commands with time limits, environment passthrough, and PATH prepends.
 - [`terminal`] - Persistent terminals beside the agent's shell commands, which people in the room can watch and type in when the agent's config allows it.
 - [`temporary_secrets`] - Ask the user for a password, token, or code that the agent's shell commands receive and the agent never sees.
-- [`shared_directories`] - Directories an agent creates and invites other agents to read.
+- [`shared_directories`] - Directories an agent creates and shares with other agents, read-only or with write access.
 - [`docker`] - Docker container, image, volume, and network management.
 - [`calculator`] - Exact arithmetic without code execution.
 - [`code_mode`] - Compose an agent's tools in sandboxed Python without shell access.
@@ -524,8 +524,8 @@ agents:
 
 ## [`shared_directories`]
 
-`shared_directories` lets an agent create a directory, write files into it, and invite other agents to read them.
-It provides `shared_directories_read()` and `shared_directories_write(action, name, agent_name=None, owner=None)` (actions: `create`, `invite`, `accept`, `decline`, `remove`, `delete`), and has no configuration fields.
+`shared_directories` lets an agent create a directory, write files into it, and invite other agents to read them or to edit them too.
+It provides `shared_directories_read()` and `shared_directories_write(action, name, agent_name=None, owner=None, access=None)` (actions: `create`, `invite`, `accept`, `decline`, `remove`, `delete`), and has no configuration fields.
 
 ### Setup
 
@@ -533,9 +533,9 @@ It provides `shared_directories_read()` and `shared_directories_write(action, na
    Set the environment variable `MINDROOM_WORKER_BACKEND=docker` as in [dedicated Docker workers](https://docs.mindroom.chat/deployment/sandbox-proxy/#host-machine-dedicated-docker-workers-mindroom_worker_backenddocker), or the runtime chart's Helm value `workers.backend: kubernetes` as in [Kubernetes dedicated worker mode](https://docs.mindroom.chat/deployment/kubernetes/#dedicated-worker-mode).
    Sharing also works without workers and with the Kubernetes `static_runner` sidecar, with weaker limits; see [Access by deployment](#access-by-deployment).
 2. Give the sharing agent `shared_directories` and a tool that writes files, such as `shell` or `filesystem`.
-3. Give each reading agent `shell` or `filesystem`.
+3. Give each invited agent `shell` or `filesystem`.
    It also needs `shared_directories` to accept invitations from users who cannot use it, as in [Sharing between personal agents](#sharing-between-personal-agents).
-4. When the user who asks for the invitation can use the reading agent outside the current room, the invitation applies at once, as described under [Rules](#rules); in the example below, every member of `lobby` can.
+4. When the user who asks for the invitation can use the invited agent outside the current room, the invitation applies at once, as described under [Rules](#rules); in the example below, every member of `lobby` can.
 
 ```yaml
 agents:
@@ -554,7 +554,8 @@ agents:
 
 Then ask `researcher` in `lobby`, for example: "Save your notes in a shared directory called report and invite writer."
 It calls `shared_directories_write(action="create", name="report")` and `shared_directories_write(action="invite", name="report", agent_name="writer")`, and from then on both agents see the directory's path in their prompts.
-`shared_directories_read()` shows each directory an agent owns or joined, with its path and access, the pending invitations of each directory it owns, and the invitations waiting for it.
+For a directory both agents edit, ask for write access too: "Invite writer to report with write access" calls `shared_directories_write(action="invite", name="report", agent_name="writer", access="write")`.
+`shared_directories_read()` shows each directory an agent owns or joined, with its path, access, members, and writers, the pending invitations of each directory it owns, and the invitations waiting for it.
 
 ### Sharing between personal agents
 
@@ -580,21 +581,26 @@ agents:
 ```
 
 Ann asks `ann_assistant`: "Share your notes with ben_assistant in a shared directory called notes."
-Ann cannot use `ben_assistant`, so the invitation is pending, and `ben_assistant` sees only the directory's owner and name, never its path or files; `shared_directories_read()` also shows who asked and when.
+Ann cannot use `ben_assistant`, so the invitation is pending, and `ben_assistant` sees only the directory's owner, name, and offered access, never its path or files; `shared_directories_read()` also shows who asked and when.
 When Ben next talks to `ben_assistant`, its prompt mentions the invitation; Ben says "Accept the notes directory from ann_assistant", and it calls `shared_directories_write(action="accept", owner="ann_assistant", name="notes")` and reads the files from then on.
 The same works from `ben_assistant` to `ann_assistant`, and between `team_helper` and either person's agent: `team_helper` invites at once when the person asking can use the invited agent, and otherwise that agent's person accepts.
 
 ### Rules
 
-Only the agent that created a directory can invite, remove, or delete, and deleting a directory removes every file in it.
+Only the agent that created a directory can invite, change access, remove, or delete, and deleting a directory removes every file in it.
+An invited agent only reads unless the invitation says `access="write"`, which lets it create, edit, and delete any file in the directory.
+Inviting a member again with `access="write"` or `access="read"` changes its access without another acceptance; without `access`, it keeps what it has.
+Tool approvals and `auto_approve` rules that match `action="invite"` also cover `access="write"`; to be asked about write access outside an active auto-approval window, put a [`tool_approval` rule](https://docs.mindroom.chat/tool-approval/) with `match: shared_directories_write`, `arguments: {action: invite, access: write}`, and `action: require_approval` before them.
+When two agents edit the same file at once, the last write wins, so have them work on different files or take turns.
 Names use 1 to 64 lowercase letters, digits, `-`, or `_`, starting with a letter or digit.
 Private agents can neither create nor join shared directories.
-Creating or deleting a directory, and adding or removing a member, restarts each affected agent's dedicated worker on its next tool call, which ends that worker's background shells, tmux sessions, and computer sessions.
+Creating or deleting a directory, and adding or removing a member or changing its access, restarts each affected agent's dedicated worker on its next tool call, which ends that worker's background shells, tmux sessions, and computer sessions.
 
 An invitation applies at once when the user who asks for it may use the invited agent outside the current room.
 Access through `access.users`, administrator rights, `access.members_of_rooms`, or the default grant to members of the agent's managed `rooms` counts, but `access.current_room_members` does not; see [Responder access](https://docs.mindroom.chat/authorization/#responder-access).
 Otherwise the invitation is pending until a user who may use the invited agent, by the same rule, accepts it through that agent with `shared_directories_write(action="accept", owner=..., name=...)` or declines it with `shared_directories_write(action="decline", owner=..., name=...)`.
-A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; inviting it again while pending changes nothing.
+A pending agent sees no path or file of the directory and its worker mounts nothing until the accept; when a user who may not use the agent invites it again, only the offered access changes, and only if `access` names another one.
+When a user who may use the agent invites it instead, it joins at once with the access that invitation names, or read-only without `access`, whatever the pending one offered.
 An agent holds at most 10 pending invitations; a further invitation fails until it accepts or declines one, or an owner cancels one.
 The owner's `shared_directories_write(action="remove", ...)` and `shared_directories_write(action="delete", ...)` also cancel a pending invitation.
 
@@ -608,9 +614,9 @@ Where tools run decides who reaches a shared directory:
 
 | Where tools run | Owner | Invited agents | Other agents |
 |---|---|---|---|
-| Dedicated Docker or Kubernetes workers | Read and write | Read only | No access |
+| Dedicated Docker or Kubernetes workers | Read and write | Read only, or read and write with `access="write"` | No access |
 | Kubernetes `static_runner` sidecar | Read and write | Read and write | Read and write |
-| No workers, through `filesystem` under `file_access: workspace` | Read and write | Read only | No access |
+| No workers, through `filesystem` under `file_access: workspace` | Read and write | Read only, or read and write with `access="write"` | No access |
 
 `shell` and tools under `file_access: unrestricted` that run in the primary process read and write every shared directory, whoever owns it, even when other tools use workers.
 The documented Compose and host-container `static_runner` setups mount only scratch storage, so tools running there cannot reach shared directories; use dedicated Docker workers instead.

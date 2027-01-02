@@ -111,10 +111,40 @@ def test_user_worker_addressing_owner_and_member_mounts_read_write(tmp_path: Pat
     ]
 
 
+def test_writer_mounts_read_write_beside_read_only_members(tmp_path: Path) -> None:
+    """Only the member given write access mounts the directory read-write, and only that directory, not its parents."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    share = _shared_report(runtime_paths, "bob", "dave")
+    add_shared_directory_member(runtime_paths, owner="alice", name="report", member="bob", access="write")
+    config_data = _agents(alice=None, bob=None, dave=None)
+
+    assert _plan(runtime_paths, resolve_unscoped_worker_key("bob"), config_data) == (
+        SharedDirectoryMount(
+            local_path=share,
+            worker_visible_path=_WORKER_ROOT / "shared_directories" / "alice" / "report",
+            read_only=False,
+        ),
+    )
+    assert [mount.read_only for mount in _plan(runtime_paths, resolve_unscoped_worker_key("dave"), config_data)] == [
+        True,
+    ]
+
+
+def test_user_worker_addressing_a_writer_mounts_read_write_for_every_agent_it_serves(tmp_path: Path) -> None:
+    """A user worker is one filesystem, so one writer among its agents makes the mount writable for all of them."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    _shared_report(runtime_paths, "bob", "dave")
+    add_shared_directory_member(runtime_paths, owner="alice", name="report", member="bob", access="write")
+    config_data = _agents(alice=None, bob="user", dave="user")
+
+    assert [mount.read_only for mount in _plan(runtime_paths, _scoped_key("user", "dave"), config_data)] == [False]
+
+
 def test_planner_ignores_private_and_unknown_agents(tmp_path: Path) -> None:
     """Directories of an owner that became private or left the config are not mounted, nor for such members."""
     runtime_paths = test_runtime_paths(tmp_path)
     _shared_report(runtime_paths, "bob", "carol")
+    add_shared_directory_member(runtime_paths, owner="alice", name="report", member="carol", access="write")
     private_owner = {
         "agents": {
             "alice": {"display_name": "alice", "private": {"per": "user"}},
@@ -155,7 +185,7 @@ def test_planner_skips_missing_and_linked_directories(tmp_path: Path) -> None:
 
 
 def test_knowledge_inside_a_shared_directory_never_follows_a_planted_link(tmp_path: Path) -> None:
-    """Owners' workers write shared directories, so the primary never follows a link found there."""
+    """Workers write shared directories, so the primary never follows a link found there."""
     runtime_paths = test_runtime_paths(tmp_path)
     share = _shared_report(runtime_paths)
     secret = tmp_path / "primary-only"

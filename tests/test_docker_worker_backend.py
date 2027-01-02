@@ -7221,7 +7221,7 @@ def test_docker_worker_restarts_after_an_invitation_changes_its_mounts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """An invitation reaches a running worker by recreating it on its next use."""
+    """An invitation or access change reaches a running worker by recreating it on its next use."""
     config_text, _projected_paths = _multi_agent_projected_config_fixture(tmp_path)
     backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, config_text=config_text)
     create_shared_directory(backend._runtime_paths, owner="alpha", name="report")
@@ -7236,6 +7236,15 @@ def test_docker_worker_restarts_after_an_invitation_changes_its_mounts(
 
     assert existing_container.removed == 1
     assert len(fake_client.containers.run_calls) == 2
+
+    add_shared_directory_member(backend._runtime_paths, owner="alpha", name="report", member="beta", access="write")
+    backend.ensure_worker(_spec(backend, _shared_worker_key("beta")), now=40.0)
+
+    share = str((tmp_path / "shared_directories" / "alpha" / "report").resolve())
+    assert [
+        _volumes_by_source(run_call["volumes"]).get(share, {}).get("mode")
+        for run_call in fake_client.containers.run_calls
+    ] == [None, "ro", "rw"]
 
 
 # `mine` is the one agent a tailnet SSH launch may mark: per person and agent, and admitting that person alone.

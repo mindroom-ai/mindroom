@@ -258,7 +258,7 @@ A `user` worker mounts several agents' workspaces, so code working in one of the
 For a recorded requester scope, the primary prepares the authorized workspace mounts together so an agent's first use does not replace a worker already serving its sibling.
 A mount reservation alone does not make the instance discoverable or eligible for background work.
 
-A shared directory lives at `shared_directories/<owner>/<name>/` and mounts read-write into its owner's dedicated workers and read-only into each member's.
+A shared directory lives at `shared_directories/<owner>/<name>/` and mounts read-write into the dedicated workers of its owner and of each member the owner gave write access, and read-only into other members'.
 No dedicated worker mounts `shared_directories/` or an owner directory below it, so worker code cannot replace a directory another worker mounts; the primary creates and empties these directories through no-follow descriptors, reads and writes files there only through the path tools' no-follow confinement and atomic writes, and indexes a knowledge base configured inside one without following links.
 Primary-process `filesystem` reaches shared directories only when no worker is configured, because worker code writes them and it lists and searches by path after checking it.
 For the same reason the primary never runs Git for a knowledge base inside a shared directory.
@@ -365,7 +365,7 @@ The instance chart refuses dedicated Kubernetes workers because RBAC cannot conf
 
 | Value | Path tools may use |
 |---|---|
-| `workspace` (default) | Files inside the agent workspace and attachments available in the conversation; for `filesystem`, also the agent's shared directories, read-only where it only joined; in a [headless run](../headless.md#files) with a `workdir`, `filesystem` and `attachments`' `view_file` use that directory instead of the workspace, `filesystem` may also read the agent's saved tool outputs, and the other path tools keep the workspace; a `browser` in the primary process also uploads and opens files by absolute path from its own [artifact directory](../tools/web-scraping-and-browser.md#browser-configuration), `browser/` in the agent's state root unless `output_dir` names another |
+| `workspace` (default) | Files inside the agent workspace and attachments available in the conversation; for `filesystem`, also the agent's shared directories, read-only where it joined without write access; in a [headless run](../headless.md#files) with a `workdir`, `filesystem` and `attachments`' `view_file` use that directory instead of the workspace, `filesystem` may also read the agent's saved tool outputs, and the other path tools keep the workspace; a `browser` in the primary process also uploads and opens files by absolute path from its own [artifact directory](../tools/web-scraping-and-browser.md#browser-configuration), `browser/` in the agent's state root unless `output_dir` names another |
 | `unrestricted` | Any file the tool's process can reach; on a worker that is the worker container |
 
 Every tool, including plugin tools, must declare one of these file access classes when it registers, so no tool silently defaults to taking no paths.
@@ -645,11 +645,16 @@ Do not report or "fix" these; they are deliberate.
   A file it downloads becomes an attachment of the conversation it was asked in.
 - The `job` function never asks for approval, even under `tool_approval.default: require_approval`, because it only reads and cancels the caller's own jobs, each of which passed its own approval.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
-- Inviting an agent to a shared directory makes it readable to every requester of that agent.
+- Inviting an agent to a shared directory makes it readable, and with `access="write"` writable, to every requester of that agent.
   An invitation from a user who may use that agent takes effect at once, because that user could already relay the files in chat; any other invitation waits until a user who may use the invited agent accepts it through that agent, and declining needs such a user too.
-- A pending invitation names only the directory's owner and name in the invited agent's prompt, never its path, files, or the inviting user, and an agent holds at most 10 pending invitations, so the line stays short; anyone who may use a shareable owner can add such an entry for any shareable agent.
-- A user who may use both agents can restart the invited agent's dedicated workers by inviting and removing it repeatedly, which ends their background shells.
-- Removing a member or deleting a shared directory takes effect for a member's dedicated worker on that worker's next tool call, so until then its running processes can still read the directory, including files written after the removal.
+- The owner can change a member's access without another acceptance, because the member's user already accepted the directory.
+  Write access also gives the member's worker a place to write its own data back to the owner, so whatever that worker can read, code or a prompt injection in it can hand to the owner's requesters.
+- With `worker_scope: user`, one agent with write access makes the directory read-write in every user's `user` worker that serves that agent, for all agents in that worker.
+- Every writer of a shared directory is trusted with what the other agents using it do there: a writer can replace or delete any file, plant a link that another agent's `shell` follows inside its own worker, or leave a script, Git config, or virtual environment that runs with the credentials of the agent that uses it.
+  `filesystem` still refuses links that leave the directory, and a link resolves only within the worker that follows it, so the worker boundary holds.
+- A pending invitation names only the directory's owner, name, and offered access in the invited agent's prompt, never its path, files, or the inviting user, and an agent holds at most 10 pending invitations, so the line stays short; anyone who may use a shareable owner can add such an entry for any shareable agent.
+- A user who may use both agents can restart the invited agent's dedicated workers by inviting and removing it repeatedly, and a user who may use the owner can restart a member's by changing its access repeatedly, which ends their background shells.
+- Removing a member, making it read-only, or deleting a shared directory takes effect for a member's dedicated worker on that worker's next tool call, so until then its running processes keep the access they had, including to files written after the change and, for a writer, to a directory created again under the same name.
 - Removing a service from `defaults.worker_grantable_credentials`, or removing the environment variable that declares a granted credential and restarting, deletes its copy from a running dedicated worker at that worker's next tool call, not at the config reload, so until then, or until the worker stops for being idle, its running processes can still read the credential.
   Worker code may already have copied a credential it was granted, so rotate the credential at its provider to revoke it.
 - A team's `access` authorizes its exact member agents for team requests, in Matrix and the OpenAI-compatible API, even members whose own `access` would not admit the requester directly; adding an agent to a team is a deliberate grant.

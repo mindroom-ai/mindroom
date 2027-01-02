@@ -12644,7 +12644,7 @@
       },
       {
         "name": "shared_directories_write",
-        "description": "Create, share, join, or delete shared directories.\nActions:\n- `create`: Create a directory (`name`) you can write and later share read-only with other agents.\n- `invite`: Let `agent_name` read your shared directory (`name`) from its own worker; waits for acceptance when the user may not use `agent_name`.\n- `accept`: Accept a pending invitation from `owner` to read shared directory `name`, once the user agrees.\n- `decline`: Decline a pending invitation from `owner` to read shared directory `name`.\n- `remove`: Stop sharing your directory (`name`) with `agent_name`, or cancel its pending invitation.\n- `delete`: Delete your shared directory (`name`) and every file in it.",
+        "description": "Create, share, join, or delete shared directories.\nActions:\n- `create`: Create a directory (`name`) you can write and later share with other agents.\n- `invite`: Let `agent_name` use your shared directory (`name`) from its own worker, or change a member's `access`; waits for acceptance when the user may not use `agent_name`.\n- `accept`: Accept a pending invitation from `owner` to shared directory `name`, once the user agrees.\n- `decline`: Decline a pending invitation from `owner` to shared directory `name`.\n- `remove`: Stop sharing your directory (`name`) with `agent_name`, or cancel its pending invitation.\n- `delete`: Delete your shared directory (`name`) and every file in it.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -12671,6 +12671,14 @@
             "owner": {
               "type": "string",
               "description": "Owning agent name (required for `accept` and `decline`)."
+            },
+            "access": {
+              "type": "string",
+              "enum": [
+                "read",
+                "write"
+              ],
+              "description": "Access `invite` gives; omitted, a new member can only read and a member keeps its access."
             }
           },
           "required": [

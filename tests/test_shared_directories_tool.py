@@ -106,6 +106,7 @@ def _write(
     *,
     agent_name: str | None = None,
     owner: str | None = None,
+    access: str | None = None,
     acting_agent: str | None = None,
 ) -> dict[str, object]:
     return _call(
@@ -115,6 +116,7 @@ def _write(
         name,
         agent_name=agent_name,
         owner=owner,
+        access=access,
         acting_agent=acting_agent,
     )
 
@@ -158,6 +160,7 @@ def test_owner_creates_invites_and_lists(tmp_path: Path, *, scratch: bool) -> No
             "owner": "alice",
             "name": "report",
             "members": ["bob"],
+            "writers": [],
             "access": "read-write",
             "path": share_path,
             "pending": [],
@@ -175,6 +178,53 @@ def test_member_sees_the_directory_read_only(tmp_path: Path) -> None:
     bob_listing = _call(_context(config, "bob"), "shared_directories_read")
 
     assert [(entry["owner"], entry["access"]) for entry in bob_listing["directories"]] == [("alice", "read-only")]
+
+
+def test_owner_changes_a_members_access(tmp_path: Path) -> None:
+    """Inviting a member with an access changes it and restarts only that member; without one it changes nothing."""
+    config = _config(tmp_path, dedicated_workers=True)
+    context = _context(config)
+    _write(context, "create", "report")
+    _write(context, "invite", "report", agent_name="bob")
+    share = "/app/worker/shared_directories/alice/report"
+
+    def bob_access() -> tuple[object, ...]:
+        [entry] = _call(_context(config, "bob"), "shared_directories_read")["directories"]
+        [mount] = _bob_mounts(config)
+        assert "pending" not in entry
+        return (
+            entry["access"],
+            entry["writers"],
+            mount.read_only,
+            describe_agent_shared_directories(config, runtime_paths_for(config), "bob"),
+        )
+
+    upgraded = _write(context, "invite", "report", agent_name="bob", access="write")
+    assert upgraded["message"] == (
+        "bob now has write access. bob: worker restarts on the next tool call, ending running background shells."
+    )
+    assert bob_access() == ("read-write", ["bob"], False, (f"`{share}` (from alice, read-write)",))
+
+    unchanged = _write(context, "invite", "report", agent_name="bob")
+    assert (unchanged["message"], unchanged["writers"]) == ("bob already has write access.", ["bob"])
+
+    downgraded = _write(context, "invite", "report", agent_name="bob", access="read")
+    assert str(downgraded["message"]).startswith("bob now has read access. bob: worker restarts")
+    assert bob_access() == ("read-only", [], True, (f"`{share}` (from alice, read-only)",))
+
+
+@pytest.mark.parametrize("action", ["invite", "remove", "delete"])
+def test_a_writer_does_not_manage_the_directory(tmp_path: Path, action: str) -> None:
+    """Write access covers the files only: a writer cannot invite, remove, or delete."""
+    config = _config(tmp_path)
+    _write(_context(config), "create", "report")
+    _write(_context(config), "invite", "report", agent_name="bob", access="write")
+
+    kwargs = {} if action == "delete" else {"agent_name": "alice"}
+    payload = _write(_context(config, "bob"), action, "report", **kwargs)
+
+    assert payload["status"] == "error"
+    assert "bob has no shared directory named 'report'" in str(payload["message"])
 
 
 @pytest.mark.parametrize(
@@ -231,7 +281,9 @@ def test_invite_to_an_agent_the_requester_cannot_use_waits_for_acceptance(tmp_pa
     assert [(invitation.agent, invitation.requester) for invitation in directory.pending] == [("bob", _USER)]
     assert agent_shared_directory_views(config, runtime_paths_for(config), "bob") == ()
     assert describe_agent_shared_directories(config, runtime_paths_for(config), "bob") == ()
-    assert describe_agent_pending_invitations(config, runtime_paths_for(config), "bob") == ("`alice/report`",)
+    assert describe_agent_pending_invitations(config, runtime_paths_for(config), "bob") == (
+        "`alice/report` (read-only)",
+    )
     assert _bob_mounts(config) == ()
     bob_listing = _call(_context(config, "bob", _BOBS_USER), "shared_directories_read")
     assert bob_listing["directories"] == []
@@ -239,13 +291,19 @@ def test_invite_to_an_agent_the_requester_cannot_use_waits_for_acceptance(tmp_pa
         {
             "owner": "alice",
             "name": "report",
+            "access": "read",
             "requested_by": _USER,
             "requested_at": directory.pending[0].requested_at,
         },
     ]
     [owner_entry] = _call(_context(config), "shared_directories_read")["directories"]
     assert owner_entry["pending"] == [
-        {"agent": "bob", "requested_by": _USER, "requested_at": directory.pending[0].requested_at},
+        {
+            "agent": "bob",
+            "access": "read",
+            "requested_by": _USER,
+            "requested_at": directory.pending[0].requested_at,
+        },
     ]
 
 
@@ -273,6 +331,62 @@ def test_accepting_through_the_invited_agent_for_its_user_makes_it_a_member(tmp_
             read_only=True,
         ),
     )
+
+
+def test_pending_write_access_is_shown_before_it_is_accepted(tmp_path: Path) -> None:
+    """Bob's prompt and listing name the offered access, which the owner may still change, and accepting gives it."""
+    config = _bobs_own_config(tmp_path)
+    _pending_report(config)
+
+    updated = _write(_context(config), "invite", "report", agent_name="bob", access="write")
+
+    assert updated["status"] == "pending"
+    assert "waits until a user who may use bob accepts it" in str(updated["message"])
+    assert describe_agent_pending_invitations(config, runtime_paths_for(config), "bob") == (
+        "`alice/report` (read-write)",
+    )
+    [invitation] = _call(_context(config, "bob", _BOBS_USER), "shared_directories_read")["invitations"]
+    assert invitation["access"] == "write"
+    assert _bob_mounts(config) == ()
+
+    accepted = _write(_context(config, "bob", _BOBS_USER), "accept", "report", owner="alice")
+
+    assert str(accepted["message"]).startswith("Accepted; you now have write access.")
+    assert [mount.read_only for mount in _bob_mounts(config)] == [False]
+
+
+@pytest.mark.parametrize(("access", "granted"), [(None, "read"), ("write", "write")])
+def test_waiting_write_offer_does_not_decide_a_later_direct_invite(
+    tmp_path: Path,
+    access: str | None,
+    granted: str,
+) -> None:
+    """Whoever may use bob adds it with the access that call names, so an unnamed one only reads despite the offer."""
+    config = _bobs_own_config(tmp_path)
+    _pending_report(config)
+    _write(_context(config), "invite", "report", agent_name="bob", access="write")
+    kept = _write(_context(config), "invite", "report", agent_name="bob")
+    assert [entry["access"] for entry in kept["pending"]] == ["write"]
+
+    joined = _write(_context(config, requester_id=_BOBS_USER), "invite", "report", agent_name="bob", access=access)
+
+    assert joined["status"] == "ok"
+    assert str(joined["message"]).startswith(f"bob now has {granted} access.")
+    assert [mount.read_only for mount in _bob_mounts(config)] == [granted == "read"]
+
+
+def test_owner_changes_the_access_of_a_member_its_user_cannot_use(tmp_path: Path) -> None:
+    """Once bob joined, the owner's user widens or narrows its access without another acceptance."""
+    config = _bobs_own_config(tmp_path)
+    _pending_report(config)
+    _write(_context(config, "bob", _BOBS_USER), "accept", "report", owner="alice")
+
+    for access, read_only in (("write", False), ("read", True)):
+        payload = _write(_context(config), "invite", "report", agent_name="bob", access=access)
+
+        assert payload["status"] == "ok"
+        assert str(payload["message"]).startswith(f"bob now has {access} access. bob: worker restarts")
+        assert [mount.read_only for mount in _bob_mounts(config)] == [read_only]
 
 
 @pytest.mark.parametrize(
@@ -460,7 +574,7 @@ def test_invite_and_remove_are_idempotent(tmp_path: Path) -> None:
     removed_again = _write(context, "remove", "report", agent_name="bob")
 
     assert again["status"] == "ok"
-    assert "bob is already a member" in str(again["message"])
+    assert "bob already has read access" in str(again["message"])
     assert "restart" not in str(again["message"])
     assert "bob: worker restarts" in str(removed["message"])
     assert removed_again["status"] == "ok"
@@ -542,7 +656,7 @@ def test_restart_notice_appears_only_with_dedicated_workers(tmp_path: Path) -> N
     invited = _write(context, "invite", "report", agent_name="bob")
 
     assert "restart" not in str(created["message"])
-    assert invited["message"] == "bob can now read it."
+    assert invited["message"] == "bob now has read access."
 
 
 def test_mcp_gateway_never_offers_the_tool() -> None:
@@ -606,6 +720,7 @@ def test_shared_directory_meta_schema_flags() -> None:
         ("bogus", {}, "Unsupported action"),
         ("create", {"agent_name": "bob"}, "cannot be used"),
         ("create", {"owner": "alice"}, "cannot be used"),
+        ("create", {"access": "write"}, "cannot be used"),
         ("delete", {"agent_name": "bob"}, "cannot be used"),
         ("delete", {"owner": "alice"}, "cannot be used"),
         ("invite", {}, "agent_name"),
@@ -614,6 +729,7 @@ def test_shared_directory_meta_schema_flags() -> None:
         ("remove", {"agent_name": "bob", "owner": "alice"}, "cannot be used"),
         ("accept", {}, "owner"),
         ("accept", {"owner": "alice", "agent_name": "bob"}, "cannot be used"),
+        ("accept", {"owner": "alice", "access": "write"}, "cannot be used"),
         ("decline", {}, "owner"),
         ("decline", {"owner": "alice", "agent_name": "bob"}, "cannot be used"),
     ],

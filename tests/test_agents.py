@@ -701,6 +701,9 @@ def test_agent_role_lists_the_shared_directories_the_agent_reaches(
     ) in _role(calculator)
     assert f"- Shared directories: `{shares / 'general' / 'report'}` (yours, read-write)." in _role(general)
     assert "Pending shared directory invitations" not in _role(calculator)
+    add_shared_directory_member(runtime_paths, owner="general", name="report", member="calculator", access="write")
+    writer = _create_agent_for_test("calculator", config=config)
+    assert f"`{shares / 'general' / 'report'}` (from general, read-write)." in _role(writer)
     file_access_line = "- File access for path tools: `workspace` (agent workspace and attachments only)."
     assert file_access_line in _role(calculator)
     assert file_access_line in _role(general)
@@ -721,7 +724,8 @@ def test_agent_role_names_pending_invitations_without_their_path(tmp_path: Path)
     role = _role(_create_agent_for_test("calculator", config=config))
 
     assert (
-        "- Pending shared directory invitations; ask your user before accepting or declining: `general/report`."
+        "- Pending shared directory invitations; ask your user before accepting or declining: "
+        "`general/report` (read-only)."
     ) in role
     assert "@a:localhost" not in role
     assert "shared_directories/general" not in role

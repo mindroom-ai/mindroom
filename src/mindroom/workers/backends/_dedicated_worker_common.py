@@ -417,8 +417,8 @@ def plan_shared_directory_mounts(
 ) -> tuple[SharedDirectoryMount, ...]:
     """Return the shared directories one dedicated worker mounts.
 
-    A directory mounts read-write when its owner is an agent the worker serves and
-    read-only when only a member is. Private agents neither own nor join one, and a
+    A directory mounts read-write when the worker serves its owner or a member given
+    write access, and read-only when it serves only other members. Private agents neither own nor join one, and a
     directory is mounted only when it is a real directory reached without links,
     because container runtimes follow links in mount sources.
     """

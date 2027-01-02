@@ -409,7 +409,7 @@ def _require_unlinked_worktree(source_path: Path) -> None:
 def _require_safe_worktree(source_path: Path, runtime_paths: RuntimePaths) -> None:
     """Refuse a checkout that worker code could swap for a link while Git runs in it."""
     _require_unlinked_worktree(source_path)
-    # An owner's worker writes its shared directories, and Git reopens the worktree by path after this check.
+    # Workers write shared directories, and Git reopens the worktree by path after this check.
     if source_path.is_relative_to(shared_storage_root(runtime_paths.storage_root) / SHARED_DIRECTORIES_DIRNAME):
         msg = f"Refusing to run Git in knowledge folder {source_path}: it is inside a shared directory"
         raise RuntimeError(msg)
