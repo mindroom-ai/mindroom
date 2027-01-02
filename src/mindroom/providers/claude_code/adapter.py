@@ -98,7 +98,7 @@ class ClaudeCodeProvider:
 
     @property
     def _conversation(self) -> str:
-        """Identify whose processes a request may continue or close: no request touches a process of another."""
+        """Identify which processes can continue this conversation."""
         return stable_serialize([self.scope, str(self.storage_root), self.target.scope_key])
 
     async def _continuation(
@@ -126,12 +126,11 @@ class ClaudeCodeProvider:
         no_tools = disables_tools(request.tool_choice)
         tools = () if no_tools else request.tools
         messages = request.messages
-        conversation = self._conversation
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
             if not is_one_off(request):
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
-                session = SESSIONS.supersede(conversation, held, session)
+                session = SESSIONS.supersede(self._conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
             session = await SESSIONS.start(
                 provider=self.identity.provider,
@@ -140,7 +139,6 @@ class ClaudeCodeProvider:
                 system=system,
                 tools=tools,
                 replaces=session,
-                conversation=conversation,
                 check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
@@ -154,7 +152,7 @@ class ClaudeCodeProvider:
             raise
         return session
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901, PLR0912, PLR0915 - keep session ownership in one scope
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901, PLR0912 - keep session ownership in one scope
         """Answer ``request`` with the process that waits for it, or with a new one given the whole conversation."""
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
@@ -164,71 +162,60 @@ class ClaudeCodeProvider:
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])
-        session = key = None
+        previous = key = None
         if answered is not None and (prefix := prefixes[answered]) is not None:
             key = (self._conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ()))
-            session = SESSIONS.claim(key, require_unexpired=fork)
+            previous = SESSIONS.claim(key, require_unexpired=fork)
         # A process that went on without the results it waited for is replaced by one given the whole conversation.
         for continuation in (tail, []):
+            session = previous if continuation else None
             restore = fork and session is not None
-            owns_session = True
             failure: ProviderError | GeneratorExit | None = None
+            plan = None
             try:
-                plan = None if session is None else await self._continuation(request, continuation, session, fork=fork)
-                if plan is None:
+                if (
+                    session is not None
+                    and (plan := await self._continuation(request, continuation, session, fork=fork)) is not None
+                ):
+                    restore = False
+                    await session.resume(*plan)
+                else:
                     if fork:
                         reason = "no_matching_live_session"
                         raise WarmCacheUnavailableError(reason)
-                    session = await self._rebuild(request, session)
-                else:
-                    assert session is not None
-                    restore = False
-                    results, blocks = plan
-                    if results:
-                        if blocks:
-                            # Queue the directive before any result can release the waiting model.
-                            await session.write_user(blocks)
-                        session.bridge.resolve(results)
-                    else:
-                        await session.send(blocks)
-                async for event in read_step(session, self.identity, timer, fork=fork):
-                    answer = session.answer
-                    # A process parked on tool calls waits for their results. A one-off request does not go idle.
-                    if (
-                        not fork
-                        and isinstance(event, TurnCompleted)
-                        and answer is not None
-                        and (answer.calls or keep_idle)
-                        and prefixes[-1] is not None
-                    ):
-                        # It rests before the turn is handed over, since the caller may stop reading there.
-                        key = (self._conversation, prefixes[-1], answer.call_ids)
-                        SESSIONS.rest(key, session)
-                        owns_session = False
-                    if fork and isinstance(event, TurnCompleted):
-                        # A finished summary must not wait for CLI shutdown, which still holds the slot.
-                        SESSIONS.retire(session, conversation=self._conversation)
-                        owns_session = False
+                    session = None  # _rebuild owns both the predecessor and the replacement.
+                    session = await self._rebuild(request, previous)
+                async for event in read_step(process := session, self.identity, timer, fork=fork):
+                    if isinstance(event, TurnCompleted):
+                        # Release ownership before yielding; the caller may stop reading here.
+                        if fork:
+                            SESSIONS.retire(process)
+                            session = None
+                        elif (
+                            (answer := process.answer) is not None
+                            and (answer.calls or keep_idle)
+                            and prefixes[-1] is not None
+                        ):
+                            SESSIONS.rest((self._conversation, prefixes[-1], answer.call_ids), process)
+                            session = None
                     yield event
-            except ResultsOutrun as error:
-                failure = error
-                if fork or plan is None:
-                    raise
-                # The process that starts over closes this one when it takes its slot, and no sooner.
-                owns_session = False
             except (GeneratorExit, ProviderError) as error:
-                failure = error
-                raise
+                if isinstance(error, ResultsOutrun) and not fork and plan is not None:
+                    session = None  # The next rebuild takes the predecessor's slot.
+                else:
+                    failure = error
+                    raise
             else:
                 return
             finally:
-                if restore and key is not None and session is not None and session.broken() is None:
-                    SESSIONS.rest(key, session, restore=True)
-                elif owns_session and session is not None:
-                    retirement = SESSIONS.retire(session, error=failure)
-                    if fork or isinstance(failure, GeneratorExit):
-                        # A guard retry can start as soon as aclose() returns.
-                        await retirement
+                if session is not None:
+                    if restore and key is not None and session.broken() is None:
+                        SESSIONS.rest(key, session, restore=True)
+                    else:
+                        retirement = SESSIONS.retire(session, error=failure)
+                        if fork or isinstance(failure, GeneratorExit):
+                            # A guard retry can start as soon as aclose() returns.
+                            await retirement
 
     async def preflight(self) -> None:
         """Start Claude Code as a request would, send it nothing, and close it, raising what a request would."""

@@ -1899,6 +1899,63 @@ async def test_claimed_session_document_retry_waits_for_its_slot(
     assert "att_bad" in retry["content"][0]["text"]
 
 
+async def test_failed_rebuild_reports_retirement_of_the_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    [old] = SESSIONS.resting.values()
+    closing, release = asyncio.Event(), asyncio.Event()
+    close = ClaudeProcess.close
+    error = InvalidRequest("The rebuilt input was rejected.", provider="claude_code")
+
+    async def hold_replacement_close(process: ClaudeProcess) -> None:
+        if process is not old.process:
+            closing.set()
+            await release.wait()
+        await close(process)
+
+    async def reject_rebuild(body: dict[str, Any]) -> None:
+        assert body["mode"] == "rebuild"
+        raise error
+
+    monkeypatch.setattr(ClaudeProcess, "close", hold_replacement_close)
+    request = replace(base, messages=[*base.messages, prior.message], on_send=reject_rebuild)
+    try:
+        with pytest.raises(InvalidRequest) as raised:
+            await complete(provider, request)
+        assert raised.value is error
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        retirement = error.session_retirement
+        assert retirement is not None
+        assert not retirement.done()
+        assert SESSIONS._slots == 1
+        assert len(cli.events("spawn")) == 2
+    finally:
+        release.set()
+    await retirement
+    assert SESSIONS._slots == 0
+
+
+async def test_a_rebuild_accepts_an_echo_with_more_than_32_mib_of_base64_media(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Read the attachments.")]})
+    # Six inline documents total 30 MiB before encoding, and 40 MiB in the echoed user message.
+    pdf = b"%PDF-1.4\n".ljust(5 * 1024 * 1024, b" ")
+    history = replace(
+        user("Please read these."),
+        files=[File(id=f"attachment-{i}", content=pdf, mime_type="application/pdf") for i in range(6)],
+    )
+    request = ModelRequest(messages=[history, Message(role="assistant", content="Ready."), user("What did you read?")])
+
+    assert (await complete(cli.provider(), request)).content == "Read the attachments."
+    [echo] = cli.events("user_echo")
+    assert echo["uuid"]
+
+
 async def test_a_user_message_after_the_results_of_a_parked_turn_rebuilds_as_a_user_message(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"turns": [[{"tools": [call("toolu_a", "a")]}]]}, {"turns": [text_turn("Rebuilt.")]})
     provider = cli.provider()
@@ -1987,18 +2044,21 @@ async def test_a_warm_fork_sends_the_directive_before_releasing_results_and_reti
     assert len(cli.events("spawn")) == 2
 
 
-@pytest.mark.parametrize("other_parked", [False, True], ids=["only-slot", "other-parked"])
-async def test_a_completed_fork_returns_before_exit_and_its_next_reply_waits_for_the_slot(
+@pytest.mark.parametrize("other_parked", [False, True], ids=["other-active", "other-parked"])
+@pytest.mark.parametrize("expired", [False, True], ids=["completed-fork", "expired-claim"])
+async def test_a_start_at_capacity_waits_for_another_conversations_exiting_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     other_parked: bool,
+    expired: bool,
 ) -> None:
-    capacity = 1 + int(other_parked)
-    monkeypatch.setattr(SESSIONS, "max_processes", capacity)
-    if other_parked:
-        other = fake_cli(tmp_path / "other", {"turns": [text_turn("Unrelated reply.")]})
-        await complete(other.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("Another task.")]))
+    monkeypatch.setattr(SESSIONS, "max_processes", 2)
+    other = fake_cli(tmp_path / "other", {"turns": [text_turn("Unrelated reply.")]})
+    await complete(other.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("Another task.")]))
+    [(other_key, other_session)] = SESSIONS.resting.items()
+    if not other_parked:
+        assert SESSIONS.claim(other_key) is other_session
     parked = SESSIONS.resting.copy()
     release = tmp_path / "release-exit"
     cli = fake_cli(
@@ -2025,20 +2085,31 @@ async def test_a_completed_fork_returns_before_exit_and_its_next_reply_waits_for
     monkeypatch.setattr(SESSIONS, "start", observe_start)
     async with asyncio.TaskGroup() as tasks:
         try:
-            summary = await request_compaction_summary(model=provider, request=fork, timeout_seconds=2, on_usage=None)
-            assert summary == "Summary."
+            if expired:
+                [candidate] = set(SESSIONS.resting.values()) - {other_session}
+                candidate.rested_at -= SESSIONS.idle_ttl_seconds + 1
+                with pytest.raises(WarmCacheUnavailableError, match="no_matching_live_session"):
+                    await complete(provider, fork)
+            else:
+                summary = await request_compaction_summary(
+                    model=provider,
+                    request=fork,
+                    timeout_seconds=2,
+                    on_usage=None,
+                )
+                assert summary == "Summary."
             assert not cli.events("exit")
             assert SESSIONS.resting == parked
-            assert SESSIONS.live == set(parked.values())
-            assert SESSIONS._slots == capacity
+            assert SESSIONS.live == {other_session}
+            assert SESSIONS._slots == 2
 
-            next_request = ModelRequest(messages=[user(summary), user("Continue the work.")], tool_choice="none")
-            reply = tasks.create_task(complete(provider, next_request))
+            next_request = ModelRequest(messages=[user("Start unrelated work.")])
+            reply = tasks.create_task(complete(cli.provider(), next_request))
             await asyncio.wait_for(starting.wait(), timeout=2)
             assert not reply.done()
             assert len(cli.events("spawn")) == 1
             assert SESSIONS.resting == parked
-            assert SESSIONS._slots == capacity
+            assert SESSIONS._slots == 2
         finally:
             release.touch()
 
@@ -2047,7 +2118,7 @@ async def test_a_completed_fork_returns_before_exit_and_its_next_reply_waits_for
     events = [json.loads(line)["event"] for line in cli.log.read_text().splitlines()]
     assert [event for event in events if event in {"spawn", "exit"}] == ["spawn", "exit", "spawn", "exit"]
     assert SESSIONS.resting == parked
-    assert SESSIONS._slots == len(parked)
+    assert SESSIONS._slots == 1
 
 
 @pytest.mark.parametrize("case", ["missing", "late", "wrong_id", "undelivered", "offered_tool", "unoffered_tool"])

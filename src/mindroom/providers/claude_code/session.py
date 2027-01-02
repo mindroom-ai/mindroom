@@ -56,8 +56,8 @@ logger = get_logger(__name__)
 _MIN_VERSION = (2, 1, 328)
 # How long Claude Code may take to say that it is ready, with MindRoom's tool server connected.
 _READY_SECONDS = 30.0
-# A tool result that holds images comes back from Claude Code as one message.
-_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+# A replay echo can hold the whole Messages API input (up to 128 MB, including base64), plus its JSON envelope.
+_MAX_MESSAGE_BYTES = 160 * 1024 * 1024
 # Claude Code features that would duplicate MindRoom's or hide its tools: memory files, compaction, and tool search.
 _ISOLATION_ENV = {
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
@@ -146,7 +146,16 @@ class LiveSession(LiveProcess):
         """Send one user message, which starts a turn."""
         self.inventoried, self.counted = False, {}
         self.bridge.ignored.clear()
-        await self.write_user(blocks)
+        await self._write_user(blocks)
+
+    async def resume(self, results: dict[str, dict[str, Any]], blocks: list[dict[str, Any]]) -> None:
+        """Continue a turn, writing any directive before results can release the waiting model."""
+        if not results:
+            await self.send(blocks)
+        else:
+            if blocks:
+                await self._write_user(blocks)
+            self.bridge.resolve(results)
 
     def accept_user_echo(self, message: UserMessage) -> bool:
         """Recognize the replay of the user message written by this session."""
@@ -155,7 +164,7 @@ class LiveSession(LiveProcess):
         self.user_echo = None
         return True
 
-    async def write_user(self, blocks: list[dict[str, Any]]) -> None:
+    async def _write_user(self, blocks: list[dict[str, Any]]) -> None:
         """Write new user input without resetting the state of a turn waiting on tools."""
         self.user_echo = str(uuid4())
         try:
@@ -377,7 +386,6 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
         system: str = "",
         tools: Sequence[ToolSpec] = (),
         replaces: LiveSession | None = None,
-        conversation: str | None = None,
         check_dispatch: Callable[[], None] | None = None,
         **options: Any,  # noqa: ANN401 - fields of ``ClaudeAgentOptions``
     ) -> LiveSession:
@@ -390,7 +398,6 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
             partial(_launch, provider, storage_root, target, system, tools, options, check_dispatch),
             storage_root=storage_root,
             replaces=replaces,
-            conversation=conversation,
         )
         assert session is not None
         return session

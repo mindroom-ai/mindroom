@@ -40,7 +40,7 @@ class LiveProcess:
         return True
 
     async def close(self) -> None:
-        """Release the provider's process and its resources."""
+        """Release the provider's process and its resources within a bounded time."""
         raise NotImplementedError
 
 
@@ -75,7 +75,7 @@ class SessionRegistry[Session: LiveProcess]:
         self.parked_ttl_seconds = parked_ttl_seconds
         self.live: set[Session] = set()
         self.resting: dict[_RestKey, Session] = {}
-        self._handoffs: dict[Session, str] = {}
+        self._exiting: set[Session] = set()
         self._slots = 0
         self._sweep: asyncio.Task[None] | None = None
         self._shutting_down = False
@@ -88,11 +88,10 @@ class SessionRegistry[Session: LiveProcess]:
         *,
         storage_root: Path,
         replaces: Session | None = None,
-        conversation: str | None = None,
     ) -> Session | None:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
         owned = _OWNED_BY_ROOT.get(storage_root)
-        freed = self._reserve(provider, replaces, conversation)
+        freed = self._reserve(provider, replaces)
         task = create_background_task(
             self._launch(provider, launch, freed, owned),
             name=f"{self._route}_start",
@@ -145,21 +144,15 @@ class SessionRegistry[Session: LiveProcess]:
                 finally:
                     self._slots -= 1
 
-    def _reserve(
-        self,
-        provider: str,
-        replaces: Session | None,
-        conversation: str | None,
-    ) -> asyncio.Future[None] | None:
+    def _reserve(self, provider: str, replaces: Session | None) -> asyncio.Future[None] | None:
         if self._shutting_down:
             msg = f"MindRoom is shutting down its {self._label} processes."
             raise ProviderUnavailable(msg, provider=provider)
         if replaces is not None and replaces in self.live:
             return self._retire(replaces, transfer=True)
         if self._slots >= self.max_processes:
-            for session, owner in self._handoffs.items():
-                if owner == conversation:
-                    return self._retire(session, transfer=True)
+            if self._exiting:
+                return self._retire(self._exiting.pop(), transfer=True)
             if not self.resting:
                 msg = f"MindRoom reached its limit of {self.max_processes} {self._label} processes. Try again shortly."
                 raise ProviderUnavailable(msg, provider=provider)
@@ -207,15 +200,9 @@ class SessionRegistry[Session: LiveProcess]:
             self.retire(other)
         return session
 
-    def retire(
-        self,
-        session: Session,
-        *,
-        error: BaseException | None = None,
-        conversation: str | None = None,
-    ) -> asyncio.Future[None]:
-        """Close a process once; the given conversation may inherit its slot while it exits."""
-        retirement = self._retire(session, transfer=False, conversation=conversation)
+    def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
+        """Close a process once; its slot can be reserved by a start waiting for the close."""
+        retirement = self._retire(session, transfer=False)
         if isinstance(error, ProviderError):
             error.session_retirement = retirement
         return retirement
@@ -224,20 +211,12 @@ class SessionRegistry[Session: LiveProcess]:
         for key in [key for key, resting in self.resting.items() if resting is session]:
             del self.resting[key]
 
-    def _retire(
-        self,
-        session: Session,
-        *,
-        transfer: bool,
-        conversation: str | None = None,
-    ) -> asyncio.Future[None]:
-        if transfer:
-            self._handoffs.pop(session, None)
+    def _retire(self, session: Session, *, transfer: bool) -> asyncio.Future[None]:
         if session._closing is None:
             self._forget_rest(session)
             self.live.remove(session)
-            if conversation is not None:
-                self._handoffs[session] = conversation
+            if not transfer:
+                self._exiting.add(session)
 
             async def close() -> None:
                 try:
@@ -246,8 +225,9 @@ class SessionRegistry[Session: LiveProcess]:
                     if session._owner is not None:
                         del session._owner[session]
                         session._owner = None
-                    # A claimed handoff now belongs to the startup waiting for this close.
-                    if not transfer and (conversation is None or self._handoffs.pop(session, None) is not None):
+                    # If a start took this slot, only that start can release it.
+                    if session in self._exiting:
+                        self._exiting.remove(session)
                         self._slots -= 1
 
             session._closing = create_background_task(

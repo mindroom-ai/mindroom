@@ -101,6 +101,8 @@ from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
+from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_sdk_process import ClaudeProcess
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -142,6 +144,7 @@ if TYPE_CHECKING:
     import httpx
 
     from mindroom.llm.provider import ModelProvider, StopReason
+    from mindroom.providers.claude_code.session import LiveSession
     from tests.providers.golden_support import SentRequest
 
 _ID = ModelIdentity(id="scripted-model", provider="Synthetic")
@@ -1377,6 +1380,82 @@ async def test_pre_reply_claude_code_uses_the_live_process_or_falls_back_to_xml(
             log.get("fork_skip_reason") == "no_matching_live_session" and log.get("compaction_strategy") == "xml"
             for log in logs
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_parked", [False, True], ids=["other-active", "other-parked"])
+async def test_timed_out_claude_code_fork_leaves_its_slot_to_the_real_xml_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_parked: bool,
+) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 2)
+    other = fake_cli(tmp_path / "other", {"turns": [text_turn("Unrelated reply.")]})
+    xml_summary = formatted_summary("Summary of the XML history")
+    cli = fake_cli(
+        tmp_path / "fork",
+        {"turns": [text_turn("Stored answer", usage={"cache_creation_input_tokens": 6_000}), [{"wait": True}]]},
+        {"turns": [text_turn(xml_summary)]},
+    )
+    model = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=(*_SYS, _msg("user", "First request")), tools=(_TOOL,))
+    closing, release, xml_starting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    close, start = ClaudeProcess.close, SESSIONS.start
+
+    async with temporary_storage_live_sessions(other.storage_root), temporary_storage_live_sessions(cli.storage_root):
+        await complete(other.provider(execution_identity=CONVERSATION), base)
+        [(other_key, other_session)] = SESSIONS.resting.items()
+        if not other_parked:
+            assert SESSIONS.claim(other_key) is other_session
+        parked = SESSIONS.resting.copy()
+        prior = (await complete(model, base)).message
+        [candidate] = set(SESSIONS.resting.values()) - {other_session}
+        stamp_request_identity(prior, model, base)
+        run = _completed_run("r1", messages=[base.messages[-1], prior])
+        summarizer = _summarizer(model, timeout_s=2)
+        fork = SummaryFork(
+            RequestSizer(model, "claude_code"),
+            replace(base, messages=(*base.messages, prior)),
+            100_000,
+            4_096,
+            False,
+        )
+
+        async def hold_fork_close(process: ClaudeProcess) -> None:
+            if process is candidate.process:
+                closing.set()
+                await release.wait()
+            await close(process)
+
+        async def observe_xml_start(**kwargs: Any) -> LiveSession:  # noqa: ANN401 - forward SDK launch options
+            xml_starting.set()
+            return await start(**kwargs)
+
+        monkeypatch.setattr(ClaudeProcess, "close", hold_fork_close)
+        monkeypatch.setattr(SESSIONS, "start", observe_xml_start)
+        with capture_logs() as logs:
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+                try:
+                    summary = tasks.create_task(
+                        summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, fork=fork)),
+                    )
+                    await closing.wait()
+                    await xml_starting.wait()
+                    assert not summary.done()
+                    assert (len(cli.events("spawn")), SESSIONS.resting, SESSIONS._slots) == (1, parked, 2)
+                finally:
+                    release.set()
+        assert SESSIONS.resting == parked
+
+    assert SESSIONS._slots == 0
+    chunk = summary.result()
+    assert chunk is not None
+    assert chunk.summary == xml_summary
+    assert any(log.get("fork_fallback_reason") == "timeout" and log.get("compaction_strategy") == "xml" for log in logs)
+    _, directive, xml = cli.events("user")
+    assert "CONTEXT COMPACTION" in directive["content"][0]["text"]
+    assert "Stored answer" in xml["content"][0]["text"]
 
 
 @pytest.mark.asyncio

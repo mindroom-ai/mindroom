@@ -128,12 +128,14 @@ class _Runtime:
                     await self.client.stop()
             except Exception:
                 try:
-                    await self.client.force_stop()
+                    async with asyncio.timeout(_STOP_SECONDS):
+                        await self.client.force_stop()
                 except Exception:
                     logger.warning("github_copilot_runtime_stop_failed")
             finally:
                 # The session's config directory is inside scratch, so no SDK deletion is needed.
-                await asyncio.to_thread(_remove_scratch, self.scratch)
+                async with asyncio.timeout(_STOP_SECONDS):
+                    await asyncio.to_thread(_remove_scratch, self.scratch)
 
 
 def _remove_scratch(scratch: Path) -> None:

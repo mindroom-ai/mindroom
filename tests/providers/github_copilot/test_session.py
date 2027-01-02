@@ -12,6 +12,7 @@ from copilot import CopilotClient, CopilotSession, GetAuthStatusResponse, JsonRp
 from copilot._jsonrpc import JsonRpcClient
 from copilot.rpc import ServerRpc
 
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ToolSpec
 from mindroom.providers import live_sessions
@@ -137,6 +138,67 @@ async def test_evicts_oldest_idle_before_parked_without_evicting_active(
     assert clients.lifecycle[-2:] == [("stop", 1), ("start", 4)]
 
 
+@pytest.mark.parametrize("outcome", ["launch-fails", "close-fails", "cancelled"])
+async def test_only_one_copilot_start_takes_an_exiting_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    outcome: str,
+) -> None:
+    """A failed or abandoned successor releases its reservation exactly once."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release, reserving = session.LiveSession.close, asyncio.Event(), asyncio.Event()
+
+    async def successor_start() -> LiveSession:
+        reserving.set()
+        return await _start(tmp_path)
+
+    async def hold_close(process: LiveSession) -> None:
+        if process is old:
+            await release.wait()
+        await close(process)
+        if process is old and outcome == "close-fails":
+            msg = "Close failed after stopping the runtime."
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    successor = asyncio.create_task(successor_start())
+    try:
+        await asyncio.wait_for(reserving.wait(), timeout=2)
+        assert not successor.done()
+        assert SESSIONS._slots == 1
+        assert clients.lifecycle == [("start", 0)]
+        with pytest.raises(ProviderUnavailable, match="limit of 1"):
+            await _start(tmp_path)
+        if outcome == "cancelled":
+            successor.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await successor
+            assert SESSIONS._slots == 1
+        elif outcome == "launch-fails":
+            clients.auth = GetAuthStatusResponse(False)
+    finally:
+        release.set()
+        _, result = await asyncio.gather(retirement, successor, return_exceptions=True)
+    expected_error = {
+        "close-fails": RuntimeError,
+        "launch-fails": AuthenticationFailed,
+        "cancelled": asyncio.CancelledError,
+    }[outcome]
+    assert isinstance(result, expected_error)
+    await wait_for_background_tasks(owner=SESSIONS)
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
+    if outcome == "close-fails":
+        assert clients.lifecycle == [("start", 0), ("stop", 0)]
+    else:
+        assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1), ("stop", 1)]
+    clients.auth = GetAuthStatusResponse(True)
+    assert await _start(tmp_path) in SESSIONS.live
+    assert SESSIONS._slots == 1
+
+
 async def test_idle_and_parked_sessions_have_distinct_expiry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -178,6 +240,37 @@ async def test_close_detaches_and_removes_scratch_without_delete_rpc(tmp_path: P
     request.assert_any_await("session.detach", {"sessionId": session_id})
     assert clients.lifecycle == [("start", 0), ("stop", 0)]
     assert not scratch.exists()
+
+
+@pytest.mark.usefixtures("clients")
+async def test_forced_copilot_shutdown_cannot_hold_a_slot_indefinitely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if SDK force-stop cleanup stalls, release the slot after the deadline."""
+    live = await _start(tmp_path)
+    force_stopping, release = asyncio.Event(), asyncio.Event()
+
+    async def stop() -> None:
+        msg = "Graceful stop failed."
+        raise RuntimeError(msg)
+
+    async def force_stop() -> None:
+        force_stopping.set()
+        await release.wait()
+
+    monkeypatch.setattr(session, "_STOP_SECONDS", 0.05)
+    monkeypatch.setattr(live._runtime.client, "stop", stop)
+    monkeypatch.setattr(live._runtime.client, "force_stop", force_stop)
+    retirement = SESSIONS.retire(live)
+    try:
+        await asyncio.wait_for(asyncio.shield(retirement), timeout=1)
+    finally:
+        release.set()
+        await retirement
+    assert force_stopping.is_set()
+    assert SESSIONS._slots == 0
+    assert not list((tmp_path / "github_copilot").iterdir())
 
 
 async def test_stdio_close_wakes_a_waiting_consumer(tmp_path: Path, clients: _Clients) -> None:
