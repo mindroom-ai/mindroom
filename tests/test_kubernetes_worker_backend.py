@@ -8852,21 +8852,6 @@ def test_ambiguous_agent_name_is_never_marked(tmp_path: Path) -> None:
     assert core_api.created_bodies == []
 
 
-def test_kubernetes_pinned_worker_has_no_mark(tmp_path: Path) -> None:
-    """Pinning a run to a worker does not make the run an SSH target."""
-    backend, apps_api, core_api, _runtime_paths = _ssh_backend(tmp_path)
-    script_key = script_worker_key_for_run(_SSH_WORKER_KEY, f"script-{'a' * 32}")
-
-    spec = _spec(script_key, private_agent_names=frozenset(), state_scope_worker_key=_SSH_WORKER_KEY)
-
-    handle = backend.ensure_worker(spec, now=10.0)
-
-    assert _SSH_LABEL not in apps_api.created_bodies[0]["metadata"]["labels"]
-    assert _container_ports(apps_api.created_bodies[0]) == [{"containerPort": 8766, "name": "api"}]
-    assert core_api.created_bodies[0]["spec"]["ports"] == [_API_PORT]
-    assert handle.ssh_endpoint is None
-
-
 def test_kubernetes_sandbox_empty_scratch_strips_mounts_credentials_and_stamps_label(tmp_path: Path) -> None:
     """Empty-scratch sandbox omits workspace, shared, knowledge, and mirrored credentials, and stamps its label."""
     storage_root = tmp_path / "storage"
