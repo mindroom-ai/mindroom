@@ -557,10 +557,8 @@ def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
         if isinstance(extra_body := params.get("extra_body"), Mapping):
             params["extra_body"] = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
         _with_encrypted_reasoning(params)
-    if request.native_compaction is not None:
-        params["context_management"] = [
-            {"type": "compaction", "compact_threshold": request.native_compaction.threshold},
-        ]
+    if (native := request.native_compaction) is not None and native.threshold is not None:
+        params["context_management"] = [{"type": "compaction", "compact_threshold": native.threshold}]
 
 
 def _without_text_format(params: dict[str, Any]) -> dict[str, Any]:

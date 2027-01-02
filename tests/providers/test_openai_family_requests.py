@@ -1385,6 +1385,11 @@ def test_responses_context_identifies_the_replay_route_not_the_trigger_threshold
     request = ModelRequest(messages=_messages("Monday"), native_compaction=native)
     key = adapter.context_key(request)
     assert key == adapter.context_key(replace(request, native_compaction=replace(native, threshold=2048)))
+    without_trigger = replace(native, threshold=None)
+    assert key == adapter.context_key(replace(request, native_compaction=without_trigger))
+    body = _request(adapter, _messages("Monday"), native_compaction=native)
+    assert body.pop("context_management") == [{"type": "compaction", "compact_threshold": 1024}]
+    assert body == _request(adapter, _messages("Monday"), native_compaction=without_trigger)
     assert key == adapter.context_key(replace(request, portable_replay=True, compact_on_demand=True))
     assert key != adapter.context_key(replace(request, native_compaction=replace(native, route="other")))
     assert key != adapter.context_key(replace(request, overrides=RequestOverrides(prompt_cache=False)))

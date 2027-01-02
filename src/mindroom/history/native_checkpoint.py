@@ -250,7 +250,7 @@ async def compact_native_scope(
         )
         raise ConversationChangedError
     idle = warm_clock is not None
-    request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
+    request = compaction_fork_request(fork.request, warm_only=idle, on_demand=True)
     sent = request if warm_clock is None else pin_warm_dispatch(fork, request, warm_clock)[0]
     if sent is None:
         return None

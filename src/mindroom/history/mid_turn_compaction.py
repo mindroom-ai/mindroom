@@ -69,6 +69,7 @@ from mindroom.llm.messages import (
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
+from mindroom.native_compaction import turn_replay_basis
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.summary_rows import FoldBasis
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -386,6 +388,11 @@ def mid_turn_compaction_hook(
 
     async def hook(state: LoopState) -> RequestDecision:
         await _prepare_request(compaction, state)
+        # A fold or pruning can turn off native replay before the next answer.
+        if (scope_fold := compaction.scope_fold) is not None:
+            store, session = scope_fold
+            key = warm_frame_key(store.identity_key, owner_scope(session), session.session_id)
+            remember_fork_frame(key, state.request())
         return SendRequest()
 
     return hook
@@ -533,9 +540,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
-    if scope_fold is not None:
-        store, session = scope_fold
-        remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), live_request)
     requested = request is not None
 
     def take_request() -> MidTurnCompactionRequest | None:
@@ -752,7 +756,6 @@ async def _prune_before_fold(
         return None
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)
-    remember_fork_frame(warm_frame_key(store.identity_key, owner_scope(session), session.session_id), trial_request)
     return trial
 
 
@@ -789,18 +792,37 @@ def _watch_fork_send(live_request: ModelRequest, request: MidTurnCompactionReque
     return replace(live_request, on_send=on_send)
 
 
-def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: bool) -> SummaryFork | None:
+async def _mid_turn_fork(
+    policy: _Policy,
+    live_request: ModelRequest,
+    layout: _Layout,
+    basis: FoldBasis | None = None,
+) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
     # A warm fork would send on the turn-start provider, even if the live model has the same identity.
     if policy.reloaded or plan.compaction_context_window is None:
         return None
+    native_basis = None
+    if (native := live_request.native_compaction) is not None and (basis is not None or not layout.history):
+        # The frozen runs prove the history prefix; in-turn checkpoints must cover that same prefix.
+        covered = await asyncio.to_thread(
+            turn_replay_basis,
+            basis.summary if basis is not None else None,
+            basis.runs if basis is not None else (),
+            [message for message in live_request.messages if not message.from_history],
+            native.route,
+            require_known_basis=True,
+        )
+        if covered and covered == native.basis:
+            native_basis = covered
     return SummaryFork(
         sizer=policy.sizer,
         request=live_request,
         context_window=plan.compaction_context_window,
         reserve_tokens=plan.reserve_tokens,
         mid_turn=True,
-        prompt_kept=prompt_kept,
+        native_basis=native_basis,
+        prompt_kept=layout.prompt_remains,
     )
 
 
@@ -924,7 +946,7 @@ async def _compact_run_local(
         ),
         layout.previous_run_local_summary,
         snapshots,
-        fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
+        fork=await _mid_turn_fork(policy, live_request, layout),
         max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
         model=compaction.model,
         validate_final_summary=validate_final_summary,
@@ -1018,7 +1040,7 @@ async def _compact_scope(
         ),
         has_fallback=bool(active_model and active_model.fallbacks) or has_in_turn_fallback(messages),
     )
-    fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains) if basis_matches else None
+    fork = await _mid_turn_fork(policy, live_request, layout, basis) if basis_matches else None
     if not basis_matches and not policy.reloaded:
         logger.info(
             "Mid-turn compaction fork skipped; falling back to XML summary",
