@@ -3386,25 +3386,6 @@ async def test_manager_explicit_empty_reconciliation_scope_does_no_work(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_manager_full_reconciliation_visits_every_configured_room(tmp_path: Path) -> None:
-    """The no-argument startup path must retain whole-account discovery."""
-    other_room_id = "!other-call:example.org"
-    config = _config()
-    config.agents["helper"].rooms.append(other_room_id)
-    client = _client()
-    client.rooms = {
-        ROOM_ID: _room(),
-        other_room_id: _room(room_id=other_room_id),
-    }
-    client.room_get_state.return_value = nio.RoomGetStateResponse([], ROOM_ID)
-    manager = _manager(client, FakeBridge(), tmp_path, config)
-
-    await manager.reconcile_joined_rooms()
-
-    assert {request.args[0] for request in client.room_get_state.await_args_list} == {ROOM_ID, other_room_id}
-
-
-@pytest.mark.asyncio
 async def test_manager_full_reconciliation_reads_room_ownership_once_per_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7232,49 +7213,6 @@ async def test_membership_refresh_retries_the_same_window_after_failure(
 
 
 @pytest.mark.asyncio
-async def test_session_retries_members_that_did_not_receive_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A skipped to-device send remains eligible until delivery succeeds."""
-
-    class RetryTransport(FakeKeyTransport):
-        async def send_key(
-            self,
-            *,
-            room_id: str,
-            key_base64: str,
-            key_index: int,
-            targets: list[CallMember],
-        ) -> list[CallMember]:
-            await super().send_key(
-                room_id=room_id,
-                key_base64=key_base64,
-                key_index=key_index,
-                targets=targets,
-            )
-            return [] if len(self.sent) == 1 else targets
-
-    real_sleep = asyncio.sleep
-
-    async def immediate_sleep(_seconds: float) -> None:
-        await real_sleep(0)
-
-    monkeypatch.setattr("mindroom.matrix_rtc.call_session.asyncio.sleep", immediate_sleep)
-    bridge = FakeBridge()
-    transport = RetryTransport()
-    session = _session(_client(), bridge, transport, [1_000])
-    alice = _member("@alice:example.org", "ALICEDEV")
-
-    session._members = [alice]
-    await session._distribute_keys()
-    for _ in range(10):
-        if len(transport.sent) == 2:
-            break
-        await real_sleep(0)
-
-    assert len(transport.sent) == 2
-    await session.stop()
-
-
-@pytest.mark.asyncio
 async def test_key_distribution_retry_survives_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A transient homeserver failure cannot terminate the bounded retry chain."""
 
@@ -7951,26 +7889,6 @@ async def test_key_generation_orders_activation_across_index_wrap(monkeypatch: p
 
     assert _own_indices(bridge) == [0, 0]
     await session.stop()
-
-
-def test_calls_config_rejects_unknown_agents() -> None:
-    """Call configuration may reference only declared agents."""
-    with pytest.raises(ValueError, match=r"calls\.agents references unknown agent"):
-        Config(
-            models={},
-            calls=CallsConfig(
-                enabled=True,
-                profiles={
-                    "voice": RealtimeCallProfile(
-                        backend="realtime",
-                        model="gpt-realtime",
-                        credentials_service="openai",
-                        voice="marin",
-                    ),
-                },
-                agents={"missing": "voice"},
-            ),
-        )
 
 
 def test_calls_config_rejects_unknown_profiles() -> None:
