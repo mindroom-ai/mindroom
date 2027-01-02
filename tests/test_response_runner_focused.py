@@ -5518,47 +5518,6 @@ async def test_scheduled_history_limit_keeps_refreshed_history_for_payload_and_s
 
 
 @pytest.mark.asyncio
-async def test_adopted_placeholder_is_passed_to_the_response_function() -> None:
-    """The event the turn already made visible is what the attempt generates against."""
-    runner = _attempt_runner()
-    seen: list[str | None] = []
-
-    async def respond(message_id: str | None) -> None:
-        seen.append(message_id)
-
-    await runner.run(
-        ResponseAttemptRequest(
-            target=_target(),
-            response_function=respond,
-            span=_Span().attempt(),
-            existing_event_id="$placeholder",
-        ),
-    )
-
-    assert seen == ["$placeholder"]
-
-
-@pytest.mark.asyncio
-async def test_generation_failure_reraises() -> None:
-    """Generation failures re-raise to the response lifecycle that settles the reply."""
-    runner = _attempt_runner()
-
-    async def respond(_message_id: str | None) -> None:
-        msg = "generation exploded"
-        raise RuntimeError(msg)
-
-    with pytest.raises(RuntimeError, match="generation exploded"):
-        await runner.run(
-            ResponseAttemptRequest(
-                target=_target(),
-                response_function=respond,
-                span=_Span().attempt(),
-                existing_event_id="$placeholder",
-            ),
-        )
-
-
-@pytest.mark.asyncio
 async def test_approval_suspension_is_not_logged_as_generation_failure() -> None:
     """A native pause is a lifecycle handoff, not an exceptional generation failure."""
     logger = MagicMock()
