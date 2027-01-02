@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
@@ -34,12 +35,15 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANS
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.runs import RunStatus
+from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.redaction import REDACTED
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.tool_jobs import approvals, execution, results
+from mindroom.tool_jobs import runtime as runtime_module
+from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.consumption import (
     ConsumptionOwner,
     consume_tool_job,
@@ -106,6 +110,7 @@ from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     NewerMessageWaits,
     ProcessRuntime,
+    ResolvingMembership,
     SpanRecorder,
     always_owned,
     call_job_tool,
@@ -119,6 +124,7 @@ from tests.tool_job_helpers import (
     saved_jobs,
     saved_payload,
     start_job,
+    tool_job_journal,
     tool_job_runtime,
     toolkit_job_tools,
     wait_for_status,
@@ -1757,6 +1763,95 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("resolution", "error"),
+    [
+        ("member", None),
+        ("member_without_publication", None),
+        ("not_member", "Tool job is not available in this conversation."),
+        ("tool_revoked", "Tool job is not available in this conversation."),
+        ("pending", "Room membership is still loading; try again shortly."),
+    ],
+)
+async def test_fresh_tool_call_waits_for_requester_membership(
+    tmp_path: Path,
+    resolution: str,
+    error: str | None,
+) -> None:
+    """A queued call only runs after membership grants it; a refusal fails the call, not the reply."""
+    waiting = asyncio.Event()
+
+    class Membership(ResolvingMembership):
+        waits = 0
+
+        async def wait_for_publication(self) -> None:
+            self.waits += 1
+            assert coordinator.runtime.retained_jobs() == ()
+            waiting.set()
+            try:
+                await super().wait_for_publication()
+            except asyncio.CancelledError:
+                if resolution == "member_without_publication":
+                    # The grant can become allowed without a publication that wakes this wait.
+                    self.state = "member"
+                raise
+
+        def resolve(self) -> None:
+            self.state = "member" if resolution == "tool_revoked" else resolution
+            self._publish(self.snapshot)
+
+    config, paths, owner = _owner_probe_turn(tmp_path)
+    config.agents["leader"].access = ResponderAccessConfig(current_room_members=True)
+    membership = Membership()
+    journal = tool_job_journal(paths.storage_root)
+    coordinator = ToolJobRuntimeCoordinator(paths, lambda: config, lambda _name: None, membership, lambda: journal)
+    model = ScriptedModel([calls(tool_call("touch", "call-touch")), answer("done")])
+
+    with registered_toolkit("owner_probe", _OwnerProbe):
+        context = _delegate_runtime_context(config, paths, execution_identity=owner)
+        toolkit = get_tool_by_name(
+            "owner_probe",
+            paths,
+            worker_target=None,
+            runs_in_worker=False,
+            tools=builtin_tool_registry(),
+        )
+        tools = toolkit_job_tools(toolkit, authored_name="owner_probe", snapshot=authority_snapshot(config, "leader"))
+
+        async def reply() -> RunRecord:
+            async with execution_resources():
+                with tool_runtime_context(context):
+                    return await run_job_turn(job_actor(*tools.values()), model, "Touch it")
+
+        try:
+            await coordinator.initialize()
+            register_background_runtime(paths, coordinator.runtime)
+            async with asyncio.TaskGroup() as group:
+                record_task = group.create_task(reply())
+                wait_task = group.create_task(waiting.wait())
+                done, _ = await asyncio.wait({record_task, wait_task}, return_when=asyncio.FIRST_COMPLETED)
+                if wait_task not in done:
+                    pytest.fail(
+                        f"Reply finished without waiting for membership: {record_task.result().tools[0].result}",
+                    )
+                if resolution == "tool_revoked":
+                    config.agents["leader"].tools = []
+                if resolution != "member_without_publication":
+                    membership.resolve()
+            record = record_task.result()
+            assert (record.status, record.content) == (RunStatus.completed, "done")
+            [tool] = record.tools
+            assert (tool.is_error, tool.result) == (error is not None, error or "touched")
+            assert len(await saved_jobs(paths.storage_root)) == int(error is None)
+            if resolution != "pending":
+                assert membership.waits == 1
+        finally:
+            await coordinator.stop()
+            await journal.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refusal", ["start", "authority"])
 async def test_a_refused_job_fails_its_call_not_the_reply(
     tmp_path: Path,
@@ -1765,7 +1860,7 @@ async def test_a_refused_job_fails_its_call_not_the_reply(
 ) -> None:
     """A call the job runtime refuses fails as that call; the run goes on.
 
-    The runtime refuses the job while room membership re-resolves, or the call's authority before admission, as after
+    The runtime denies the job at admission, or the call's authority before admission, as after
     a reload removed its toolkit while the model was answering.
     """
     ran: list[str] = []
@@ -2464,32 +2559,39 @@ async def test_refusal_cleanup_preserves_start_error_when_has_job_fails(
 
 
 @pytest.mark.asyncio
-async def test_refusal_cleanup_shields_has_job_and_refused_across_repeated_cancellation(
+async def test_cancelling_a_call_waiting_for_membership_shields_its_refusal_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A second cancellation while has_job is in flight still completes job.refused() inside one shielded task."""
-    context, runtime = await _managed_context(tmp_path)
+    """A cancelled admission owns no job, and another cancellation cannot interrupt its preparation cleanup."""
+    monkeypatch.setattr(runtime_module, "_MEMBERSHIP_CATCH_UP_SECONDS", JOB_TEST_TIMEOUT)
     refused_log: list[str] = []
     _patch_refusable_call_job(monkeypatch, refused_log)
-    start_entered = asyncio.Event()
+    waiting_for_membership = asyncio.Event()
     has_job_entered = asyncio.Event()
     release_has_job = asyncio.Event()
 
     async def write_note() -> str:
         return "never"
 
-    async def hanging_start(*_args: object, **_kwargs: object) -> Never:
-        start_entered.set()
+    async def wait_for_membership() -> None:
+        waiting_for_membership.set()
         await asyncio.Event().wait()
-        raise AssertionError
 
     async def slow_has_job(_job_id: str) -> bool:
         has_job_entered.set()
         await release_has_job.wait()
         return False
 
-    monkeypatch.setattr(runtime, "start", hanging_start)
+    paths = _runtime_paths(tmp_path)
+    context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
+    runtime = await tool_job_runtime(
+        tmp_path,
+        grant=lambda _job: "pending",
+        wait_for_membership=wait_for_membership,
+    )
+    pin_background_tool_jobs(context.config, paths)
+    register_background_runtime(paths, runtime)
     monkeypatch.setattr(runtime, "has_job", slow_has_job)
     model = ScriptedModel([calls(tool_call("write_note", "c-cancel")), answer("done")])
 
@@ -2500,7 +2602,7 @@ async def test_refusal_cleanup_shields_has_job_and_refused_across_repeated_cance
 
     try:
         turn_task = asyncio.create_task(run_turn())
-        await asyncio.wait_for(start_entered.wait(), timeout=JOB_TEST_TIMEOUT)
+        await asyncio.wait_for(waiting_for_membership.wait(), timeout=JOB_TEST_TIMEOUT)
         turn_task.cancel()
         await asyncio.wait_for(has_job_entered.wait(), timeout=JOB_TEST_TIMEOUT)
         turn_task.cancel()
@@ -2510,5 +2612,6 @@ async def test_refusal_cleanup_shields_has_job_and_refused_across_repeated_cance
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(turn_task, timeout=JOB_TEST_TIMEOUT)
         assert refused_log == ["refused"]
+        assert await saved_jobs(tmp_path) == {}
     finally:
         await runtime.shutdown()
