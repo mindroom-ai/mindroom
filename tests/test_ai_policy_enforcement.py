@@ -238,7 +238,7 @@ async def test_retained_provider_denies_revoked_primary_in_cooldown(
 
     monkeypatch.setattr(registry, "_build_adapter", build)
     provider = registry.build_model_provider(config, runtime_paths, "primary")
-    cooldown_key = registry._cooldown_key(config, "primary", runtime_paths=runtime_paths)
+    cooldown_key = registry.model_cooldown_key(config, "primary", runtime_paths=runtime_paths)
     monkeypatch.setitem(fallback_stage._COOLDOWN_UNTIL, cooldown_key, float("inf"))
     live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
     request = ModelRequest(messages=(Message(role="user", content="test"),))

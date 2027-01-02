@@ -45,6 +45,7 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
+from mindroom.history.summary_fork import SummaryFork
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -1204,6 +1205,7 @@ def _native_scope_fixture(
     reported_tokens: int = 22_000,
     large_tool_output: bool = False,
     prefix_text: str = _LONG_PREFIX,
+    fallback_model: str | None = None,
 ) -> tuple[Config, ScopeSessionContext, ModelRequest]:
     config, _paths = _make_config(
         tmp_path,
@@ -1234,16 +1236,19 @@ def _native_scope_fixture(
         content="Completed as requested.",
         created_at=_WARM_AT,
         metrics=MessageMetrics(tokens=counts, context=counts),
+        meta=MessageMeta(fallback_model=fallback_model),
         provider_data={"claude_blocks": [{"type": "text", "text": "Completed as requested."}]},
     )
     run = _completed_run("anchor", messages=[current, answer])
-    record_native_checkpoint(answer, [], replace(native, basis=replay_basis(None, [earlier])))
+    if fallback_model is None:
+        record_native_checkpoint(answer, [], replace(native, basis=replay_basis(None, [earlier])))
     if checkpoint_basis is not None:
         checkpoint = {"type": "compaction", "content": "Earlier work."}
         basis = None if checkpoint_basis == "unknown" else checkpoint_basis
         record_native_checkpoint(earlier.messages[-1], [checkpoint], replace(native, basis=basis))
     warm = ModelRequest(messages=(*earlier.messages, current), native_compaction=native, portable_replay=True)
-    stamp_request_identity(answer, model, warm)
+    sent = warm if fallback_model is None else replace(warm, native_compaction=None, fallback_model=fallback_model)
+    stamp_request_identity(answer, model, sent)
     _stamp_model(answer, model.identity)
     session = _session("session", runs=[earlier, run])
     db = create_agent_state_storage("test_agent", tmp_path)
@@ -1267,6 +1272,7 @@ def _direct_claude_scope(
     reported_tokens: int = 22_000,
     prefix_text: str = _LONG_PREFIX,
     large_tool_output: bool = False,
+    fallback_model: str | None = None,
 ) -> tuple[ClaudeProvider, NativeCompactionReplay, Config, ScopeSessionContext, ModelRequest]:
     model = route_provider("anthropic", tmp_path, wire)
     native = native_settings(model, threshold=threshold)
@@ -1278,6 +1284,7 @@ def _direct_claude_scope(
         reported_tokens=reported_tokens,
         prefix_text=prefix_text,
         large_tool_output=large_tool_output,
+        fallback_model=fallback_model,
     )
     return model, native, config, context, warm
 
@@ -1785,17 +1792,23 @@ async def test_foreground_claude_does_not_dispatch_a_tiny_or_oversized_prefix(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize(("signed", "fallback_model"), [(True, None), (False, None), (True, "spare")])
 async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     signed: bool,
+    fallback_model: str | None,
 ) -> None:
     """Exceeding the trigger schedules native compaction first, even below the replay limit."""
     returned = _SIGNED if signed else {**_SIGNED, "signature": ""}
     wire = Wire(httpx.Response(200, json=claude_message([returned], stop_reason="compaction")))
-    model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
+    model, native, config, context, _warm = _direct_claude_scope(
+        tmp_path,
+        wire,
+        threshold=10_000,
+        fallback_model=fallback_model,
+    )
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
     lifecycle = RecordingCompactionLifecycle()
@@ -1819,6 +1832,37 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
         assert prepared.compaction_reply_outcome == "success"
         (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
         assert "valid native compaction checkpoint" in failure.failure_reason
+
+
+@pytest.mark.asyncio
+async def test_warm_native_compaction_cannot_dispatch_on_the_wrong_alias(tmp_path: Path) -> None:
+    """Even aliases with the same upstream model may not share a warm checkpoint dispatch."""
+    wire = Wire()
+    model, native, config, context, warm = _direct_claude_scope(tmp_path, wire, fallback_model="spare")
+    session = context.session
+    assert session is not None
+    basis = replay_basis(None, session.runs)
+    prefix = replace(
+        warm,
+        messages=tuple(message for run in session.runs for message in run.messages),
+        native_compaction=replace(native, basis=basis),
+    )
+    fork = SummaryFork(request_sizer(model, config, "default"), prefix, 120_000, 1_000, mid_turn=False)
+
+    assert (
+        await native_checkpoint.compact_native_scope(
+            context,
+            _inputs(config).execution_plan,
+            fork,
+            session.runs,
+            before_tokens=22_000,
+            threshold_tokens=8_000,
+            warm_clock=lambda: _WARM_AT + 10,
+        )
+        is None
+    )
+    assert not wire.requests
+    assert not after_checkpoint_items(session.runs[-1].messages[-1], native.route)
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ records it (``llm.request_identity``).
 
 from __future__ import annotations
 
+import time
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -342,6 +343,29 @@ def test_an_answer_without_a_reported_size_leaves_an_earlier_answer_anchoring(tm
     size = _sized(tmp_path, model, later)
 
     assert size == RequestSize(_REPORTED + model.request_tokens(later, start=len(first.messages)), reported=True)
+
+
+@pytest.mark.parametrize("answered_on", [None, "spare"])
+@pytest.mark.parametrize("restart", [False, True])
+def test_usage_and_warmth_require_the_answering_alias(
+    tmp_path: Path,
+    answered_on: str | None,
+    *,
+    restart: bool,
+) -> None:
+    model = ScriptedModel([])
+    first = replace(_first(Message(role="user", content="Hi")), fallback_model=answered_on)
+    answer = _answered(model, first, "Hello")
+    answer.meta = replace(answer.meta, fallback_model=answered_on)
+    answer.created_at = time.time()
+    if restart:
+        answer = Message.from_dict(answer.to_dict())
+    later = replace(first, messages=(*first.messages, answer))
+    assert _sized(tmp_path, model, later).cache.is_warm
+    for alias in {None, "spare", "another"} - {answered_on}:
+        sized = _sized(tmp_path, model, replace(later, fallback_model=alias))
+        assert (sized.anchor_index, sized.cache.reason) == (None, "route_mismatch")
+        assert request_prefixes(model, replace(first, fallback_model=alias)) != request_prefixes(model, first)
 
 
 def test_a_native_checkpoint_bounds_the_answers_that_anchor(tmp_path: Path) -> None:

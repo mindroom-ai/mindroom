@@ -188,12 +188,19 @@ def _assess_unanchored(
     *,
     now: float,
     routing: str,
+    fallback_model: str | None,
     reason: PromptCacheReason,
 ) -> PromptCacheState:
     """An unverified prefix can't prove warmth, but a recent touch on this route can rule out coldness."""
     from mindroom.llm.request_identity import is_v2_stamp  # noqa: PLC0415 - keep llm.provider slim
 
-    same_route = [msg for msg in messages if msg.role == "assistant" and _could_match_route(msg, model.identity)]
+    same_route = [
+        msg
+        for msg in messages
+        if msg.role == "assistant"
+        and msg.meta.fallback_model == fallback_model
+        and _could_match_route(msg, model.identity)
+    ]
     # LEGACY_COMPAT: Cache stamps from before wire-derived request identity.
     # Legacy format: unversioned digests (or no stamps) on stored assistant messages.
     # Last legacy release: v2026.12.13 on main at this change; the replacement writes v2-prefixed digests.
@@ -252,7 +259,8 @@ def assess_request_prompt_cache(
     meta = newest.meta
     answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
     if (
-        is_v2_stamp(meta.request_identity)
+        meta.fallback_model == request.fallback_model
+        and is_v2_stamp(meta.request_identity)
         and prefix == meta.request_identity
         and is_v2_stamp(meta.cache_routing)
         and meta.cache_routing == routing
@@ -269,11 +277,20 @@ def assess_request_prompt_cache(
         )
     reason: PromptCacheReason = (
         "prefix_mismatch"
-        if not answered_audio
+        if meta.fallback_model == request.fallback_model
+        and not answered_audio
         and is_v2_stamp(meta.request_identity)
         and prefix is not None
         and prefix != meta.request_identity
         and (not is_v2_stamp(meta.cache_routing) or meta.cache_routing == routing)
         else "prefix_unverified"
     )
-    return _assess_unanchored(model, policy, messages[boundary + 1 :], now=now, routing=routing, reason=reason)
+    return _assess_unanchored(
+        model,
+        policy,
+        messages[boundary + 1 :],
+        now=now,
+        routing=routing,
+        fallback_model=request.fallback_model,
+        reason=reason,
+    )

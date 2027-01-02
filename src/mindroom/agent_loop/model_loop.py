@@ -67,7 +67,7 @@ from mindroom.llm.provider import (
     answering_identity,
     commits_attempt,
 )
-from mindroom.llm.request_identity import RequestDigestMemo, request_prefixes
+from mindroom.llm.request_identity import RequestDigestMemo, stamp_request_identity
 from mindroom.llm.runs import (
     RUN_LOOP_STOP_DETAIL,
     RUN_LOOP_STOP_REASON,
@@ -1197,24 +1197,6 @@ def _stamp_answering_model(record: AnyRunRecord, identity: ModelIdentity, model_
         record.model_name = model_name
 
 
-async def _stamp_request_identity(model: ModelProvider, request: ModelRequest, turn: TurnCompleted) -> None:
-    """Fill missing stamps only when the dispatched request matches the static route."""
-    meta = turn.message.meta
-    if meta.attempt_rewritten:
-        return
-    static_routing = model.cache_route_key
-    cache_routing = meta.cache_routing if meta.cache_routing is not None else static_routing
-    request_identity = meta.request_identity
-    if cache_routing != static_routing:
-        # A wrapper may have stamped its projected request using the static route before seeing the answer.
-        request_identity = None
-    elif request_identity is None:
-        # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
-        request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]
-    if request_identity != meta.request_identity or cache_routing != meta.cache_routing:
-        turn.message.meta = replace(meta, request_identity=request_identity, cache_routing=cache_routing)
-
-
 class _StoppedBeforeOutput:
     """End the loop as completed without accepting an assistant message for this request."""
 
@@ -1412,7 +1394,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             _notify_usage_updated(hooks, state)
             yield _RetryEmptyOutput(notice)
             return
-        await _stamp_request_identity(model, request, turn)
+        await stamp_request_identity(model, request, turn)
         if retry_notice is not None:
             state.staged_message_ids.discard(retry_notice.id)
         yield replace(turn, omitted_optional_tail=True) if retrying_without_tail else turn

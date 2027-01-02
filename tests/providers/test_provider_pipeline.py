@@ -234,6 +234,15 @@ async def test_a_reissue_keeps_a_stripped_requests_budget_after_a_failure_that_c
 
 
 @pytest.mark.asyncio
+async def test_an_identical_retry_on_a_stripped_fallback_is_not_rewritten() -> None:
+    request = ModelRequest(messages=[_user()], strip_encrypted_replay=True, fallback_model="spare")
+    inner = _ScriptedProvider([[_transient()], [_turn()]])
+    final = [event async for event in attempts(inner, request, lambda _error: Retry(request))][-1]
+    assert isinstance(final, TurnCompleted)
+    assert not final.message.meta.attempt_rewritten
+
+
+@pytest.mark.asyncio
 async def test_a_transient_failure_is_reissued_after_its_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.2)
     inner = _ScriptedProvider([[_transient()], [_turn()]])

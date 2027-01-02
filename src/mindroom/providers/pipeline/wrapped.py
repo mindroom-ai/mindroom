@@ -218,7 +218,7 @@ async def attempts(
         if reissue.delay_seconds:
             await asyncio.sleep(reissue.delay_seconds)
         carried = add_usage(carried, usage.settled)
-        rewritten = stripped or reissue.request is not sent
+        rewritten = (stripped and not sent.strip_encrypted_replay) or reissue.request is not sent
         request = replace(reissue.request, force_fresh_allowance=True)
         if stripped:
             request = replace(request, strip_encrypted_replay=True, retry_budget=budget)

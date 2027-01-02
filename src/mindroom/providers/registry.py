@@ -105,6 +105,7 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "model_cooldown_key",
     "model_token_counter",
     "open_extraction_provider",
     "supports_tool_free_requests",
@@ -475,7 +476,7 @@ def _build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            cooldown_key=_cooldown_key(
+            cooldown_key=model_cooldown_key(
                 config,
                 model_name,
                 runtime_paths=runtime_paths,
@@ -540,7 +541,7 @@ def _codex_owner(config: Config, paths: RuntimePaths, identity: ToolExecutionIde
     return canonical_human_requester_id(identity.requester_id, config, paths) if identity is not None else None
 
 
-def _cooldown_key(
+def model_cooldown_key(
     config: Config,
     model_name: str,
     *,
@@ -600,7 +601,7 @@ def _fallback_chain(
                 reference,
                 candidate.context_window,
                 build,
-                cooldown_key=_cooldown_key(
+                cooldown_key=model_cooldown_key(
                     config,
                     reference,
                     runtime_paths=runtime_paths,

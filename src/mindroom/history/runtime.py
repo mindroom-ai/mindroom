@@ -172,14 +172,14 @@ async def _build_scope_fork(
             runs,
             inputs,
         )
-    if template.native_compaction is not None and not native_basis:
+    if fork_only and template.native_compaction is not None and not native_basis:
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
             scope=owner_scope(session).key,
-            model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
+            model_name=plan.active_model_name,
             mid_turn=False,
-            compaction_strategy="skipped" if fork_only else "xml",
+            compaction_strategy="skipped",
             fork_skip_reason="native_basis_unproven",
         )
         return None

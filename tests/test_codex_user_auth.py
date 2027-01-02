@@ -357,7 +357,7 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
     corrupt.mkdir(parents=True)
     (corrupt / "auth.json").write_text("[]", encoding="utf-8")
     invalid = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id="@:example.org")
-    assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=invalid).endswith(
+    assert registry.model_cooldown_key(config, "default", runtime_paths=paths, execution_identity=invalid).endswith(
         ":anonymous",
     )
     for identity in (
@@ -1153,9 +1153,9 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
     alice = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
     alias = replace(alice, requester_id=_ALIAS)
     bob = replace(alice, requester_id=_BOB)
-    alice_key = registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=alice)
-    assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=bob) != alice_key
-    assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=alias) == alice_key
+    alice_key = registry.model_cooldown_key(config, "default", runtime_paths=paths, execution_identity=alice)
+    assert registry.model_cooldown_key(config, "default", runtime_paths=paths, execution_identity=bob) != alice_key
+    assert registry.model_cooldown_key(config, "default", runtime_paths=paths, execution_identity=alias) == alice_key
     bob_token = unsigned_jwt({"exp": 4102444800, "sub": "bob"})
     write_codex_auth(user_codex_home(tmp_path, _BOB), {"auth_mode": "chatgpt", "tokens": {"access_token": bob_token}})
     sent: list[str] = []
@@ -1378,7 +1378,7 @@ def test_malformed_codex_home_is_not_dashboard_eligible(tmp_path: Path, invalid_
     [account] = discover_accounts(config, paths)
     assert account.managed_credentials
     assert account.model_keys == ("default",)
-    assert not registry._cooldown_key(config, "malformed", runtime_paths=paths).endswith(":codex:shared")
+    assert not registry.model_cooldown_key(config, "malformed", runtime_paths=paths).endswith(":codex:shared")
 
 
 @pytest.mark.asyncio

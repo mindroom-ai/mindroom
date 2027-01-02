@@ -96,7 +96,8 @@ class RequestSizer:
         route = request.native_compaction.route if request.native_compaction is not None else None
         scope = self.model.capabilities.replay_reset_scope
         replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
-        anchor = self._anchor(request, prefixes, replay.boundary)
+        boundary = -1 if request.fallback_model is not None else replay.boundary
+        anchor = self._anchor(request, prefixes, boundary)
         if anchor is None and not estimate:
             return None
         cache = assess_request_prompt_cache(
@@ -104,7 +105,7 @@ class RequestSizer:
             request,
             now=time.time() if now is None else now,
             prefixes=prefixes,
-            boundary=replay.boundary,
+            boundary=boundary,
         )
         if anchor is None:
             index, context = None, None

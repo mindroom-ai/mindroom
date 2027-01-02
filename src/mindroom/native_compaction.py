@@ -343,6 +343,7 @@ def native_replay(
         if (
             reset_scope is not None
             and message.role == "assistant"
+            and message.meta.fallback_model is None
             and message.meta.encrypted_replay_reset == reset_scope
         ):
             return _NativeReplay(list(messages), encrypted_from=index, boundary=index, route=None)

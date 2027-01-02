@@ -167,7 +167,7 @@ def _latest_usage_anchor(
         case {"compaction": {"replay_plan": {"mode": "limited" | "disabled"}}}:
             return None
     last = next((msg for msg in reversed(run.messages) if msg.role == "assistant" and not msg.from_history), None)
-    if last is None or answering_identity(last, identity) != identity:
+    if last is None or last.meta.fallback_model is not None or answering_identity(last, identity) != identity:
         return None
     reported = message_context_tokens(
         last,
