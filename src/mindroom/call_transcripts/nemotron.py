@@ -22,6 +22,7 @@ from mindroom.call_transcripts.nemotron_worker import (
     RATE,
     SEPARATOR_SAMPLES,
 )
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.call_transcripts.diarization import DiarizationClip
 
 __all__ = ["Nemotron"]
+
+logger = get_logger(__name__)
 
 # Chosen on six public recordings that are not in the held-out comparison; nearby values perform alike.
 _SWITCH_COST = 1.0
@@ -64,6 +67,8 @@ class Nemotron:
         chunks, placements = await run_blocking_until_complete(_pack, clips)
         scores = await _run_worker(Path(self.model_dir), chunks)
         if scores is None:
+            # Never log the worker's own errors, which may include data from the audio or its processing.
+            logger.warning("call_remote_speaker_worker_failed")
             return None
         return await run_blocking_until_complete(_label_words, scores, clips, placements)
 
@@ -167,7 +172,7 @@ def _label_words(
         covered = max(covered, begins + clip.seconds)
         for start, end in clip.words:
             switch = _SWITCH_COST / (1 + _PAUSE_DISCOUNT * max(0.0, begins + start - spoken))
-            spoken = begins + end
+            spoken = max(spoken, begins + end)
             leader = max(range(CHANNELS), key=totals.__getitem__)
             origins.append([c if totals[c] >= totals[leader] - switch else leader for c in range(CHANNELS)])
             weight = 5 * min(max(end - start, 0.08), 0.6)

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.call_transcripts import nemotron, nemotron_worker
 from mindroom.call_transcripts.diarization import DiarizationClip, RemoteClip, attribute_remote
@@ -190,6 +191,32 @@ async def test_a_clip_inside_an_earlier_one_does_not_hide_a_later_pause(monkeypa
     monkeypatch.setattr(nemotron, "_run_worker", scores)
     result = await attribute_remote(Nemotron("/model"), [first, inside, reply])
     assert [result[key][0].remote_speaker for key in "abc"] == [1, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_clip_inside_an_earlier_one_does_not_invent_a_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Speech that ended just before the next clip still counts after a shorter clip within it."""
+    first = _clip("a", 0, "Ready? Go.", ("Ready", 0.1, 0.5), ("Go", 3.5, 3.9))
+    inside = _clip("b", 0.5, "Well?", ("Well", 0.6, 1), seconds=1)
+    reply = _clip("c", 4, "Yes.", ("Yes", 0, 0.2))
+
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return _scores((500, {3: 250}), (400, {3: 128, 5: 176}))
+
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
+    result = await attribute_remote(Nemotron("/model"), [first, inside, reply])
+    assert [result[key][0].remote_speaker for key in "abc"] == [1, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_model_is_reported(tmp_path: Path) -> None:
+    """The transcript still posts, so only the log tells an operator that the installation is broken."""
+    clip = _clip("a", 0, "Hello.", ("Hello", 0.1, 0.5), audio=_wav(4))
+    with capture_logs() as logs:
+        assert await attribute_remote(Nemotron(str(tmp_path / "missing")), [clip]) == {}
+    assert [(entry["log_level"], entry["event"]) for entry in logs] == [
+        ("warning", "call_remote_speaker_worker_failed"),
+    ]
 
 
 @pytest.mark.asyncio

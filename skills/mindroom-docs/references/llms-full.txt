@@ -7203,6 +7203,7 @@ An endpoint that returns only text cannot produce speaker labels, even if the un
 Every timed word gets its most likely speaker, including during overlap, so a label is a best guess and can be wrong when people talk at once.
 A word without a time stays with the speaker before it.
 Clips without any word times, unsupported audio, and an unavailable or busy analyzer leave the affected text under **Others** instead of dropping words or retrying transcription.
+If the analyzer cannot run, for example because a model file or package is missing, MindRoom logs `call_remote_speaker_worker_failed`.
 The pass is limited to 60 minutes of remote audio and 128 MiB per call, with 256 MiB shared across calls.
 Remote audio expires after two hours in a live call or four minutes after the call ends, even if delivery must be retried.
 Restart, reload, or disable clears retained audio without discarding the transcribed text.

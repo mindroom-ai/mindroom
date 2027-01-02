@@ -305,8 +305,6 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
     world.room.known_personal = True
     world.room.members = {ANN, world.room.personal_assistant}
     call_id = (await _ended_remote_call(world, personal_only=True)).call_id
-    if event == "timeout":
-        monkeypatch.setattr(service, "_REMOTE_PASS_SECONDS", 0.15)
     provider.gate = asyncio.Event()
     world.clock.advance(DELAY)
     await world.service.tick()
@@ -319,6 +317,10 @@ async def test_inflight_attribution_is_fenced_by_lifecycle_and_fresh_privacy(
                     await _remote_speech(world, call_id)
             elif event == "recheck":
                 provider.gate.set()
+            else:
+                loop = asyncio.get_running_loop()
+                real_time = loop.time
+                monkeypatch.setattr(loop, "time", lambda: real_time() + service._REMOTE_PASS_SECONDS + 1)
         elif event == "reload":
             world.publish_config(_config("/replacement/model"))
         elif event == "model-change":
