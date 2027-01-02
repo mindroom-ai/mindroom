@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack
 from unittest.mock import AsyncMock, Mock, create_autospec
@@ -18,6 +19,7 @@ from mindroom.llm.provider import ToolSpec
 from mindroom.providers import live_sessions
 from mindroom.providers.github_copilot import session
 from mindroom.providers.github_copilot.session import SESSIONS
+from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from tests.providers.github_copilot.fake_copilot import MODEL, auto_metadata
 
 if TYPE_CHECKING:
@@ -190,13 +192,47 @@ async def test_only_one_copilot_start_takes_an_exiting_slot(
     assert isinstance(result, expected_error)
     await wait_for_background_tasks(owner=SESSIONS)
     assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
-    if outcome == "close-fails":
-        assert clients.lifecycle == [("start", 0), ("stop", 0)]
-    else:
-        assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1), ("stop", 1)]
+    # Only a launch that failed by itself got as far as starting a runtime.
+    started = [("start", 1), ("stop", 1)] if outcome == "launch-fails" else []
+    assert clients.lifecycle == [("start", 0), ("stop", 0), *started]
     clients.auth = GetAuthStatusResponse(True)
     assert await _start(tmp_path) in SESSIONS.live
     assert SESSIONS._slots == 1
+
+
+@pytest.mark.parametrize("one_shot", [False, True])
+async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    *,
+    one_shot: bool,
+) -> None:
+    """The next request gets the slot, rather than a limit error caused by a request nobody waits for."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path / "old")
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    storage = temporary_storage_live_sessions(tmp_path) if one_shot else nullcontext()
+    async with storage:
+        cancelled = asyncio.create_task(_start(tmp_path))
+        await asyncio.sleep(0)
+        assert not SESSIONS._exiting
+        cancelled.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        await retirement
+        following = await _start(tmp_path / "following")
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+    assert SESSIONS.live == {following}
+    assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1)]
 
 
 async def test_idle_and_parked_sessions_have_distinct_expiry(

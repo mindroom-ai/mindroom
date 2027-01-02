@@ -39,6 +39,11 @@ class LiveProcess:
         """Whether the registry may offer this process to a continuation."""
         return True
 
+    @property
+    def closed(self) -> bool:
+        """Whether teardown has ended, successfully or not."""
+        return self._closing is not None and self._closing.done()
+
     async def close(self) -> None:
         """Release the provider's process and its resources within a bounded time."""
         raise NotImplementedError
@@ -91,19 +96,25 @@ class SessionRegistry[Session: LiveProcess]:
     ) -> Session | None:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
         owned = _OWNED_BY_ROOT.get(storage_root)
-        freed = self._reserve(provider, replaces)
+        exiting = self._reserve(provider, replaces)
         task = create_background_task(
-            self._launch(provider, launch, freed, owned),
+            self._launch(provider, launch, exiting, owned),
             name=f"{self._route}_start",
             owner=self,
             context=Context(),
             log_exceptions=False,
         )
+
+        def stop_waiting() -> None:
+            if exiting is not None and not exiting.closed:
+                task.cancel()  # Nothing has started yet.
+
         try:
             if owned is not None:
-                return await wait_for_future_until_complete(task)
+                return await wait_for_future_until_complete(task, on_cancel=stop_waiting)
             return await asyncio.shield(task)
         except asyncio.CancelledError:
+            stop_waiting()
             # Provider startup may allocate a process on a worker thread and cannot be interrupted safely.
             if owned is None:
                 task.add_done_callback(self._abandon, context=Context())
@@ -119,13 +130,13 @@ class SessionRegistry[Session: LiveProcess]:
         self,
         provider: str,
         launch: Callable[[], Awaitable[Session | None]],
-        freed: asyncio.Future[None] | None,
+        exiting: Session | None,
         owned: _OwnedSessions | None,
     ) -> Session | None:
         session = None
         try:
-            if freed is not None:
-                await freed
+            if exiting is not None:
+                await self._retire(exiting, transfer=True)
             session = await launch()
             if session is not None:
                 if self._shutting_down:
@@ -142,25 +153,31 @@ class SessionRegistry[Session: LiveProcess]:
                     if session is not None:
                         await session.close()
                 finally:
-                    self._slots -= 1
+                    if exiting is None or exiting.closed:
+                        self._slots -= 1
+                    else:  # Cancelled while waiting, so the process that is still closing keeps its slot.
+                        self._exiting.add(exiting)
 
-    def _reserve(self, provider: str, replaces: Session | None) -> asyncio.Future[None] | None:
+    def _reserve(self, provider: str, replaces: Session | None) -> Session | None:
         if self._shutting_down:
             msg = f"MindRoom is shutting down its {self._label} processes."
             raise ProviderUnavailable(msg, provider=provider)
         if replaces is not None and replaces in self.live:
-            return self._retire(replaces, transfer=True)
-        if self._slots >= self.max_processes:
-            if self._exiting:
-                return self._retire(self._exiting.pop(), transfer=True)
-            if not self.resting:
-                msg = f"MindRoom reached its limit of {self.max_processes} {self._label} processes. Try again shortly."
-                raise ProviderUnavailable(msg, provider=provider)
+            exiting = replaces
+        elif self._slots < self.max_processes:
+            self._slots += 1
+            return None
+        elif self._exiting:
+            exiting = self._exiting.pop()
+        elif self.resting:
             # Never evict a session in use. Prefer idle to parked, then the one resting longest.
             key = min(self.resting, key=lambda key: (bool(key[2]), self.resting[key].rested_at))
-            return self._retire(self.resting[key], transfer=True)
-        self._slots += 1
-        return None
+            exiting = self.resting[key]
+        else:
+            msg = f"MindRoom reached its limit of {self.max_processes} {self._label} processes. Try again shortly."
+            raise ProviderUnavailable(msg, provider=provider)
+        self._retire(exiting, transfer=True)
+        return exiting
 
     def claim(self, key: _RestKey, *, require_unexpired: bool = False) -> Session | None:
         """Take a resting process for exclusive use by one request."""
