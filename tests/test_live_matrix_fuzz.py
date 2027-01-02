@@ -5921,6 +5921,8 @@ async def test_all_reply_body_oracles_use_same_total_replacement_order() -> None
             },
         }
 
+    # Matrix v1.19 picks the largest event ID when replacement timestamps tie.
+    # Feed the smaller ID last so arrival order cannot pick the winner.
     edit_z = edit("$edit-z", "winner")
     edit_a = edit("$edit-a", "loser")
     try:
@@ -7521,27 +7523,6 @@ async def test_final_body_audit_rejects_interruption_note_left_visible() -> None
         )
         with pytest.raises(AssertionError, match="non-canonical body"):
             auditor._assert_final_bodies_complete(events, replies)
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_latest_agent_body_breaks_timestamp_ties_by_event_id() -> None:
-    """Equal-timestamp replacements select the lexicographically larger event ID.
-
-    Regression guard for the refuted O2 finding: Matrix v1.19 selects the
-    largest event ID on a replacement timestamp tie, so arrival order must not
-    override event-ID ordering.
-    """
-    client = LiveMatrixClient("http://matrix.invalid", "!room:example")
-    auditor = _final_body_auditor(client)
-    try:
-        events: dict[str, Any] = {"$reply": _agent_reply_event("$source", "$reply", "partial")}
-        # Insert the smaller-ID edit last, in the opposite order from event-ID
-        # ordering, so arrival order and ID ordering disagree.
-        events["$zzz"] = _agent_edit_event("$reply", "$zzz", "PARTIAL EDIT", ts=200)
-        events["$aaa"] = _agent_edit_event("$reply", "$aaa", "FINAL EDIT", ts=200)
-        assert auditor._latest_agent_body(events, "$reply") == "PARTIAL EDIT"
     finally:
         await client.close()
 

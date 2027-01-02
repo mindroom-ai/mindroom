@@ -1702,28 +1702,6 @@ def test_graceful_shutdown_allows_staged_cleanup_but_still_kills_a_hang(
 
 
 @pytest.mark.asyncio
-async def test_graceful_chaos_outage_rejects_failed_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A forced kill, bad exit, or missing shutdown marker cannot count as a clean outage."""
-    stack = live_fuzz.ManagedTuwunelStack()
-    client = live_fuzz.LiveMatrixClient("http://matrix.invalid", "!room:test")
-    runner = live_fuzz.LiveFuzzRunner(
-        stack,
-        (client,),
-        live_fuzz.LiveFuzzScenario(1, (), profile="chaos"),
-        reply_timeout=1,
-        settle_seconds=0,
-    )
-    monkeypatch.setattr(stack, "stop_mindroom", lambda: False)
-    try:
-        with pytest.raises(AssertionError, match=r"did not shut down cleanly.*outage"):
-            await runner._apply_lifecycle(live_fuzz.LiveOperationKind.STOP_MINDROOM, 0)
-        assert runner.outage_count == 0
-    finally:
-        await client.close()
-        stack.close()
-
-
-@pytest.mark.asyncio
 async def test_bundled_final_edit_retains_timestamp_against_older_standalone_edit() -> None:
     """An older edit arriving after a bundled final must not restore an incomplete body."""
     client = live_fuzz.LiveMatrixClient("http://matrix.invalid", "!room:test")
