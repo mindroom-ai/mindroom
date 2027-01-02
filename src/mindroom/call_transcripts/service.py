@@ -86,7 +86,8 @@ _SPEAKING_RETRY_AFTER_SECONDS = 3
 # written. A slot whose audio is still arriving stays held, so nobody has more than one upload's audio arriving at once.
 _UPLOAD_SLOT_SECONDS = 25.0
 _TRANSCRIBE_TIMEOUT_SECONDS = 60.0
-_REMOTE_PASS_SECONDS = 40.0
+# Enough for an hour of remote audio on a desktop CPU; shorter meetings finish sooner.
+_REMOTE_PASS_SECONDS = 180.0
 # Notes not written in this long count as failed notes, so a model that never answers holds up no other call for long.
 _NOTES_TIMEOUT_SECONDS = 90.0
 _MIN_TICK_SECONDS = 1.0

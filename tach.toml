@@ -19237,7 +19237,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.call_transcripts"
 depends_on = [
-    "mindroom.voice.word_times",
     "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.agent_loop.helper",

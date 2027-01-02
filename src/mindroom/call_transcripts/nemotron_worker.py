@@ -24,6 +24,7 @@ SEPARATOR_SAMPLES = 1280  # 80 ms clip-gap threshold and silence padding.
 CHANNELS = 8  # Voices the model can tell apart; it returns one 0-255 activity score for each per frame.
 MAX_CLIPS = 4096
 MAX_MEDIA_SECONDS = 3600
+_THREADS = 4  # One thread needs over a minute for a 15-minute meeting on a desktop CPU.
 HEADER = struct.Struct("!III")  # Compressed byte count, playable 16 kHz samples, leading silence samples.
 _PINS = {
     "config.json": (1458, "dd795ec07ffa09acf18d231aa3fa8642aa5c521760953754e02559a7413b6873"),
@@ -118,7 +119,7 @@ def _predict(directory: Path, pcm: NDArray[np.float32]) -> bytes:
     import torch  # noqa: PLC0415 - optional worker dependencies
     from transformers import AutoModelForAudioFrameClassification, AutoProcessor  # noqa: PLC0415
 
-    torch.set_num_threads(1)
+    torch.set_num_threads(min(_THREADS, os.cpu_count() or 1))
     torch.set_num_interop_threads(1)
     processor = AutoProcessor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
     model = AutoModelForAudioFrameClassification.from_pretrained(

@@ -35,16 +35,10 @@ class SpeechResult:
     words: tuple[SpeechWord, ...] = ()
 
 
-def validated_segments(
-    result: SpeechResult,
-    *,
-    seconds: float,
-    allow_untimed: bool = False,
-) -> tuple[SpeechSegment, ...]:
+def validated_segments(result: SpeechResult, *, seconds: float) -> tuple[SpeechSegment, ...]:
     """Validate a remote split; an empty tuple tells the caller to keep the whole plain line.
 
     Timing, text, or count errors make the entire split unusable. A bad label only loses that label.
-    Only a locally projected split may keep an unlabeled segment with no measured duration.
     """
     if not 0 < len(result.segments) <= _MAX_SEGMENTS:
         return ()
@@ -60,8 +54,7 @@ def validated_segments(
             and isinstance(end, int | float)
             and not isinstance(start, bool)
             and not isinstance(end, bool)
-            and previous_end <= start <= end <= upper_ms
-            and (start < end or (allow_untimed and segment.remote_speaker is None))
+            and previous_end <= start < end <= upper_ms
             and end / 1000.0 <= seconds
         ):
             return ()

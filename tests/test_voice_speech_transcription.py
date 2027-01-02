@@ -404,13 +404,13 @@ async def test_words_align_without_changing_the_stt_request(monkeypatch: pytest.
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [True, False], ids=["native-segments", "top-level"])
-async def test_zero_duration_word_stays_anonymous_between_reliable_words(
+async def test_zero_duration_word_stays_with_the_speaker_around_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     native: bool,
 ) -> None:
-    """A zero-length repeat anchors alignment but never gets a speaker, even over exclusive frames."""
+    """A zero-length repeat anchors alignment and does not split its speaker's sentence."""
     first = [{"word": " Go,", "start": 0.08, "end": 0.48}, {"word": " go?", "start": 0.64, "end": 0.64}]
     last = [{"word": " Home!", "start": 1, "end": 1.2}]
     reply: dict[str, object] = {"text": " Go, go? Home! "}
@@ -423,16 +423,16 @@ async def test_zero_duration_word_stays_anonymous_between_reliable_words(
         reply["words"] = first + last
     requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json=reply))
 
-    async def frames(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
-        return bytes([7] * 400)
+    async def scores(_model: Path, _chunks: list[nemotron._AudioChunk]) -> bytes:
+        return bytes([0, 0, 0, 0, 0, 0, 250, 0]) * 400
 
-    monkeypatch.setattr(nemotron, "_run_worker", frames)
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
     result = await _transcribe_timed(tmp_path, config=_config(model="whisper-1"), seconds=4)
     assert result is not None
     assert result == SpeechResult("Go, go? Home!", words=(SpeechWord(0, 3, 0.08, 0.48), SpeechWord(8, 13, 1, 1.2)))
     line = StoredLine("clip", "c", "u", 0, 4, "speech", result.text, None, "remote")
     projected = await attribute_remote(Nemotron("/model"), [RemoteClip(line, b"audio", result.words)])
-    assert [(s.text, s.remote_speaker) for s in projected["clip"]] == [("Go,", 1), ("go?", None), ("Home!", 1)]
+    assert [(s.text, s.remote_speaker) for s in projected["clip"]] == [("Go, go? Home!", 1)]
     [request] = requests
     assert _form_fields(request) == {"model": "whisper-1"}
 

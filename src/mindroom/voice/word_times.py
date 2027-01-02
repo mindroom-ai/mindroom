@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Mapping
 
-__all__ = ["SpeechWord", "speech_tokens", "transcription_words"]
+__all__ = ["SpeechWord", "transcription_words"]
 
 _TOKEN = re.compile(r"\S+")
 _MAX_WORDS = 1024
@@ -24,11 +24,6 @@ class SpeechWord:
     last: int
     start: float
     end: float
-
-
-def speech_tokens(text: str) -> Iterator[re.Match[str]]:
-    """Token boundary candidates; punctuation attached to a token remains in that token."""
-    return _TOKEN.finditer(text)
 
 
 def _word_key(token: str) -> str:
@@ -95,7 +90,7 @@ def transcription_words(text: str, response: Mapping[str, object], seconds: floa
         targets.append(key)
         times.append((float(start), float(end)))
         previous = end
-    tokens = list(speech_tokens(text))
+    tokens = list(_TOKEN.finditer(text))
     keys = [(i, _word_key(match[0])) for i, match in enumerate(tokens)]
     first = _matches(keys, targets)
     if not first:

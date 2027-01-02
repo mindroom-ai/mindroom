@@ -26,7 +26,7 @@ _CALL_BYTES = 128 * 1024**2
 _TOTAL_BYTES = 256 * 1024**2
 _MAX_CALLS = 64
 _LIVE_RETENTION = 7200.0
-_ENDED_RETENTION = 90.0
+_ENDED_RETENTION = 240.0  # The upload grace, the speaker pass, and some slack.
 
 type _Splits = dict[str, tuple[SpeechSegment, ...]]
 

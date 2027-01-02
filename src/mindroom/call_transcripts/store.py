@@ -362,7 +362,7 @@ class CallTranscriptStore:
             remote = {line.id: line for line in lines if line.kind == "speech" and line.speaker_role == "remote"}
             if not splits.keys() <= remote.keys() or any(line.remote_speaker is not None for line in remote.values()):
                 return None
-            # The chronological tie-break must survive restart: expand each original in place in row order.
+            # Rows are read back in insertion order, so lines said at the same moment keep their order after a restart.
             updated = _expand_remote_splits(lines, splits, abort=aborted)
             connection.execute("DELETE FROM lines WHERE call_id = ?", (call_id,))
             for line in updated:
@@ -589,21 +589,18 @@ def _expand_remote_splits(
     *,
     abort: Callable[[], bool],
 ) -> list[StoredLine]:
-    ordered = sorted(lines, key=lambda line: line.said_at)
+    """Put every labeled stretch where it was said, so a reply on the microphone lands between remote speakers."""
     updated = []
-    for index, line in enumerate(ordered):
+    for line in lines:
         if (segments := splits.get(line.id)) is None:
             updated.append(line)
             continue
         assert line.text is not None
-        validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds, allow_untimed=True)
+        validated = validated_segments(SpeechResult(line.text, segments), seconds=line.seconds)
         if abort() or not validated or " ".join(s.text for s in validated) != line.text:
             raise _SpeechBatchRefusedError
-        if index + 1 < len(ordered) and line.said_at + validated[-1].start_ms / 1000 > ordered[index + 1].said_at:
-            updated.append(line)  # A split must not insert a later upload between this upload's words.
-            continue
         updated.extend(_remote_segment_lines(line.call_id, line.user_id, line.said_at, validated, first_id=line.id))
-    return updated
+    return sorted(updated, key=lambda line: line.said_at)
 
 
 def _ordered_lines(connection: sqlite3.Connection, call_id: str, *, after: str | None = None) -> list[StoredLine]:

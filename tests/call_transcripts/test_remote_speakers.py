@@ -212,60 +212,33 @@ async def test_late_remote_speakers_are_final_only_and_stable_after_restart(  # 
 
 
 @pytest.mark.asyncio
-async def test_zero_duration_word_keeps_touching_confident_neighbors(
+async def test_a_reply_on_the_microphone_lands_between_the_remote_speakers(
     meeting: tuple[World, _TimedSTT, _Provider],
 ) -> None:
-    """Persist an anonymous boundary without using any of the adjacent measured speech for it."""
+    """Talking during a remote clip must not cost its labels, and the order survives a retry after restart."""
     world, stt, _ = meeting
-    stt.text = "Go, go? Home!"
-    stt.timings = [(0.08, 0.48), (0.48, 0.48), (0.48, 1.2)]
-    original = await _ended_remote_call(world)
-    world.room.failed_transcript_posts = 1
-    world.clock.advance(DELAY)
-    await world.tick()
-
-    first, boundary, last = world.store.lines(original.call_id)
-    assert first.id == original.id
-    assert first.said_at == original.said_at
-    assert boundary.said_at == last.said_at == original.said_at + 0.48
-    assert first.seconds > 0
-    assert boundary.seconds == 0
-    assert last.seconds > 0
-    [notes] = world.notes.transcripts
-    assert [(turn.remote_speaker, turn.text) for turn in notes.turns] == [(1, "Go,"), (None, "go?"), (1, "Home!")]
-
-
-@pytest.mark.asyncio
-async def test_a_trailing_untimed_word_precedes_the_joined_upload_after_restart(
-    meeting: tuple[World, _TimedSTT, _Provider],
-) -> None:
-    """Keep the first clip's zero-width tail ahead of the next clip at the same timestamp."""
-    world, stt, provider = meeting
     call = await world.service.join(ROOM, ANN, source_kind="external")
-    world.clock.advance(5)
-    stt.text, stt.timings = "Go, now.", [(3.6, 4), (4, 4)]
-    first = await _remote_speech(world, call.id)
-    world.clock.advance(5)
-    stt.text, stt.timings = "Next.", [(0.08, 0.48)]
-    second = await _remote_speech(world, call.id, seconds=5)
-    assert second.said_at == first.said_at + first.seconds
+    world.clock.advance(14)
+    stt.text = "Hello, Second? Back!"
+    await _remote_speech(world, call.id, seconds=12)
+    stt.text = "Mine."
+    await world.say(call.id, ANN, ago=7)  # Six seconds into the remote clip.
     await world.service.leave(call.id, ANN)
     await world.settled()
     world.room.failed_transcript_posts = 1
     world.clock.advance(DELAY)
     await world.tick()
-    assert not world.room.transcripts
     await world.service.stop()
     world.restart()
     world.clock.advance(60)
     await world.tick()
     [message] = world.room.transcripts
     assert [(turn.remote_speaker, turn.text) for turn in message.transcript.turns] == [
-        (1, "Go,"),
-        (None, "now."),
-        (1, "Next."),
+        (1, "Hello,"),
+        (2, "Second?"),
+        (None, "Mine."),
+        (1, "Back!"),
     ]
-    assert len(provider.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -307,7 +280,7 @@ async def test_missing_or_failed_remote_evidence_posts_the_original_speech(
         world.restart()
     if case == "expiry":
         world.room.ready = False
-        world.clock.advance(120)
+        world.clock.advance(300)
         await world.tick()
         world.room.ready = True
     world.clock.advance(DELAY)
@@ -714,7 +687,7 @@ async def test_cancelled_leave_expires_audio_even_without_a_poster(
     assert ended is not None
     assert ended.ended_at == world.clock()
 
-    world.clock.advance(91)
+    world.clock.advance(241)
     remote = world.service._remote_speech
     assert call.id in remote._pending
     assert remote._used > 0
@@ -753,7 +726,7 @@ async def test_heartbeat_ended_capture_cannot_outlive_retention_between_ticks(
     try:
         await asyncio.wait_for(provider.started.wait(), 5)
         if expiry == "wall-clock":
-            world.clock.advance(17)
+            world.clock.advance(167)
             provider.gate.set()
         await asyncio.wait_for(provider.stopped.wait(), 3)
         await asyncio.wait_for(world.settled(), 5)

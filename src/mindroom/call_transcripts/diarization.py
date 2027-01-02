@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, SpeechResult, SpeechSegment, validated_segments
-from mindroom.voice.word_times import speech_tokens
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -101,18 +100,13 @@ def _project(
 def _split_words(clip: RemoteClip, labels: Sequence[int | None]) -> tuple[SpeechSegment, ...]:
     text = clip.line.text
     assert text is not None
-    words = {word.first: (word, label) for word, label in zip(clip.words, labels, strict=True)}
+    # A word without a time stays with the speaker before it; the first speaker also gets any words before theirs.
     marks: list[tuple[int, float, int | None]] = []
-    previous_end = 0.0
-    for token in speech_tokens(text):
-        word, label = words.get(token.start(), (None, None))
+    for word, label in zip(clip.words, labels, strict=True):
         if not marks:
             marks.append((0, 0.0, label))
         elif label != marks[-1][2]:
-            # An untimed run can have no measured space between its confidently timed neighbors.
-            marks.append((token.start(), previous_end if word is None else word.start, label))
-        if word is not None:
-            previous_end = word.end
+            marks.append((word.first, word.start, label))
     seconds = clip.line.seconds
     endpoint = seconds * 1000
     if endpoint / 1000 > seconds:
@@ -126,4 +120,4 @@ def _split_words(clip: RemoteClip, labels: Sequence[int | None]) -> tuple[Speech
     # The existing renderer joins lines with one space. Abstain rather than changing whitespace at an unusual split.
     if " ".join(segment.text for segment in segments) != text:
         return ()
-    return validated_segments(SpeechResult(text, segments), seconds=seconds, allow_untimed=True)
+    return validated_segments(SpeechResult(text, segments), seconds=seconds)

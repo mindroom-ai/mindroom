@@ -573,15 +573,16 @@ For clients:
 
 ### Local remote speaker estimates
 
-With the model configured when an external capture starts, MindRoom can label the remote track in its final transcript and notes after the usual 30-second upload grace, adding at most 40 seconds for speaker analysis.
+With the model configured when an external capture starts, MindRoom can label the remote track in its final transcript and notes after the usual 30-second upload grace, adding at most three minutes for speaker analysis.
+That is usually under a minute for a 15-minute meeting and about two and a half minutes for an hour on a desktop CPU.
 Labels apply only within one call and do not identify anyone; the microphone and native Matrix calls are unaffected.
-The pass runs on your CPU without a model service or token, and never writes the remote audio to disk.
+The pass uses up to four CPU threads without a model service or token, and never writes the remote audio to disk.
 The original STT provider still handles transcription and must already return compatible word times for the remote track.
 An endpoint that returns only text cannot produce speaker labels, even if the underlying speech model supports word timing.
 Every timed word gets its most likely speaker, including during overlap, so a label is a best guess and can be wrong when people talk at once.
 Words without a time, unsupported audio, and an unavailable or busy analyzer leave the affected text under **Others** instead of dropping words or retrying transcription.
 The pass is limited to 60 minutes of remote audio and 128 MiB per call, with 256 MiB shared across calls.
-Remote audio expires after two hours in a live call or 90 seconds after the call ends, even if delivery must be retried.
+Remote audio expires after two hours in a live call or four minutes after the call ends, even if delivery must be retried.
 Restart, reload, or disable clears retained audio without discarding the transcribed text.
 
 The exact CPU stack below was verified on arm64 macOS in a fresh, dedicated MindRoom environment with no MindRoom extras.

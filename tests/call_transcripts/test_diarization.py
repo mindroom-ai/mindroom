@@ -67,9 +67,9 @@ async def test_frame_free_provider_projects_original_punctuation(monkeypatch: py
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", reject_subprocess)
     result = await attribute_remote(labels, [second, first])
-    assert [(s.remote_speaker, s.text) for s in result["a"]] == [(2, "Wait—"), (None, "really?!"), (1, "Yes.")]
+    assert [(s.remote_speaker, s.text) for s in result["a"]] == [(2, "Wait— really?!"), (1, "Yes.")]
     assert [(s.remote_speaker, s.text) for s in result["b"]] == [(2, "Again?")]
-    assert [s.start_ms for s in result["a"]] == pytest.approx([0, 457.89, 1234.56])
+    assert [s.start_ms for s in result["a"]] == pytest.approx([0, 1234.56])
 
 
 @pytest.mark.asyncio
@@ -188,7 +188,7 @@ async def test_labels_follow_voices_across_clips_in_time_order(monkeypatch: pyte
     monkeypatch.setattr(nemotron, "_run_worker", scores)
     output = await attribute_remote(Nemotron("/model"), [third, first, second])
     assert {key: [(s.remote_speaker, s.text) for s in result] for key, result in output.items()} == {
-        "a": [(1, "Hello,"), (None, "untimed"), (1, "there!")],
+        "a": [(1, "Hello, untimed there!")],
         "b": [(2, "Now? Again.")],
         "c": [(1, "Back.")],
     }

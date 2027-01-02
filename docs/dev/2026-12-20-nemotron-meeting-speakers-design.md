@@ -17,7 +17,7 @@ This does not identify people, change live text, or apply to mic or native calls
 - Give every timed word the most likely voice, and make changing voice cheaper after a pause.
   The first version left uncertain and overlapping words unlabeled, which split sentences and doubled speaker errors on ten held-out Zoom calls (30% instead of 15%).
 - Commit the validated speaker-labeled lines atomically before notes and publication, retaining the same content on retries without retaining the audio.
-- Limit the pass to one service slot and at most 40 additional seconds, leaving the ordinary transcript on any diarization failure.
+- Limit the pass to one service slot and at most three additional minutes, leaving the ordinary transcript on any diarization failure.
 
 ## Alternatives
 
