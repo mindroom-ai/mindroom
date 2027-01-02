@@ -859,7 +859,7 @@ async def scope_fork_from_warm_frame(
     runs: Sequence[AnyRunRecord],
     fork_only: bool = False,
 ) -> SummaryFork | None:
-    """Build a stored-history fork when preparation needs the previous request frame."""
+    """Build the same stored-history fork for live `/compact` and idle compaction."""
     plan = inputs.execution_plan
     if fork_only:
         # Idle compaction never uses the separately configured XML compaction model.

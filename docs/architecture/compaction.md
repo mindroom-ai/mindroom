@@ -69,9 +69,11 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - On a warm prompt cache, compaction first sends a fork: the reply's own prefix with the compaction prompt appended, so the provider reads the history from its cache.
   During a reply, that prefix is the live request.
   Before a reply, for `/compact`, and when idle, it is the system messages and the stored history, without any incoming message.
-  The fork keeps the tools, system prompt, replay policy, and thinking setting unchanged, and sends the prompt as transient context so that Claude and OpenRouter cache breakpoints stay on the reply's prefix.
+  The system messages and tools then come from the last request that MindRoom remembers, because that is what the provider cached.
+  The fork keeps the tools, system prompt, and thinking setting unchanged, and sends the prompt as transient context so that Claude and OpenRouter cache breakpoints stay on the reply's prefix.
+  It keeps replaying provider checkpoints, but OpenAI Responses routes leave out the automatic compaction trigger, which does not change the cached prefix.
 - A fork needs the reply's own model and connection, a prefix that still matches the request of the newest assistant answer within the route's cache lifetime, and room in the model's real context window.
-  `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output and most native compaction.
+  `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output, a custom compaction trigger, or provider checkpoints that it cannot prove cover the history the summary replaces.
 - The fork's prompt asks for only the conversation and tool activity, because the resumed agent already receives the system prompt, tools, and standing context again.
 - A fork that is ineligible, refused, calls a tool, or fails falls back to a tool-less XML summary request.
   After a failed fork, backup summary models go before the original one, because its route just failed.

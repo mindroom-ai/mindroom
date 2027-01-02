@@ -93,7 +93,7 @@ def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt
         "user. Return ONLY the plain-text summary.\n\n"
         "Scope and exclusions:\n"
         "- Summarize ONLY the user/assistant conversation and tool calls/results.\n"
-        "- The resumed agent already receives the same system prompt and tools. Do NOT copy or project standing "
+        "- The resumed agent receives its system prompt and tools separately. Do NOT copy or project standing "
         "system-prompt rules, delegation/review/PR/logging procedures, lint/commit habits, workspace/memory files, "
         "tool definitions, standing turn context, retrieved memory, or one-time approval, room activity, and queue "
         "notices. Goal instructions, goal authority, and continuation reminders are temporary: do not copy them. "
