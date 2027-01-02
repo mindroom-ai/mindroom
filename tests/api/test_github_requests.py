@@ -133,7 +133,7 @@ def app(paths: RuntimePaths, github: GitHubPeer) -> FastAPI:
         config_lifecycle.ApiSnapshot(1, paths, runtime_config=Config()),
     )
     api.include_router(github_requests.router)
-    api.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=api, fallback_runtime_paths=paths)
+    api.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=api)
     return api
 
 

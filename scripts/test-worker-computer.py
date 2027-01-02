@@ -476,15 +476,6 @@ res.writeHead(200,{'Content-Type':'text/html'});res.end(HTML);
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
         """Own only this run's manager, stream sessions and worker containers."""
         state = ensure_app_state(app)
-        state.api_state = config_lifecycle.ApiState(
-            threading.Lock(),
-            config_lifecycle.ApiSnapshot(
-                1,
-                self.paths,
-                self.config.model_dump(),
-                runtime_config=self.config,
-            ),
-        )
         state.computer_runtime = computers.ComputerRuntime(self.authorize, 1, self.config)
         # The fixture owns the applied config its computer workers launch from, until they are removed.
         with bind_worker_launch_config_source(lambda: self.config):
@@ -532,8 +523,17 @@ res.writeHead(200,{'Content-Type':'text/html'});res.end(HTML);
     def app(self) -> FastAPI:
         """Expose actual public routes plus loopback-only fixture helpers."""
         app = FastAPI(lifespan=self.lifespan)
+        ensure_app_state(app).api_state = config_lifecycle.ApiState(
+            threading.Lock(),
+            config_lifecycle.ApiSnapshot(
+                1,
+                self.paths,
+                self.config.model_dump(),
+                runtime_config=self.config,
+            ),
+        )
         app.include_router(computers.router)
-        app.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=app, fallback_runtime_paths=self.paths)
+        app.add_middleware(_RuntimeDashboardCorsMiddleware, api_app=app)
         if self.args.novnc:
             app.mount("/novnc", StaticFiles(directory=self.args.novnc))
 

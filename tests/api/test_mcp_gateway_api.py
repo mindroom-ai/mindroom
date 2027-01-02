@@ -134,7 +134,7 @@ def gateway_app(tmp_path: Path, enforce_turn_authorization: None) -> FastAPI:  #
     app = FastAPI(lifespan=gateway_lifespan)
     main.initialize_api_app(app, paths)
     bind_test_embedded_runtime(app)
-    main._add_dashboard_cors_middleware(app, paths)
+    app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=app)
     assert config_lifecycle.load_config_into_app(paths, app).loaded
     install_gateway_routes(app)
     return app

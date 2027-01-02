@@ -104,7 +104,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Client]
     """Serve real client-session and room policy checks; replace only the voice provider/lifecycle boundary."""
     room = _room(tmp_path, _agents(), MINDROOM_COMPUTER_ALLOWED_ORIGINS=f'["{_ORIGIN}"]')
     room.config.calls = _calls("coder")
-    room.app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=room.app, fallback_runtime_paths=room.paths)
+    room.app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=room.app)
     room.app.include_router(voice_calls.router)
     room.app.include_router(voice_calls.direct_router)
     room.app.include_router(client_sessions.router)

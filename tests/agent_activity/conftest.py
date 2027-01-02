@@ -43,7 +43,7 @@ def audit(tmp_path: Path) -> AuditAPI:
     )
     https_app = FastAPI()
     main.initialize_api_app(https_app, paths)
-    main._add_dashboard_cors_middleware(https_app, paths)
+    https_app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=https_app)
     install_client_api_routes(https_app, include_websockets=True)
     config = Config.model_validate(
         {
