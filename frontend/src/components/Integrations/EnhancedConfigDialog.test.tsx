@@ -35,7 +35,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="weather"
         displayName="Weather"
@@ -91,7 +90,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={vi.fn()}
         service="example"
         displayName="Example"
@@ -126,7 +124,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="weather"
         displayName="Weather"
@@ -177,7 +174,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="google_drive_oauth_client"
         displayName="Google Drive OAuth Client"
@@ -259,7 +255,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="google_drive_oauth_client"
         displayName="Google Drive OAuth Client"
@@ -320,7 +315,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="google_drive"
         displayName="Google Drive"
@@ -379,7 +373,6 @@ describe("EnhancedConfigDialog", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={onClose}
         service="google_drive"
         displayName="Google Drive"
@@ -449,7 +442,6 @@ describe("EnhancedConfigDialog string arrays", () => {
 
     render(
       <EnhancedConfigDialog
-        open={true}
         onClose={vi.fn()}
         service="searxng"
         displayName="SearXNG"

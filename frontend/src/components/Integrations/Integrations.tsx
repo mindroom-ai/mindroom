@@ -1355,7 +1355,6 @@ export function Integrations() {
       {/* Enhanced Configuration Dialog */}
       {configDialog && (
         <EnhancedConfigDialog
-          open={true}
           onClose={() => setConfigDialog(null)}
           service={configDialog.service}
           displayName={configDialog.displayName}
