@@ -11,7 +11,7 @@ Choose a task or match the URL fragment:
   `#environment-variables` `#file-based-secrets`
 
 - OpenAI and OpenAI-compatible APIs: `page__configuration__models__openai-and-openai-compatible-apis.md`
-  `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint` `#nodecode-via-the-openai-compatible-endpoint`
+  `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint` `#nodecode-via-the-openai-compatible-endpoint` `#martllm-via-the-openai-compatible-endpoint`
 
 - Codex with ChatGPT login: `page__configuration__models__codex-with-chatgpt-login.md`
   `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits`

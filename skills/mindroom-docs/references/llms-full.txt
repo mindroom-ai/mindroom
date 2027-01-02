@@ -2526,6 +2526,26 @@ models:
 Set an agent's `model: nodecode`, or select it for a thread with `!model nodecode`.
 Save `NODECODE_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so Nodecode and direct OpenAI models use separate keys.
 
+## MartLLM via the OpenAI-Compatible Endpoint
+
+[MartLLM](https://martllm.com/?ref=agent:mindroom) works through the `openai` provider with its endpoint and a MartLLM API key (`mart_...` from [API Keys](https://martllm.com/signup?ref=agent:mindroom&next=/dashboard/keys)).
+`GET https://api.martllm.com/v1/models` lists the chat model ids one key can use:
+
+```yaml
+models:
+  martllm:
+    provider: openai
+    id: deepseek/deepseek-chat
+    api: chat_completions
+    stream_idle_timeout_seconds: 300  # hosted service behind a custom endpoint; see Stalled Streams
+    extra_kwargs:
+      base_url: https://api.martllm.com/v1
+      api_key: ${MARTLLM_API_KEY}
+```
+
+Set an agent's `model: martllm`, or select it for a thread with `!model martllm`.
+Save `MARTLLM_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so MartLLM and direct OpenAI models use separate keys.
+
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
