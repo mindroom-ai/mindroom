@@ -75,6 +75,10 @@ If the homeserver joins the owner itself within two seconds, as Tuwunel does wit
 
 ## Troubleshooting Personal Rooms
 
+If you joined the lobby when MindRoom first saw it, you may not receive your first personal room invite while `backfill` is off (the default).
+To request that invite, send a command configured in `personal_rooms.commands` in the lobby, such as `!personal`.
+If no command is configured, ask the operator to add one.
+
 An onboarding failure affects only that human, and the onboarding room keeps working for everyone else.
 Failed onboarding is retried automatically, first after 30 seconds and then at doubling intervals up to one hour, and a config reload retries it immediately.
 Onboarding blocked by an adopted room's unlisted members is also retried as soon as that room's membership changes.
