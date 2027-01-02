@@ -7,8 +7,6 @@ import { cn } from "@/lib/utils";
 import { sharedStyles } from "./styles";
 import { EmptyState } from "./EmptyState";
 
-export type CreationMode = "instant" | "inline-form" | "dialog";
-
 export interface ListItem {
   /**
    * Unique identifier for the item
@@ -44,15 +42,11 @@ export interface ListPanelProps<T extends ListItem> {
   /**
    * Function to handle item creation
    */
-  onCreateItem?: (data?: string) => void | boolean | Promise<void | boolean>;
+  onCreateItem?: (name: string) => void | boolean | Promise<void | boolean>;
   /**
    * Function to render each item, including accessible selection controls
    */
   renderItem: (item: T, isSelected: boolean) => ReactNode;
-  /**
-   * Whether to show search functionality
-   */
-  showSearch?: boolean;
   /**
    * Custom search filter function
    */
@@ -62,15 +56,11 @@ export interface ListPanelProps<T extends ListItem> {
    */
   searchPlaceholder?: string;
   /**
-   * Creation mode
-   */
-  creationMode?: CreationMode;
-  /**
    * Text for the create button
    */
   createButtonText?: string;
   /**
-   * Placeholder for creation input (for inline-form mode)
+   * Placeholder for the inline creation input
    */
   createPlaceholder?: string;
   /**
@@ -89,10 +79,6 @@ export interface ListPanelProps<T extends ListItem> {
    * Additional CSS classes
    */
   className?: string;
-  /**
-   * Whether to show create button
-   */
-  showCreateButton?: boolean;
 }
 
 /**
@@ -121,17 +107,14 @@ export function ListPanel<T extends ListItem>({
   selectedId,
   onCreateItem,
   renderItem,
-  showSearch = false,
   searchFilter = defaultSearchFilter,
   searchPlaceholder,
-  creationMode = "instant",
   createButtonText = "Add",
   createPlaceholder,
   emptyIcon: EmptyIcon,
   emptyMessage = "No items found",
   emptySubtitle,
   className = "",
-  showCreateButton = true,
 }: ListPanelProps<T>) {
   const [searchTerm, setSearchTerm] = useState("");
   const [isCreating, setIsCreating] = useState(false);
@@ -139,44 +122,23 @@ export function ListPanel<T extends ListItem>({
   const [isSubmittingCreate, setIsSubmittingCreate] = useState(false);
   const createInFlightRef = useRef(false);
 
-  // Filter items based on search term
-  const filteredItems = showSearch
-    ? items.filter((item) => searchFilter(item, searchTerm))
-    : items;
+  const filteredItems = items.filter((item) => searchFilter(item, searchTerm));
 
   const handleCreateItem = async () => {
-    if (createInFlightRef.current) return;
-    if (creationMode === "inline-form" && !newItemName.trim()) return;
+    const name = newItemName.trim();
+    if (!onCreateItem || !name || createInFlightRef.current) return;
 
     createInFlightRef.current = true;
     setIsSubmittingCreate(true);
 
-    if (creationMode === "instant") {
-      try {
-        await onCreateItem?.();
-      } finally {
-        createInFlightRef.current = false;
-        setIsSubmittingCreate(false);
+    try {
+      if ((await onCreateItem(name)) !== false) {
+        setNewItemName("");
+        setIsCreating(false);
       }
-    } else if (creationMode === "inline-form") {
-      try {
-        const shouldClose =
-          (await onCreateItem?.(newItemName.trim())) !== false;
-        if (shouldClose) {
-          setNewItemName("");
-          setIsCreating(false);
-        }
-      } finally {
-        createInFlightRef.current = false;
-        setIsSubmittingCreate(false);
-      }
-    } else if (creationMode === "dialog") {
-      try {
-        await onCreateItem?.();
-      } finally {
-        createInFlightRef.current = false;
-        setIsSubmittingCreate(false);
-      }
+    } finally {
+      createInFlightRef.current = false;
+      setIsSubmittingCreate(false);
     }
   };
 
@@ -204,18 +166,12 @@ export function ListPanel<T extends ListItem>({
           {Icon && <Icon className="h-5 w-5" />}
           {title}
         </CardTitle>
-        {showCreateButton && onCreateItem && (
+        {onCreateItem && (
           <Button
             size="sm"
             variant="default"
             disabled={isSubmittingCreate}
-            onClick={() => {
-              if (creationMode === "inline-form") {
-                setIsCreating(true);
-              } else {
-                void handleCreateItem();
-              }
-            }}
+            onClick={() => setIsCreating(true)}
             className={sharedStyles.header.createButton}
             data-testid="create-button"
           >
@@ -224,26 +180,22 @@ export function ListPanel<T extends ListItem>({
           </Button>
         )}
       </div>
-      {showSearch && (
-        <div className={`${sharedStyles.search.container} mt-3`}>
-          <Search className={sharedStyles.search.icon} />
-          <Input
-            placeholder={
-              searchPlaceholder || `Search ${title.toLowerCase()}...`
-            }
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className={sharedStyles.search.input}
-          />
-        </div>
-      )}
+      <div className={`${sharedStyles.search.container} mt-3`}>
+        <Search className={sharedStyles.search.icon} />
+        <Input
+          placeholder={searchPlaceholder || `Search ${title.toLowerCase()}...`}
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          className={sharedStyles.search.input}
+        />
+      </div>
     </>
   );
 
   const contentArea = (
     <div className={contentClass}>
       {/* Inline creation form */}
-      {isCreating && creationMode === "inline-form" && (
+      {isCreating && onCreateItem && (
         <Card className={sharedStyles.creation.container}>
           <CardContent className={sharedStyles.creation.content}>
             <div className={sharedStyles.creation.inputContainer}>

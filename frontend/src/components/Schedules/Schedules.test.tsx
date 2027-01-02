@@ -52,6 +52,20 @@ describe("Schedules", () => {
     } as Response);
   });
 
+  it("searches schedules without offering creation", async () => {
+    render(<Schedules />);
+
+    await screen.findByText("Quiet inbox check");
+    expect(screen.getByText("Visible status check")).toBeInTheDocument();
+    expect(screen.queryByTestId("create-button")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("Search schedules..."), {
+      target: { value: "urgent mail" },
+    });
+    expect(screen.getByText("Quiet inbox check")).toBeInTheDocument();
+    expect(screen.queryByText("Visible status check")).not.toBeInTheDocument();
+  });
+
   it("names each room whose schedules could not be read, with the reason", async () => {
     vi.mocked(global.fetch).mockResolvedValue({
       ok: true,

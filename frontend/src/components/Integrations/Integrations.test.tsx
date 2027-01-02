@@ -1535,6 +1535,7 @@ describe("Integrations", () => {
         "Empty Tool requires configuration but no fields are specified.",
       variant: "destructive",
     });
+    expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
   });
 
   it("should handle disconnect action", async () => {

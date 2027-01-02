@@ -60,9 +60,7 @@ export function TeamList() {
       selectedId={selectedTeamId || undefined}
       onCreateItem={handleCreateTeam}
       renderItem={renderTeam}
-      showSearch={true}
       searchPlaceholder="Search teams..."
-      creationMode="inline-form"
       createButtonText="Add"
       createPlaceholder="Team name..."
       emptyIcon={Users}

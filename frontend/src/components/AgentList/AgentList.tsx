@@ -61,9 +61,7 @@ export function AgentList() {
       selectedId={selectedAgentId || undefined}
       onCreateItem={handleCreateAgent}
       renderItem={renderAgent}
-      showSearch={true}
       searchPlaceholder="Search agents..."
-      creationMode="inline-form"
       createButtonText="Add"
       createPlaceholder="Agent name..."
       emptyIcon={Bot}

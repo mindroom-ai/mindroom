@@ -10,11 +10,10 @@ A reusable list sidebar component that provides consistent header, search, item 
 
 #### Features
 
-- **Consistent header** with title, icon, and create button
-- **Optional search functionality** with customizable filtering
+- **Consistent header** with title, icon, and search with customizable filtering
 - **Uniform item rendering** with selection states
 - **Empty state handling** with custom icons and messages
-- **Multiple creation modes**: instant, inline-form, dialog
+- **Inline creation form** when `onCreateItem` is provided
 - **Flexible variants**: card or panel layout
 
 #### Usage
@@ -50,8 +49,6 @@ const AgentListExample = () => {
           onClick={setSelectedId}
         />
       )}
-      showSearch={true}
-      creationMode="inline-form"
       emptyIcon={Bot}
       emptyMessage="No agents found"
     />

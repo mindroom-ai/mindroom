@@ -247,10 +247,7 @@ export function Skills() {
           items={listItems}
           selectedId={selectedName || undefined}
           renderItem={renderSkill}
-          showSearch={true}
           searchPlaceholder="Search skills..."
-          showCreateButton={true}
-          creationMode="inline-form"
           createPlaceholder="Skill name..."
           createButtonText="New"
           onCreateItem={handleCreate}

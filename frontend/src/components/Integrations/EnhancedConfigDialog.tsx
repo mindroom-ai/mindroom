@@ -78,7 +78,6 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 interface EnhancedConfigDialogProps {
-  open: boolean;
   onClose: () => void;
   service: string;
   displayName: string;
@@ -93,7 +92,6 @@ interface EnhancedConfigDialogProps {
 }
 
 export function EnhancedConfigDialog({
-  open,
   onClose,
   service,
   displayName,
@@ -144,8 +142,6 @@ export function EnhancedConfigDialog({
 
   // Initialize default values and load existing credentials
   useEffect(() => {
-    if (!open) return;
-
     // Saved credentials win; other fields start from their defaults.
     const initialValues = (credentials: Record<string, unknown>) => {
       const values: Record<string, ConfigValue> = {};
@@ -190,7 +186,7 @@ export function EnhancedConfigDialog({
     };
 
     loadExistingCredentials();
-  }, [service, open, configFields, agentName, executionScope]);
+  }, [service, configFields, agentName, executionScope]);
 
   const validateField = (
     field: ConfigField,
@@ -283,31 +279,20 @@ export function EnhancedConfigDialog({
     }
   };
 
-  const normalizedConfigValuesForSave = (): Record<string, ConfigValue> => {
-    const normalized: Record<string, ConfigValue> = {};
+  const handleSave = async () => {
+    const errors: Record<string, string> = {};
+    const credentials: Record<string, ConfigValue> = {};
     configFields.forEach((field) => {
       const value = configValues[field.name];
-      if (field.type === "number") {
-        if (value !== undefined && value !== "") {
-          const numericValue = Number(value);
-          if (Number.isFinite(numericValue)) {
-            normalized[field.name] = numericValue;
-          }
-        }
-      } else if (value !== undefined) {
-        normalized[field.name] = value;
-      }
-    });
-    return normalized;
-  };
-
-  const handleSave = async () => {
-    // Validate all fields
-    const errors: Record<string, string> = {};
-    configFields.forEach((field) => {
-      const error = validateField(field, configValues[field.name]);
+      const error = validateField(field, value);
       if (error) {
         errors[field.name] = error;
+      } else if (
+        value !== undefined &&
+        (field.type !== "number" || value !== "")
+      ) {
+        credentials[field.name] =
+          field.type === "number" ? Number(value) : value;
       }
     });
 
@@ -333,9 +318,7 @@ export function EnhancedConfigDialog({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            credentials: normalizedConfigValuesForSave(),
-          }),
+          body: JSON.stringify({ credentials }),
         },
       );
 
@@ -448,7 +431,7 @@ export function EnhancedConfigDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
+    <Dialog open onOpenChange={onClose}>
       <DialogContent className="sm:max-w-[600px]">
         <DialogHeader className="space-y-3">
           <div>
@@ -504,159 +487,145 @@ export function EnhancedConfigDialog({
         ) : (
           <>
             <div className="space-y-4 py-2 max-h-[400px] overflow-y-auto px-1">
-              {configFields.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-8 text-center">
-                  <CheckCircle className="h-12 w-12 text-green-500 mb-3" />
-                  <p className="text-sm text-muted-foreground">
-                    This service is fully configured.
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    No additional configuration is required.
-                  </p>
-                </div>
-              ) : (
-                configFields.map((field, index) => {
-                  const isPasswordField = isSecretField(field);
-                  const FieldIcon = isPasswordField ? Key : null;
-                  const hasError = !!fieldErrors[field.name];
+              {configFields.map((field, index) => {
+                const isPasswordField = isSecretField(field);
+                const FieldIcon = isPasswordField ? Key : null;
+                const hasError = !!fieldErrors[field.name];
 
-                  return (
-                    <div key={field.name} className="space-y-2">
-                      {index > 0 && <Separator className="my-4" />}
+                return (
+                  <div key={field.name} className="space-y-2">
+                    {index > 0 && <Separator className="my-4" />}
 
-                      {field.type === "boolean" ? (
-                        <div className="flex items-center space-x-3 p-3 rounded-lg hover:bg-secondary transition-all duration-200">
-                          <Checkbox
-                            id={field.name}
-                            checked={configValues[field.name] === true}
-                            onCheckedChange={(checked) =>
-                              handleFieldChange(field, checked === true)
-                            }
-                            className="h-5 w-5"
-                          />
-                          <label
-                            htmlFor={field.name}
-                            className="flex-1 cursor-pointer select-none"
-                          >
-                            <div className="flex items-center space-x-2">
-                              {FieldIcon && (
-                                <FieldIcon className="h-4 w-4 text-muted-foreground" />
-                              )}
-                              <span className="font-medium text-sm">
-                                {field.label}
-                              </span>
-                              {field.required && (
-                                <Badge
-                                  variant="secondary"
-                                  className="ml-2 text-xs px-1.5 py-0"
-                                >
-                                  Required
-                                </Badge>
-                              )}
-                            </div>
-                            {field.description && (
-                              <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 ml-6">
-                                {field.description}
-                              </div>
+                    {field.type === "boolean" ? (
+                      <div className="flex items-center space-x-3 p-3 rounded-lg hover:bg-secondary transition-all duration-200">
+                        <Checkbox
+                          id={field.name}
+                          checked={configValues[field.name] === true}
+                          onCheckedChange={(checked) =>
+                            handleFieldChange(field, checked === true)
+                          }
+                          className="h-5 w-5"
+                        />
+                        <label
+                          htmlFor={field.name}
+                          className="flex-1 cursor-pointer select-none"
+                        >
+                          <div className="flex items-center space-x-2">
+                            {FieldIcon && (
+                              <FieldIcon className="h-4 w-4 text-muted-foreground" />
                             )}
-                          </label>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="space-y-1">
-                            <Label
-                              htmlFor={field.name}
-                              className={cn(
-                                "flex items-center space-x-2",
-                                hasError && "text-destructive",
-                              )}
-                            >
-                              {FieldIcon && (
-                                <FieldIcon className="h-4 w-4 text-muted-foreground" />
-                              )}
-                              <span>{field.label}</span>
-                              {field.required && (
-                                <Badge
-                                  variant="secondary"
-                                  className="ml-2 text-xs px-1.5 py-0"
-                                >
-                                  Required
-                                </Badge>
-                              )}
-                            </Label>
-                            {field.description && (
-                              <p className="text-xs text-muted-foreground ml-6">
-                                {field.description}
-                              </p>
+                            <span className="font-medium text-sm">
+                              {field.label}
+                            </span>
+                            {field.required && (
+                              <Badge
+                                variant="secondary"
+                                className="ml-2 text-xs px-1.5 py-0"
+                              >
+                                Required
+                              </Badge>
                             )}
                           </div>
-                          {field.type === "string[]" ? (
-                            renderStringArrayField(field)
-                          ) : (
-                            <div className="relative">
-                              <Input
-                                id={field.name}
-                                type={
-                                  isPasswordField && !showPassword[field.name]
-                                    ? "password"
-                                    : field.type === "number"
-                                      ? "number"
-                                      : "text"
-                                }
-                                placeholder={field.placeholder}
-                                value={String(configValues[field.name] ?? "")}
-                                onChange={(e) =>
-                                  handleFieldChange(field, e.target.value)
-                                }
-                                min={field.validation?.min}
-                                max={field.validation?.max}
-                                className={cn(
-                                  "pr-10",
-                                  hasError &&
-                                    "border-destructive focus-visible:ring-destructive",
-                                  isPasswordField && "font-mono",
-                                )}
-                              />
-
-                              {isPasswordField && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon"
-                                  className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
-                                  onClick={() =>
-                                    togglePasswordVisibility(field.name)
-                                  }
-                                >
-                                  <Lock className="h-4 w-4 text-muted-foreground" />
-                                </Button>
-                              )}
+                          {field.description && (
+                            <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 ml-6">
+                              {field.description}
                             </div>
                           )}
-
-                          {hasError && (
-                            <div className="flex items-center space-x-1 text-destructive">
-                              <AlertCircle className="h-3 w-3" />
-                              <p className="text-xs">
-                                {fieldErrors[field.name]}
-                              </p>
-                            </div>
-                          )}
-
-                          {field.validation && (
-                            <p className="text-xs text-muted-foreground">
-                              {field.type === "number" &&
-                                field.validation.min !== undefined &&
-                                field.validation.max !== undefined &&
-                                `Value must be between ${field.validation.min} and ${field.validation.max}`}
+                        </label>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="space-y-1">
+                          <Label
+                            htmlFor={field.name}
+                            className={cn(
+                              "flex items-center space-x-2",
+                              hasError && "text-destructive",
+                            )}
+                          >
+                            {FieldIcon && (
+                              <FieldIcon className="h-4 w-4 text-muted-foreground" />
+                            )}
+                            <span>{field.label}</span>
+                            {field.required && (
+                              <Badge
+                                variant="secondary"
+                                className="ml-2 text-xs px-1.5 py-0"
+                              >
+                                Required
+                              </Badge>
+                            )}
+                          </Label>
+                          {field.description && (
+                            <p className="text-xs text-muted-foreground ml-6">
+                              {field.description}
                             </p>
                           )}
-                        </>
-                      )}
-                    </div>
-                  );
-                })
-              )}
+                        </div>
+                        {field.type === "string[]" ? (
+                          renderStringArrayField(field)
+                        ) : (
+                          <div className="relative">
+                            <Input
+                              id={field.name}
+                              type={
+                                isPasswordField && !showPassword[field.name]
+                                  ? "password"
+                                  : field.type === "number"
+                                    ? "number"
+                                    : "text"
+                              }
+                              placeholder={field.placeholder}
+                              value={String(configValues[field.name] ?? "")}
+                              onChange={(e) =>
+                                handleFieldChange(field, e.target.value)
+                              }
+                              min={field.validation?.min}
+                              max={field.validation?.max}
+                              className={cn(
+                                "pr-10",
+                                hasError &&
+                                  "border-destructive focus-visible:ring-destructive",
+                                isPasswordField && "font-mono",
+                              )}
+                            />
+
+                            {isPasswordField && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
+                                onClick={() =>
+                                  togglePasswordVisibility(field.name)
+                                }
+                              >
+                                <Lock className="h-4 w-4 text-muted-foreground" />
+                              </Button>
+                            )}
+                          </div>
+                        )}
+
+                        {hasError && (
+                          <div className="flex items-center space-x-1 text-destructive">
+                            <AlertCircle className="h-3 w-3" />
+                            <p className="text-xs">{fieldErrors[field.name]}</p>
+                          </div>
+                        )}
+
+                        {field.validation && (
+                          <p className="text-xs text-muted-foreground">
+                            {field.type === "number" &&
+                              field.validation.min !== undefined &&
+                              field.validation.max !== undefined &&
+                              `Value must be between ${field.validation.min} and ${field.validation.max}`}
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <Separator className="my-4" />
