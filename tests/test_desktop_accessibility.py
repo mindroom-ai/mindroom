@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import sys
 from collections import OrderedDict, UserList
 from dataclasses import replace
@@ -1637,9 +1639,13 @@ def test_mac_stop_during_sparse_tree_walk_prevents_ax_enablement(monkeypatch: py
     assert services.app_attribute_calls == []
 
 
-def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
+@pytest.mark.parametrize("actions_available", [True, False])
+def test_mac_flatten_avoids_duplicate_label_and_action_ipcs(actions_available: bool) -> None:
     """Flattening fetches each label attribute and action list at most once per node."""
     backend, services, _ = _fake_mac_backend()
+    long_help = "Déjà vu " * 80
+    services.attributes["button"]["help"] = long_help
+    services.actions["button"].reverse()
     attr_calls: dict[tuple[object, str], int] = {}
     action_calls: dict[object, int] = {}
     orig_attr = services.AXUIElementCopyAttributeValue
@@ -1651,6 +1657,8 @@ def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
 
     def counting_actions(reference: object, unused: object) -> tuple[int, object]:
         action_calls[reference] = action_calls.get(reference, 0) + 1
+        if reference == "button" and not actions_available:
+            return -25205, None
         return orig_actions(reference, unused)
 
     services.app_attribute_errors["AXManualAccessibility"] = -25205
@@ -1664,7 +1672,12 @@ def test_mac_flatten_avoids_duplicate_label_and_action_ipcs() -> None:
         for attr in ("title", "description", "help", "identifier"):
             assert attr_calls[(ref, attr)] == 1
     button_idx = next(el.index for el in stored.public.elements if el.name == "Save")
-    assert stored.identities[button_idx].content_fingerprint == backend._element_content_fingerprint("button", "draft")
+    identity = stored.identities[button_idx]
+    actions = json.dumps(["AXPress", "Name:Unsafe\nTarget:0x0"]) if actions_available else None
+    expected_content = json.dumps(["Save", None, long_help, None, "draft", actions]).encode()
+    expected_metadata = json.dumps(["Save", None, long_help, None, None, actions]).encode()
+    assert identity.content_fingerprint == hashlib.sha256(expected_content).hexdigest()
+    assert identity.metadata_fingerprint == hashlib.sha256(expected_metadata).hexdigest()
 
 
 def test_mac_flatten_caps_queued_children_bounds_app_name_and_formats_refs() -> None:

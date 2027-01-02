@@ -2889,15 +2889,13 @@ class _MacAccessibilityBackend:
         )
         identity = _MacElementIdentity(
             ancestors,
-            self._element_content_fingerprint(
-                reference,
+            _element_content_fingerprint(
                 raw_value,
                 raw_labels=raw_labels,
                 raw_actions=raw_actions,
                 linked_title=linked_title,
             ),
-            self._element_content_fingerprint(
-                reference,
+            _element_content_fingerprint(
                 None,
                 raw_labels=raw_labels,
                 raw_actions=raw_actions,
@@ -3207,28 +3205,6 @@ class _MacAccessibilityBackend:
             return settable, settable
         return include, None
 
-    def _element_content_fingerprint(
-        self,
-        reference: object,
-        raw_value: object,
-        *,
-        raw_labels: tuple[object, object, object, object] | None = None,
-        raw_actions: list[str] | None | _UnsetType = _UNSET,
-        linked_title: str | None = None,
-    ) -> str:
-        # Hash full local text: truncation of the public tree must not hide a changed target.
-        labels = self._raw_labels(reference) if raw_labels is None else raw_labels
-        fetched_actions = self._raw_action_names(reference) if isinstance(raw_actions, _UnsetType) else raw_actions
-        content: list[object] = [*labels, raw_value]
-        if fetched_actions is not None:
-            content.append(json.dumps(sorted(fetched_actions)))
-        else:
-            content.append(None)
-        if linked_title is not None:
-            content.append(linked_title)
-        scalars = [value if isinstance(value, str) else _bounded_value(value) for value in content]
-        return hashlib.sha256(json.dumps(scalars, ensure_ascii=True).encode()).hexdigest()
-
     def _running_application(self, app_id: str, *, expected_pid: int | None = None) -> _RunningApplication:
         matches = [
             application
@@ -3505,14 +3481,6 @@ class _MacAccessibilityBackend:
             return True
         element_pid = self._element_pid(window_element)
         return element_pid is not None and element_pid != app_pid
-
-    def _raw_labels(self, reference: object) -> tuple[object, object, object, object]:
-        return (
-            self._copy_attribute(reference, self._services.kAXTitleAttribute),
-            self._copy_attribute(reference, self._services.kAXDescriptionAttribute),
-            self._copy_attribute(reference, self._services.kAXHelpAttribute),
-            self._copy_attribute(reference, self._services.kAXIdentifierAttribute),
-        )
 
     def _element_rect(self, reference: object) -> DesktopRect | None:
         position = self._copy_attribute(reference, self._services.kAXPositionAttribute)
@@ -4110,6 +4078,22 @@ def _same_window_target(left: _StoredMacState, right: _StoredMacState) -> bool:
         and left.window_id == right.window_id
         and _attached_sheet_signature(left.attached_sheets) == _attached_sheet_signature(right.attached_sheets)
     )
+
+
+def _element_content_fingerprint(
+    raw_value: object,
+    *,
+    raw_labels: tuple[object, object, object, object],
+    raw_actions: list[str] | None,
+    linked_title: str | None,
+) -> str:
+    # Hash full local text: truncation of the public tree must not hide a changed target.
+    actions = json.dumps(sorted(raw_actions)) if raw_actions is not None else None
+    content = [*raw_labels, raw_value, actions]
+    if linked_title is not None:
+        content.append(linked_title)
+    scalars = [value if isinstance(value, str) else _bounded_value(value) for value in content]
+    return hashlib.sha256(json.dumps(scalars, ensure_ascii=True).encode()).hexdigest()
 
 
 def _element_signature(element: AccessibilityElement) -> dict[str, object]:
