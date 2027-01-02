@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -45,10 +46,16 @@ from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoor
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.room_settings import MODEL, resolve_room_setting
+from mindroom.room_steward import membership_observers
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.startup_errors import PermanentStartupError
-from tests.access_schema_support import refresh_memberships, with_responder_access
+from tests.access_schema_support import (
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_helpers import admit_dispatch_event, membership_position
@@ -435,57 +442,26 @@ async def _syncing(
         await asyncio.gather(sync, return_exceptions=True)
 
 
-async def _consume_frame(bot: AgentBot, session: DurableSync, frame: bytes) -> None:
+async def _consume_frame(
+    bot: AgentBot,
+    session: DurableSync,
+    frame: bytes,
+    *,
+    recovered: list[dict[str, object]] | None = None,
+) -> list[SyncRecord]:
+    """Consume one real nio frame, including any paginated recovery, and return its records in order."""
     frames: asyncio.Queue[bytes] = asyncio.Queue()
     frames.put_nowait(frame)
 
-    async def request(*_args: object, **_kwargs: object) -> bytes:
+    async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
+        if "/messages" in path:
+            assert recovered is not None, f"Unexpected pagination: {path}"
+            return json.dumps({"start": "next", "end": "next2", "chunk": recovered}).encode()
+        assert "/sync" in path
         return await frames.get()
 
     session._transport.request = request
     skip_crypto_maintenance(session)
-    runner = asyncio.create_task(session.run())
-    completed = False
-
-    async def after_sync(_receipt_new: bool) -> None:
-        nonlocal completed
-        completed = True
-
-    try:
-        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            while not completed:
-                facts = await _consume_one_ingestion_batch(
-                    session,
-                    bot.journal_principal(),
-                    account_id=bot.agent_user.user_id,
-                    before_admission=bot._before_ingestion_admission,
-                    after_admission=bot._after_ingestion_admission,
-                    after_sync=after_sync,
-                )
-                if facts is None:
-                    await session.wait_for_work()
-    finally:
-        runner.cancel()
-        await asyncio.gather(runner, return_exceptions=True)
-
-
-async def _consume_repaired_frame(
-    bot: AgentBot,
-    session: DurableSync,
-    frame: dict[str, object],
-    recovered: list[dict[str, object]],
-) -> list[SyncRecord]:
-    """Consume a limited sync using a real Nio gap-recovery response."""
-    frames: asyncio.Queue[bytes] = asyncio.Queue()
-    frames.put_nowait(json.dumps(frame).encode())
-
-    async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
-        if "/messages" in path:
-            return json.dumps({"start": "next", "end": "next2", "chunk": recovered}).encode()
-        return await frames.get()
-
-    session._transport.request = request
-    runner = asyncio.create_task(session.run())
     complete = False
     seen: list[SyncRecord] = []
 
@@ -493,26 +469,178 @@ async def _consume_repaired_frame(
         nonlocal complete
         complete = True
 
+    async def consume() -> None:
+        while not complete:
+            batch = await session.next_batch()
+            if batch is not None:
+                seen.extend(batch.records)
+            facts = await _consume_one_ingestion_batch(
+                session,
+                bot.journal_principal(),
+                account_id=bot.matrix_id.full_id,
+                before_admission=bot._before_ingestion_admission,
+                after_admission=bot._after_ingestion_admission,
+                after_sync=after_sync,
+            )
+            if facts is None:
+                await session.wait_for_work()
+
+    consumer = asyncio.create_task(consume())
+    runner = asyncio.create_task(session.run())
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            while not complete:
-                batch = await session.next_batch()
-                if batch is not None:
-                    seen.extend(batch.records)
-                facts = await _consume_one_ingestion_batch(
-                    session,
-                    bot.journal_principal(),
-                    account_id=bot.matrix_id.full_id,
-                    before_admission=bot._before_ingestion_admission,
-                    after_admission=bot._after_ingestion_admission,
-                    after_sync=after_sync,
-                )
-                if facts is None:
-                    await session.wait_for_work()
+            done, _ = await asyncio.wait((runner, consumer), return_when=asyncio.FIRST_COMPLETED)
+            if runner in done:
+                runner.result()
+            await consumer
     finally:
         runner.cancel()
-        await asyncio.gather(runner, return_exceptions=True)
+        consumer.cancel()
+        await asyncio.gather(runner, consumer, return_exceptions=True)
     return seen
+
+
+def _reply_grant_frame(
+    mode: str,
+    token: str,
+    account: str,
+    room_id: str,
+    *,
+    requester: str | None = None,
+) -> bytes:
+    """Describe a joined room in either sync wire format."""
+    state = [member_event(account, "join", event_id=f"$join-{room_id}").source]
+    if requester is not None:
+        state.append(member_event(requester, "join").source)
+    window = {"limited": False, "prev_batch": f"window-{token}"}
+    if mode == "sliding":
+        room = {**window, "initial": True, "membership": "join", "required_state": state, "timeline": []}
+        return json.dumps({"pos": token, "rooms": {room_id: room}}).encode()
+    room = {"state": {"events": state}, "timeline": {**window, "events": []}}
+    return json.dumps({"next_batch": token, "rooms": {"join": {room_id: room}}}).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "after_invite", "loses_history"),
+    [
+        pytest.param("classic", False, True, id="classic-first-join"),
+        pytest.param("sliding", False, False, id="sliding-first-join"),
+        pytest.param("sliding", True, True, id="sliding-join-after-invite"),
+    ],
+)
+async def test_fresh_join_during_held_refresh(  # noqa: PLR0915 - one observer lifecycle through the held read
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    *,
+    after_invite: bool,
+    loses_history: bool,
+) -> None:
+    """A fresh join voids a stale read, but only history loss revokes the joining observer's grants."""
+    bot = _agent_bot(tmp_path, agent_name=ROUTER_AGENT_NAME)
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    other = _agent_bot(tmp_path, orchestrator=runtime)
+    config, paths = bot.config, bot.runtime_paths
+    config.agents["code"].access = ResponderAccessConfig(
+        current_room_members=True,
+        members_of_rooms=["primary", "other"],
+    )
+    other_room, new_room = "!other:localhost", "!new:localhost"
+    state = MatrixState.load(runtime_paths=paths)
+    state.add_room("primary", ROOM, "#primary:localhost", "Primary")
+    state.add_room("other", other_room, "#other:localhost", "Other")
+    save_matrix_state(state, paths)
+
+    account, other_account = bot.matrix_id.full_id, other.matrix_id.full_id
+    requester, new_member = "@requester:localhost", "@new-member:localhost"
+    other_client = make_matrix_client_mock(user_id=other_account)
+    other_client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[other_room])
+    other_client.joined_members.return_value = joined_members_response(other_room, other_account, requester)
+    other.client = other_client
+    bot.running = other.running = True
+    sync, index = runtime.agent_reply_membership_sync, runtime.agent_reply_memberships
+    other.mark_sync_loop_started()
+    assert sync.observer_frame_settled(other_account)
+    refresh = partial(index.refresh, config, paths, partial(membership_observers, runtime.agent_bots))
+
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def read_other(room_id: str) -> nio.JoinedMembersResponse:
+        assert room_id == other_room
+        reading.set()
+        await release.wait()
+        return joined_members_response(room_id, other_account, requester, new_member)
+
+    durable = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
+    call_manager = await start_call_manager(bot)
+    async with _owned_session(bot, durable) as session:
+        monkeypatch.setattr(
+            session.client,
+            "joined_rooms",
+            AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[ROOM])),
+        )
+        monkeypatch.setattr(
+            session.client,
+            "joined_members",
+            AsyncMock(return_value=joined_members_response(ROOM, account, requester)),
+        )
+        bot.mark_sync_loop_started()
+        await _consume_frame(bot, session, _reply_grant_frame(mode, "s1", account, ROOM))
+        if after_invite:
+            invite = {
+                "type": "m.room.member",
+                "sender": requester,
+                "state_key": account,
+                "content": {"membership": "invite"},
+            }
+            frame = {"pos": "invited", "rooms": {new_room: {"membership": "invite", "invite_state": [invite]}}}
+            invited = await _consume_frame(bot, session, json.dumps(frame).encode())
+            assert [record.membership.current for record in invited if record.membership is not None] == ["invite"]
+        assert sync.observer_frame_settled(account)
+        assert await refresh() == "published"
+        assert index.is_allowed(requester, ["primary"], config, paths)
+        assert index.is_allowed(requester, ["other"], config, paths)
+        call_manager.reset_mock()
+
+        other_client.joined_members.side_effect = read_other
+        held = asyncio.create_task(refresh())
+        try:
+            await asyncio.wait_for(reading.wait(), SETTLE_TIMEOUT_SECONDS)
+            seen = await _consume_frame(
+                bot,
+                session,
+                _reply_grant_frame(mode, "s2", account, new_room, requester=requester),
+            )
+            assert [record.room_id for record in seen if record.kind is RecordKind.LOSS] == (
+                [new_room] if loses_history else []
+            )
+            assert (new_room, requester, {"membership": "join"}) in [
+                (record.room_id, record.source.get("state_key"), record.source.get("content"))
+                for record in seen
+                if record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
+            ]
+
+            keeps_primary = not loses_history
+            assert index.is_allowed(requester, ["primary"], config, paths) is keeps_primary
+            assert index.is_allowed(requester, ["other"], config, paths)
+            assert not index.is_current_room_member(requester, new_room, config, paths)
+            assert index.grants_pending(config, joined_rooms=[], current_room_id=new_room)
+            if loses_history:
+                call_manager.revoke_screens.assert_called_once_with(None)
+            else:
+                call_manager.revoke_screens.assert_not_called()
+
+            release.set()
+            # Even without history loss, the new room invalidates the held read's old room inventory.
+            assert await asyncio.wait_for(held, SETTLE_TIMEOUT_SECONDS) == "voided"
+            assert index.is_allowed(requester, ["primary"], config, paths) is keeps_primary
+            assert index.is_allowed(requester, ["other"], config, paths)
+            assert not index.is_allowed(new_member, ["other"], config, paths)
+        finally:
+            held.cancel()
+            await asyncio.gather(held, return_exceptions=True)
+            await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
 
 @pytest.mark.asyncio
@@ -654,7 +782,7 @@ async def test_repaired_gap_fences_grants_until_authoritative_refresh(
                 },
             },
         }
-        seen = await _consume_repaired_frame(bot, session, frame, [*recovered, tail])
+        seen = await _consume_frame(bot, session, json.dumps(frame).encode(), recovered=[*recovered, tail])
         assert not index.is_allowed(sender, ["grant"], bot.config, bot.runtime_paths)
         assert not any(record.kind is RecordKind.LOSS for record in seen)
         assert [record.provenance for record in seen if record.source.get("event_id") == "$leave"] == [
