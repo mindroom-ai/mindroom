@@ -1563,6 +1563,10 @@ def test_a_failed_todo_write_keeps_the_stored_plan_and_leaves_no_temp_file(
         ({"action": "plan"}, "`tasks` is required"),
         ({"action": "plan", "tasks": "Step 1", "title": "extra"}, "`title`"),
         ({"action": "plan", "tasks": "Step 1", "show_all": True}, "`show_all`"),
+        (
+            {"action": "plan", "tasks": "Step 1", "dry_run": True, "title": "extra"},
+            "Error: parameter(s) `title`, `dry_run` cannot be used with action='plan'.",
+        ),
         ({"action": "add"}, "`title` is required"),
         ({"action": "add", "title": "Task", "tasks": "extra"}, "`tasks`"),
         ({"action": "list", "status": "open"}, "`status`"),
@@ -1592,3 +1596,12 @@ def test_todo_action_parameter_validation(
 
     assert result.startswith("Error:")
     assert expected in result
+
+
+def test_todo_false_flags_are_omitted_for_other_actions(tmp_path: Path) -> None:
+    """Explicit false flags do not invalidate an action that does not accept them."""
+    tool = _todo(_config(tmp_path))
+    result = tool.todo(action="list_templates", show_all=False, dry_run=False)
+
+    assert result.startswith("| source | name |")
+    assert result == tool.todo(action="list_templates")
