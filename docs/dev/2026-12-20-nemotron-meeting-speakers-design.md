@@ -8,7 +8,7 @@ This does not identify people, change live text, or apply to mic or native calls
 ## Decisions
 
 - Keep the existing STT request and only use word timestamps already present in a compatible response.
-- Align to the original token text and leave words without a time unlabeled.
+- Align to the original token text, and keep a word without a time with the speaker before it.
 - Hold bounded remote audio in RAM for newly admitted opt-in calls only, and require coverage of the committed remote speech lines before trying once at settlement.
 - Use a fixed, offline CPU child and stock hash-pinned Nemotron 3 weights supplied by the operator, with no executable setting and no identities or text in its input.
 - Pack unique media in chronological order, keep real joins, and give no evidence credit to injected silence or repeated uploads.

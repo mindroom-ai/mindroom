@@ -159,6 +159,25 @@ async def test_a_pause_makes_a_change_of_voice_more_likely(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("gap", "label"), [(0.0, 1), (10.0, 2)], ids=["joined", "after-silence"])
+async def test_silence_between_clips_counts_as_a_pause(
+    monkeypatch: pytest.MonkeyPatch,
+    gap: float,
+    label: int,
+) -> None:
+    """Packing shortens the silence between clips for the worker, not for deciding who replied."""
+    first = _clip("a", 0, "Ready?", ("Ready", 3.6, 4))
+    reply = _clip("b", 4 + gap, "Yes.", ("Yes", 0, 0.2))
+
+    async def scores(_model: Path, chunks: list[nemotron._AudioChunk]) -> bytes:
+        return _scores((400, {3: 250}), (chunks[1].separator // 160, {}), (400, {3: 128, 5: 192}))
+
+    monkeypatch.setattr(nemotron, "_run_worker", scores)
+    result = await attribute_remote(Nemotron("/model"), [first, reply])
+    assert [segment.remote_speaker for segment in result["b"]] == [label]
+
+
+@pytest.mark.asyncio
 async def test_a_recording_without_any_voice_stays_unlabeled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Background noise must not be presented as a speaker."""
     clip = _clip("a", 0, "Hm.", ("Hm", 0.1, 0.5))

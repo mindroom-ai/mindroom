@@ -160,23 +160,24 @@ def _label_words(
     tracks = [scores[channel::CHANNELS] for channel in range(CHANNELS)]
     totals = [0.0] * CHANNELS
     origins: list[list[int]] = []
-    spoken = 0.0
+    begins = spoken = 0.0  # Seconds in the meeting; packing shortens the silence between clips.
     for clip, (first, _) in zip(clips, placements, strict=True):
+        begins += clip.gap
         for start, end in clip.words:
-            left, right = first + start * RATE, first + end * RATE
-            switch = _SWITCH_COST / (1 + _PAUSE_DISCOUNT * max(0.0, left - spoken) / RATE)
-            spoken = right
+            switch = _SWITCH_COST / (1 + _PAUSE_DISCOUNT * max(0.0, begins + start - spoken))
+            spoken = begins + end
             leader = max(range(CHANNELS), key=totals.__getitem__)
             origins.append([c if totals[c] >= totals[leader] - switch else leader for c in range(CHANNELS)])
             weight = 5 * min(max(end - start, 0.08), 0.6)
-            frame = min(int(left // FRAME_SAMPLES), len(tracks[0]) - 1)
-            stop = max(frame + 1, math.ceil(right / FRAME_SAMPLES))
+            frame = min(int((first + start * RATE) // FRAME_SAMPLES), len(tracks[0]) - 1)
+            stop = max(frame + 1, math.ceil((first + end * RATE) / FRAME_SAMPLES))
             heard = [track[frame:stop] for track in tracks]
             totals = [
                 max(totals[c], totals[leader] - switch)
                 + weight * math.log(max(sum(heard[c]) / (255 * len(heard[c])), _SCORE_FLOOR))
                 for c in range(CHANNELS)
             ]
+        begins += clip.seconds
     voice = max(range(CHANNELS), key=totals.__getitem__)
     path = []
     for origin in reversed(origins):
