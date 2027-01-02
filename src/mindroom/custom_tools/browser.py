@@ -1527,6 +1527,11 @@ class BrowserTools(Toolkit):
         observation: str | None = None,
         focus: bool | None = None,
     ) -> str | ToolValue:
+        kwargs = {
+            name: value
+            for name, value in locals().items()
+            if name not in {"self", "computer", "context", "scope", "action"}
+        }
         requester_id, agent_name = scope
         target = computer.pin
         router = desktop_response_router(context.client)
@@ -1549,35 +1554,7 @@ class BrowserTools(Toolkit):
         )
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
         precheck_stable = True if probe_stable else known_stable
-        kwargs: dict[str, Any] = {
-            "target_url": target_url,
-            "target_id": target_id,
-            "limit": limit,
-            "max_chars": max_chars,
-            "mode": mode,
-            "snapshot_format": snapshot_format,
-            "refs": refs,
-            "interactive": interactive,
-            "compact": compact,
-            "diff": diff,
-            "selector": selector,
-            "depth": depth,
-            "full_page": full_page,
-            "ref": ref,
-            "input_ref": input_ref,
-            "element": element,
-            "image_type": image_type,
-            "return_attachment": return_attachment,
-            "level": level,
-            "paths": paths,
-            "timeout_ms": timeout_ms,
-            "accept": accept,
-            "prompt_text": prompt_text,
-            "request": request,
-            "observation": observation,
-            "focus": focus,
-            "allow_private_networks": self._allow_private_networks,
-        }
+        kwargs["allow_private_networks"] = self._allow_private_networks
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
             action,
