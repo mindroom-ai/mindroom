@@ -38,7 +38,7 @@ from mindroom.providers.openai.codex_auth import (
 )
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.providers.pipeline import fallback, retry
-from mindroom.providers.registry import _cooldown_key, build_model_provider
+from mindroom.providers.registry import build_model_provider, model_cooldown_key
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
@@ -785,7 +785,7 @@ async def test_shared_device_flow_preserves_host_and_personal_logins_and_cooldow
         "proxy": _SHARED_CODEX | {"extra_kwargs": {"client_params": {"base_url": "https://proxy.example/codex"}}},
     }
     config = Config.model_validate({"models": models})
-    scopes = {name: _cooldown_key(config, name, runtime_paths=paths) for name in models}
+    scopes = {name: model_cooldown_key(config, name, runtime_paths=paths) for name in models}
     assert scopes["default"].endswith(":codex:shared")
     assert not scopes["proxy"].endswith(":codex:shared")
     assert not scopes["invalid"].endswith(":codex:shared")
@@ -948,7 +948,7 @@ async def test_named_rows_and_removed_slots_are_isolated(
     publish_api_payload(main.app, config.model_dump(mode="json"))
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
     keys = [
-        _cooldown_key(config, name, runtime_paths=paths, execution_identity=identity)
+        model_cooldown_key(config, name, runtime_paths=paths, execution_identity=identity)
         for name in ("default", "personal")
     ]
     for key, slot in zip(keys, ("work", "personal"), strict=True):

@@ -90,7 +90,8 @@ Each fallback sizes the XML history for its own window.
 A successful fallback handles the remaining chunks.
 Text compaction can reuse the conversation's warm prompt cache when the last request's prefix still matches and includes the history being summarized, even if the next reply will use different instructions or tools.
 Goal-mode replies can reuse the cache for mid-reply text compaction, but text compaction between replies after a goal-mode reply uses XML because the temporary goal context is not saved.
-A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
+Without a dedicated compaction model, foreground compaction can reuse the cache of an eligible fallback that answered the conversation.
+If that cache cannot be reused, including whenever the fallback runs on Claude Code, or the fork fails, compaction starts a fresh XML summary on the configured model.
 On Claude Code, a fork can write a text summary only through the matching live process, which is retired after it sees the compaction directive.
 If there is no matching process, foreground compaction uses XML as usual.
 
@@ -185,7 +186,7 @@ After a reply, MindRoom can summarize a large Matrix conversation in the backgro
 By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches or Ollama with its default or a positive `keep_alive`.
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Claude Code, Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
-Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
+Idle compaction skips cold or uncached conversations, replies served by fallbacks, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
 Idle compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 It has no cold-summary fallback.
 For Claude Code, choose an idle delay shorter than five minutes, and even then the process may already be gone.

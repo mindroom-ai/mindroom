@@ -3964,7 +3964,7 @@ async def test_a_native_checkpoint_ends_the_search_for_a_cached_request(tmp_path
 
 @pytest.mark.asyncio
 async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind(tmp_path: Path) -> None:
-    """The primary's matching answer moves its own marker; the fallback keeps its usual rungs and no stamp."""
+    """The primary's matching answer moves its own marker; the fallback keeps its usual rungs and stamps its request."""
     denied = httpx.Response(401, json={"type": "error", "error": {"type": "authentication_error", "message": "Denied"}})
     primary_wire = Wire(_picture_reply("anthropic"), _picture_reply("anthropic"), denied)
     fallback_wire = Wire(_picture_reply("anthropic"))
@@ -3994,8 +3994,8 @@ async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind
     await run_loop(agent, messages)
     assert _message_breakpoints(primary_wire.body())[1] == [2, 5]
     assert _message_breakpoints(fallback_wire.body())[1] == [4, 5]
-    assert messages[-1].meta.attempt_rewritten
-    assert messages[-1].meta.request_identity is None
+    assert not messages[-1].meta.attempt_rewritten
+    assert is_v2_stamp(messages[-1].meta.request_identity)
 
 
 @pytest.mark.asyncio

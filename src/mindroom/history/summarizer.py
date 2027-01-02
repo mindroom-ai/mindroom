@@ -26,6 +26,7 @@ from mindroom.history.replay import (
     estimate_summary_text_tokens,
     estimate_summary_wrapper_tokens,
 )
+from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionForkToolCallError,
@@ -41,6 +42,7 @@ from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
 from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS, replayed_summary_text
 from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
@@ -49,16 +51,19 @@ from mindroom.llm.errors import (
     ProviderError,
     WarmCacheUnavailableError,
 )
+from mindroom.llm.request_identity import latest_fallback_model
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.pipeline.fallback import fallback_request, is_cooling
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.token_counting.families import family_token_upper_bound
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
@@ -140,6 +145,7 @@ class Summarizer:
     focus_tokens: int = 0
     focus_directive: str = ""
     allow_warm_fork: bool = True
+    fallback_fork: Callable[[SummaryModel, SummaryFork], SummaryFork | None] | None = None
 
     @property
     def _request_prompt(self) -> str:
@@ -249,6 +255,51 @@ def summary_config_guard(session_id: str, validate: Callable[[Config], None]) ->
         _SUMMARY_CONFIG_GUARD.reset(token)
 
 
+def _fallback_fork(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    active_name: str,
+    identity: ToolExecutionIdentity | None,
+    candidate: SummaryModel,
+    fork: SummaryFork,
+) -> SummaryFork | None:
+    name = candidate.name
+    route = config.models[name]
+    if (window := route.context_window) is None:
+        return None
+    key = provider_registry.model_cooldown_key(config, name, runtime_paths=runtime_paths, execution_identity=identity)
+
+    def ready() -> bool:
+        live = live_runtime_config() or config
+        return (
+            active_name in live.models
+            and name in live.fallback_references(active_name)
+            and (cfg := live.models[name]).configured_destination() == route.configured_destination()
+            and (cfg.reasoning, cfg.context_window) == (route.reasoning, window)
+            and not is_cooling(key)
+            and (candidate.eligible is None or candidate.eligible())
+        )
+
+    if not ready():
+        return None
+    provider = candidate.load().model
+    assert provider is not None
+    sent = fallback_request(provider, fork.request, model_name=name)
+
+    async def on_send(body: Mapping[str, object]) -> None:
+        if not ready():
+            reason = "fallback_no_longer_eligible"
+            raise WarmCacheUnavailableError(reason)
+        await sent.on_send(body)
+
+    return replace(
+        fork,
+        sizer=request_sizer(provider, config, name),
+        request=replace(sent, on_send=on_send),
+        context_window=window,
+    )
+
+
 def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
@@ -355,6 +406,9 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - primary_budget,
         focus_directive=steer,
+        fallback_fork=partial(_fallback_fork, config, runtime_paths, plan.active_model_name, execution_identity)
+        if not plan.explicit_compaction_model and plan.can_summarize_on_active_connection
+        else None,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -435,7 +489,7 @@ def _fork_fallback_reason(error: Exception) -> str:
     )
 
 
-async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade rules together
+async def _try_fork_summary(  # noqa: C901, PLR0912, PLR0915 - keep fork outcome and downgrade rules together
     summarizer: Summarizer,
     state: ChunkState,
     runs: Sequence[AnyRunRecord],
@@ -447,14 +501,28 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 ) -> SummaryChunk | None:
     fork, state.fork = state.fork, None
     assert fork is not None
-    current_provider = state.current_model.model
-    assert current_provider is not None
+    alias = latest_fallback_model(fork.request.messages)
+    candidate = state.current_model
+    assert candidate.model is not None
     fork_request, skip_reason = None, "different_provider_binding"
-    if summarizer.allow_warm_fork:
+    identity = candidate.model.identity if summarizer.allow_warm_fork else None
+    if alias is not None:
+        identity, skip_reason = None, "fallback_unavailable"
+        route = next((fb for fb in state.fallbacks if fb.name == alias), None)
+        if summarizer.fallback_fork is not None and not state.fork_only and route is not None:
+            candidate = route
+            try:
+                resolved = await asyncio.to_thread(summarizer.fallback_fork, route, fork)
+            except Exception as exc:
+                _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, alias, exc)
+                resolved = None
+            if resolved is not None:
+                fork, identity = resolved, resolved.sizer.model.identity
+    if identity is not None:
         prepare = partial(
             prepare_fork_request,
             fork,
-            summary_model_identity=current_provider.identity,
+            summary_model_identity=identity,
             fork_only=state.fork_only,
             clock=summarizer.clock,
         )
@@ -472,7 +540,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             **fields,
             compaction_strategy="skipped" if state.fork_only else "xml",
             fork_skip_reason=skip_reason,
-            model_name=state.current_model.name,
+            model_name=candidate.name,
         )
         return None
     last_usage: MessageMetrics | None = None
@@ -494,10 +562,9 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         tok = last_usage.tokens if last_usage else None
         toks = {k: getattr(tok, k, None) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")}
         log = logger.info if info else logger.warning
-        log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra, model_name=state.current_model.name)
+        log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra, model_name=candidate.name)
 
-    candidate = state.current_model
-    if candidate.eligible is not None and not candidate.eligible():
+    if alias is None and candidate.eligible is not None and not candidate.eligible():
         return None
     summarizer._begin_attempt(candidate.name)
     committed_work = asyncio.Event()
@@ -514,31 +581,40 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     except Exception as exc:
         if committed_work.is_set():
             raise
-        if isinstance(exc, WarmCacheUnavailableError):
+        if isinstance(exc, WarmCacheUnavailableError) or (alias is not None and isinstance(exc, AIPolicyError)):
             log_outcome(
                 "Compaction fork skipped",
                 info=True,
                 compaction_strategy="skipped" if state.fork_only else "xml",
-                fork_skip_reason=str(exc),
+                fork_skip_reason=str(exc)
+                if isinstance(exc, WarmCacheUnavailableError)
+                else "fallback_no_longer_eligible",
             )
             return None
-        if isinstance(exc, CodexIncludedUsageExhausted):
+        # An allowance check that blocks the fallback's own login says nothing about the configured model.
+        spare_blocked = (
+            alias is not None and isinstance(exc, ProviderError) and exc.code == CODEX_INCLUDED_USAGE_BLOCKED
+        )
+        if _terminal_summary_error(exc) and not spare_blocked:
+            raise
+        if alias is None and isinstance(exc, CodexIncludedUsageExhausted):
             # A separate compaction alias can list the provider that just ran the fork as a bound backup.
             state.fallbacks = tuple(fb for fb in state.fallbacks if fb.model is not fork.sizer.model)
-        if _terminal_summary_error(exc) or (
-            isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
+        if (
+            alias is None
+            and isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
         if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
-        state.warm_failure = exc
-        fork_fallback_reason = _fork_fallback_reason(exc)
+        if alias is None:
+            state.warm_failure = exc
         log_outcome(
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
-            fork_fallback_reason=fork_fallback_reason,
+            fork_fallback_reason=_fork_fallback_reason(exc),
             error=failure_text(exc),
         )
         return None

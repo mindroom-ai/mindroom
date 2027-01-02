@@ -458,6 +458,8 @@ def _scope(
         stamp_request_identity(answer_message, scope.model, replace(request, messages=request.messages[:index]))
         if guard == "legacy":
             answer_message.meta = replace(answer_message.meta, request_identity="a" * 64, cache_routing="b" * 64)
+    if guard == "fallback":
+        newest.messages[-1].meta = replace(newest.messages[-1].meta, fallback_model="spare")
     if guard == "unverified":
         scope.frame = request_frame("Question C", system="Changed system")
     if guard == "paused":
@@ -467,9 +469,10 @@ def _scope(
 
 
 @pytest.mark.asyncio
-async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_path: Path) -> None:
+@pytest.mark.parametrize("guard", ["", "fallback"])
+async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_path: Path, guard: str) -> None:
     """The wire prefix stays identical and canonical runs still feed full results to XML summaries."""
-    scope = _scope(tmp_path, age=400)
+    scope = _scope(tmp_path, age=400, guard=guard)
     assert RequestSizer(scope.model, None).size(scope.request(scope.reload()), now=scope.clock).cache.is_cold
     prepared = await scope.prepare()
     session = prepared.session

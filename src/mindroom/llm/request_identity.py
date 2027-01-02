@@ -10,6 +10,7 @@ from that message on.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import replace
 from pathlib import Path
@@ -23,17 +24,19 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.media import Audio, File, Image, Video
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, TurnCompleted
 
 __all__ = [
     "RequestDigestMemo",
     "audio_omission_boundary",
     "carried_answered_audio",
     "is_v2_stamp",
+    "latest_fallback_model",
     "matching_answer_indices",
     "message_digest",
     "plain_context_key",
     "request_prefixes",
+    "stamp_request_identity",
     "v2_digest",
     "wire_context_key",
 ]
@@ -169,6 +172,8 @@ def request_prefixes(
     key = model.context_key(request)
     if key is None:
         return [None] * (len(request.messages) + 1)
+    if request.fallback_model is not None:
+        key = v2_digest([key, request.fallback_model])
     digest = hashlib.sha256(key.encode())
     identities: list[str | None] = [_STAMP_VERSION + digest.hexdigest()]
     boundary = audio_omission_boundary(model, request.messages)
@@ -197,6 +202,29 @@ def request_prefixes(
     return identities
 
 
+async def stamp_request_identity(model: ModelProvider, request: ModelRequest, turn: TurnCompleted) -> None:
+    """Fill missing stamps only when the dispatched request matches the static route."""
+    meta = turn.message.meta
+    if meta.attempt_rewritten or meta.fallback_model != request.fallback_model:
+        return
+    static_routing = model.cache_route_key
+    cache_routing = meta.cache_routing if meta.cache_routing is not None else static_routing
+    request_identity = meta.request_identity
+    if cache_routing != static_routing:
+        # A wrapper may have stamped its projected request using the static route before seeing the answer.
+        request_identity = None
+    elif request_identity is None:
+        # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
+        request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]
+    if request_identity != meta.request_identity or cache_routing != meta.cache_routing:
+        turn.message.meta = replace(meta, request_identity=request_identity, cache_routing=cache_routing)
+
+
+def latest_fallback_model(messages: Sequence[Message]) -> str | None:
+    """Return the exact fallback alias of the newest answer, if it used one."""
+    return next((msg.meta.fallback_model for msg in reversed(messages) if msg.role == "assistant"), None)
+
+
 def matching_answer_indices(
     model: ModelProvider,
     request: ModelRequest,
@@ -211,6 +239,7 @@ def matching_answer_indices(
         recorded = message.meta.request_identity
         if (
             message.role != "assistant"
+            or message.meta.fallback_model != request.fallback_model
             or recorded is None
             or recorded != prefixes[index]
             or (sends_audio and carried_answered_audio(messages, index))

@@ -22,8 +22,10 @@ from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_policy import AIPolicyError
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.idle_compaction import compact_idle_scope
@@ -104,10 +106,15 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.native_compaction import replay_basis
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
+from mindroom.providers import registry
 from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.claude_sdk_process import ClaudeProcess
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
+from mindroom.providers.openai import build as openai_build
+from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
+from mindroom.providers.openai.codex_auth import borrow_managed_codex_login, user_codex_home, write_codex_auth
+from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
@@ -116,7 +123,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.context_scope import detached_requester_context
-from mindroom.tool_system.runtime_context import DetachedRequesterContext
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -142,7 +149,7 @@ from tests.providers.claude_code.support import CONVERSATION, fake_cli, text_tur
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
-from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
+from tests.providers.openai_family_support import openai_family_adapter, unsigned_jwt, write_cli_logins
 from tests.support.sessions import delete_runs, seed_session
 from tests.support.turn_mocks import install_model_providers
 
@@ -313,7 +320,14 @@ def _summarizer(
     )
 
 
-def _responses_sse(n: int, text: str, *, input_tokens: int, cached_tokens: int | None = None) -> httpx.Response:
+def _responses_sse(
+    n: int,
+    text: str,
+    *,
+    input_tokens: int,
+    cached_tokens: int | None = None,
+    tool: str | None = None,
+) -> httpx.Response:
     toks: dict[str, Any] = {"input_tokens": input_tokens, "output_tokens": 25, "total_tokens": input_tokens + 25}
     if cached_tokens is not None:
         toks["input_tokens_details"] = {"cached_tokens": cached_tokens}
@@ -324,6 +338,15 @@ def _responses_sse(n: int, text: str, *, input_tokens: int, cached_tokens: int |
         "status": "completed",
         "content": [{"type": "output_text", "text": text, "annotations": []}],
     }
+    if tool is not None:
+        item = {
+            "id": f"fc_{n}",
+            "type": "function_call",
+            "call_id": f"call_{n}",
+            "name": tool,
+            "arguments": "{}",
+            "status": "completed",
+        }
     return streamed_reply(
         {
             "id": f"resp_{n}",
@@ -1701,10 +1724,13 @@ async def _run_mid_turn(
     media: MediaInputs | None = None,
     request_template: ModelRequest | None = None,
     manual: bool = False,
+    real_identity: ToolExecutionIdentity | None = None,
 ) -> RunRecord:
     config, paths, store = env
     storage = store if scoped else None
-    if xml_calls is None:
+    if real_identity is not None:
+        assert xml_calls is None
+    elif xml_calls is None:
         install_model_providers(mp, {"default": model})
     else:
         mp.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
@@ -1738,6 +1764,7 @@ async def _run_mid_turn(
         storage=run_store,
         replay_plan=replay,
         prompt_id=turn.prompt.id,
+        execution_identity=real_identity,
         lifecycle=RecordingCompactionLifecycle(),
         turn_recorder=None,
     )
@@ -3097,3 +3124,291 @@ async def test_stored_text_compaction_on_native_capable_routes(
         assert summary["input"][: len(previous["input"])] == previous["input"]
         assert (summary["tools"], summary.get("instructions")) == (previous["tools"], previous.get("instructions"))
         assert all(text not in json.dumps(summary["input"]) for text in ("Next sample.", "Incoming goal"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_model", [True, False], ids=["same-model", "different-models"])
+@pytest.mark.parametrize(
+    "entry",
+    ["required", "queued", "live", "restart", "auto-mid-turn", "compact-context", "idle"],
+)
+async def test_wire_compaction_follows_the_fallback_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    *,
+    same_model: bool,
+) -> None:
+    await _wire_fallback_compaction(tmp_path, monkeypatch, entry, same_model=same_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "cooling",
+        "removed",
+        "denied",
+        "explicit",
+        "smaller-window",
+        "failed",
+        "reload-at-send",
+        "allowance-unverified",
+        "signed-out",
+    ],
+)
+async def test_wire_compaction_uses_primary_xml_when_fallback_fork_cannot_serve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    await _wire_fallback_compaction(tmp_path, monkeypatch, entry, same_model=True)
+
+
+async def _wire_fallback_compaction(  # noqa: C901, PLR0912, PLR0915 - one table of routes and compaction entries
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    *,
+    same_model: bool,
+) -> None:
+    mid_turn = entry in {"auto-mid-turn", "compact-context"}
+    primary_cfg = ModelConfig(
+        provider="codex",
+        id="gpt-6.2-sol",
+        context_window=48_000,
+        tags=["primary"],
+        fallbacks=["spare"],
+        extra_kwargs={"auth_scope": "user", "connection": "primary"},
+    )
+    spare_cfg = ModelConfig(
+        provider="codex",
+        id=primary_cfg.id if same_model else "gpt-6.1-terra",
+        context_window=9_000 if entry == "smaller-window" else 48_000,
+        tags=["spare"],
+        extra_kwargs={
+            "auth_scope": "user",
+            "connection": "spare",
+            "require_included_usage": entry == "allowance-unverified",
+        },
+    )
+    config, paths = _make_config(
+        tmp_path,
+        models={"default": primary_cfg, "spare": spare_cfg},
+        defaults_compaction=CompactionConfig(
+            enabled=True,
+            reserve_tokens=500,
+            replay_window_tokens=2_500 if mid_turn else 8_000,
+            threshold_tokens=1_600 if mid_turn else 6_000,
+        ),
+    )
+    config.prompts.pop("COMPACTION_SUMMARY_PROMPT")
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    identity = ToolExecutionIdentity("matrix", "test_agent", "@alice:example.org", "!r:example.org", "$t", "$t", "wire")
+    manager = get_runtime_credentials_manager(paths)
+
+    def login(slot: str) -> None:
+        write_codex_auth(
+            user_codex_home(paths.storage_root, identity.requester_id, slot),
+            {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": slot}},
+            credentials_manager=manager,
+        )
+
+    login("primary")
+    login("spare")
+    requests: list[tuple[str, str, dict[str, Any]]] = []
+    final_summary = formatted_summary("The samples were checked.")
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        slot = request.headers["chatgpt-account-id"]
+        body = json.loads(request.content)
+        prompt = json.dumps(body["input"])
+        kind = "fork" if "CONTEXT COMPACTION" in prompt else "xml" if "<new_conversation>" in prompt else "reply"
+        requests.append((slot, kind, body))
+        if len(requests) == 1 or (entry == "failed" and (slot, kind) == ("primary", "xml")):
+            return httpx2.Response(429, json={"error": {"code": "insufficient_quota", "message": "Quota exhausted"}})
+        if entry == "failed" and kind == "fork":
+            return httpx2.Response(400, json={"error": {"code": "context_length_exceeded", "message": "Too long"}})
+        tool = (
+            ("compact_context" if entry == "compact-context" else "probe_samples")
+            if mid_turn and len(requests) == 2
+            else None
+        )
+        text = "Samples checked." if kind == "reply" else final_summary
+        return _responses_sse(len(requests), text, input_tokens=12_000, cached_tokens=1_000, tool=tool)
+
+    if entry == "allowance-unverified":
+        window = {"used_percent": 95, "limit_window_seconds": 18_000, "reset_after_seconds": 9_000}
+        allowance = {
+            "account_id": "spare",
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": True,
+                "limit_reached": False,
+                "primary_window": {**window, "reset_at": int(time.time()) + 9_000},
+                "secondary_window": None,
+            },
+            "additional_rate_limits": None,
+            "credits": None,
+            "spend_control": None,
+            "rate_limit_reached_type": None,
+        }
+
+        # The spare may answer the reply, then its allowance cannot be checked again for the summary.
+        async def read_usage(*_args: object, **_kwargs: object) -> object:
+            return "transient" if len(requests) > 1 else allowance
+
+        monkeypatch.setattr(codex_usage, "_read_usage", read_usage)
+    if entry == "reload-at-send":
+
+        def reconnect(home: str, **kwargs: Any) -> Any:  # noqa: ANN401
+            if len(requests) == 2 and str(home).endswith("/spare"):
+                live_config.models["default"].fallbacks = []
+            return borrow_managed_codex_login(home, **kwargs)
+
+        monkeypatch.setattr(openai_build, "borrow_managed_codex_login", reconnect)
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond)) as client:
+        monkeypatch.setattr(
+            registry,
+            "build_openai_provider",
+            lambda cfg, rt: build_provider(cfg, replace(rt, http_client=client)),
+        )
+        active = registry.build_model_provider(config, paths, "default", execution_identity=identity)
+        route = active.native_history_route
+        assert route is not None
+        native = route.native_compaction_settings(threshold=1_600, history_generation="", allow_authored=False)
+        template = ModelRequest(messages=(), native_compaction=native, portable_replay=True)
+        with capture_logs() as logs:
+            if mid_turn:
+
+                def probe_samples() -> str:
+                    """Produce enough actual replay to trigger compaction without primary usage evidence."""
+                    return "sample verified " * 1_500
+
+                record = await _run_mid_turn(
+                    monkeypatch,
+                    (config, paths, storage),
+                    active,
+                    "wire",
+                    scoped=True,
+                    request_template=template,
+                    tools=[probe_samples],
+                    manual=entry == "compact-context",
+                    real_identity=identity,
+                )
+                assert record.content == "Samples checked."
+            else:
+                history = []
+                if entry == "required":
+                    tool_turn = calls(tool_call("search", "old_call"))[-1]
+                    assert isinstance(tool_turn, TurnCompleted)
+                    history = [
+                        _completed_run(
+                            "older",
+                            messages=[
+                                _msg("user", "Find earlier samples."),
+                                tool_turn.message,
+                                Message(role="tool", tool_call_id="old_call", content=TOOL_RESULT),
+                                _msg("assistant", "Found the samples."),
+                            ],
+                        ),
+                    ]
+                question = _msg("user", "Check the samples. " * (1_650 if entry == "required" else 1))
+                live = replace(
+                    template,
+                    messages=(*_SYS, *scope_history_messages(history, scope=TEST_AGENT_SCOPE), question),
+                    tools=(_TOOL,),
+                )
+                reply = (await complete(active, live)).message
+                seed_session(
+                    storage,
+                    _session("wire", runs=[*history, _completed_run("answered", messages=[question, reply])]),
+                )
+                ctx = replace(_scope_ctx(storage, "wire", config, paths), execution_identity=identity)
+                assert ctx.session is not None
+                if entry not in {"required", "restart"}:
+                    remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, "wire"), live)
+                if entry == "signed-out":
+                    (user_codex_home(paths.storage_root, identity.requester_id, "spare") / "auth.json").unlink()
+                if entry == "cooling":
+                    key = registry.model_cooldown_key(config, "spare", runtime_paths=paths, execution_identity=identity)
+                    monkeypatch.setitem(fallback_stage._COOLDOWN_UNTIL, key, time.monotonic() + 60)
+                live_config = config.model_copy(deep=True) if entry in {"removed", "reload-at-send"} else config
+                if entry == "removed":
+                    live_config.models["default"].fallbacks = []
+                if entry == "denied":
+                    live_config = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["primary"])})
+                inputs = _inputs(config, compaction_model="default" if entry == "explicit" else None)
+                if entry not in {"required", "idle"}:
+                    set_force_compaction(storage, session=ctx.session, forced=True)
+                with live_config_context(lambda: live_config):
+                    if entry == "live":
+                        assert not await compact_scope_now(
+                            ctx,
+                            inputs,
+                            lambda: active,
+                            RecordingCompactionLifecycle(),
+                            config,
+                            paths,
+                        )
+                    elif entry == "idle":
+                        assert await compact_idle_scope(ctx, inputs, active, config, idle_threshold=1) is None
+                    else:
+                        prepared = await prepare_scope_history(
+                            sizer=request_sizer(active, config, "default"),
+                            frame=RequestFrame(
+                                replace(template, tools=live.tools),
+                                _SYS,
+                                TurnMessages(prompt=_msg("user", "Continue.")),
+                            ),
+                            resolved_inputs=inputs,
+                            runtime_paths=paths,
+                            config=config,
+                            scope_context=ctx,
+                            compaction_lifecycle=RecordingCompactionLifecycle(),
+                            pipeline_timing=None,
+                            allow_native_compaction=True,
+                        )
+                        assert prepared.compaction_reply_outcome == "success"
+                assert not read_scope_state(ctx.session).pruned_tool_output_map()
+    order = [(slot, kind) for slot, kind, _ in requests]
+    assert order[:2] == [("primary", "reply"), ("spare", "reply")]
+    if entry == "idle":
+        assert order[2:] == []
+        return
+    if entry == "failed":
+        assert order[2:] == [("spare", "fork"), ("primary", "xml"), ("spare", "xml")]
+    elif entry in {
+        "cooling",
+        "removed",
+        "denied",
+        "explicit",
+        "smaller-window",
+        "reload-at-send",
+        "allowance-unverified",
+        "signed-out",
+    }:
+        assert order[2:] == [("primary", "xml")]
+        if entry == "reload-at-send":
+            assert any(log.get("fork_skip_reason") == "fallback_no_longer_eligible" for log in logs)
+        if entry == "allowance-unverified":
+            assert any("Could not verify Codex included usage" in str(log.get("error")) for log in logs)
+        return
+    else:
+        assert order[2:] == [("spare", "fork"), *(("primary", "reply"),) * mid_turn]
+    before, fork = requests[1][2], requests[2][2]
+    assert fork["input"][: len(before["input"])] == before["input"]
+    assert (fork.get("tools"), fork.get("instructions"), fork["prompt_cache_key"], fork["model"]) == (
+        before.get("tools"),
+        before.get("instructions"),
+        before["prompt_cache_key"],
+        before["model"],
+    )
+    assert "context_management" not in fork
+    assert any(
+        log["event"]
+        == ("Compaction fork failed; falling back to XML summary" if entry == "failed" else "Compaction fork completed")
+        and log["model_name"] == "spare"
+        for log in logs
+    )

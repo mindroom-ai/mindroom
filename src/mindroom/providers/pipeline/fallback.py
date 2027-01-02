@@ -49,6 +49,7 @@ from mindroom.llm.provider import (
     UsageReported,
     json_output_prompt,
 )
+from mindroom.llm.request_identity import latest_fallback_model, stamp_request_identity
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -59,7 +60,14 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
+__all__ = [
+    "ChainModel",
+    "FallbackEligibility",
+    "clear_cooldowns_for_scope",
+    "fallback_request",
+    "fallback_stream",
+    "is_cooling",
+]
 
 type FallbackEligibility = Callable[[str], bool]
 
@@ -93,26 +101,18 @@ class ChainModel:
     connection: str | None = None
 
 
-def _follows_fallback(messages: Sequence[Message]) -> bool:
-    """Return whether the latest assistant message in ``messages`` was answered by a fallback model."""
-    for message in reversed(messages):
-        if message.role == "assistant":
-            return message.meta.fallback_model is not None
-    return False
-
-
 def _primary_request(request: ModelRequest) -> ModelRequest:
     """Return ``request`` for the primary model, making continuation portable when following a fallback turn.
 
     Keeps the primary's own ``native_compaction`` checkpoint intact: foreign Responses IDs and encrypted items are
     already rejected per message via ``meta.fallback_model``.
     """
-    if _follows_fallback(request.messages):
+    if latest_fallback_model(request.messages) is not None:
         return replace(request, portable_replay=True, refused_routes=None)
     return replace(request, refused_routes=None) if request.refused_routes is not None else request
 
 
-def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
+def fallback_request(provider: ModelProvider, request: ModelRequest, *, model_name: str) -> ModelRequest:
     """Return ``request`` without the state only the first model's route can replay."""
     # A lazy fallback may require strict continuation. Durable peer input still follows the normal fit rules.
     if (
@@ -121,6 +121,12 @@ def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest
         and any(message.id == request.optional_tail_id and message.ephemeral for message in reversed(request.messages))
     ):
         request = request.without_optional_tail()
+    if (
+        request.deferred_tools.names
+        and not request.deferred_tools.portable
+        and not provider.capabilities.native_tool_search
+    ):
+        request = replace(request, deferred_tools=DeferredTools())
     return replace(
         request,
         native_compaction=None,
@@ -212,6 +218,12 @@ def _cooling(key: str, now: float) -> bool:
     return _COOLDOWN_UNTIL.get(key, 0.0) > now
 
 
+def is_cooling(key: str) -> bool:
+    """Check whether the route is currently cooling down without making a chain attempt."""
+    with _COOLDOWN_LOCK:
+        return _cooling(key, time.monotonic())
+
+
 def _log_fallback(failure: tuple[str, ProviderError] | None, *, to_model: str) -> None:
     if failure is None:
         return
@@ -246,13 +258,7 @@ async def _sendable(
     """
     try:
         provider = await asyncio.to_thread(member.build)
-        sent = _fallback_request(request, model_name=member.name)
-        if (
-            sent.deferred_tools.names
-            and not sent.deferred_tools.portable
-            and not provider.capabilities.native_tool_search
-        ):
-            sent = replace(sent, deferred_tools=DeferredTools())
+        sent = fallback_request(provider, request, model_name=member.name)
         sent = _with_structured_output_prompt(
             sent,
             from_mode=primary_structured_output,
@@ -288,12 +294,6 @@ def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvi
         usage.observe(UsageReported(message.metrics, final=False))
     msg = "Model stopped with model_context_window_exceeded before completing the response"
     raise ContextWindowExceeded(msg, provider=provider.identity.provider, provider_code=event.raw_stop_reason)
-
-
-def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
-    meta = event.message.meta
-    event.message.meta = replace(meta, attempt_rewritten=True, fallback_model=model_name, request_identity=None)
-    return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 
 def _in_turn(
@@ -406,14 +406,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         and isinstance(event, TurnCompleted)
                     ):
                         _check_terminal_context_rejection(event, provider, usage)
-                    if not is_fallback or not isinstance(event, TurnCompleted):
-                        yield event
-                        continue
-                    yield _fallback_turn(
-                        event,
-                        member.name,
-                        omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
-                    )
+                    if is_fallback and isinstance(event, TurnCompleted):
+                        event.message.meta = replace(event.message.meta, fallback_model=member.name)
+                        await stamp_request_identity(provider, sent, event)
+                        if request.optional_tail_id is not None and sent.optional_tail_id is None:
+                            yield replace(event, omitted_optional_tail=True)
+                            continue
+                    yield event
         except (AIPolicyError, ProviderError) as error:
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:

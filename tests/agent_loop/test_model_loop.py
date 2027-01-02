@@ -43,6 +43,7 @@ from mindroom.history.request_size import RequestSizer
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
 from mindroom.llm import request_identity
 from mindroom.llm.errors import (
+    AuthenticationFailed,
     ContextWindowExceeded,
     ModelOutputLimitError,
     ModelSafeguardRefusal,
@@ -1388,6 +1389,64 @@ async def test_a_denied_call_answers_with_its_note_as_a_failed_call_that_keeps_i
         "Alice declined.",
     )
     assert (denial.tool_call_error, denial.stop_after_tool_call) == (True, True)
+
+
+async def test_a_resumed_approval_keeps_the_fallback_stamp_off_the_recovered_primary() -> None:
+    async def signed_out() -> None:
+        msg = "Signed out"
+        raise AuthenticationFailed(msg, provider="Synthetic")
+
+    primary = ScriptedModel([[Await(signed_out)], answer("Recovered.")])
+    spare = ScriptedModel([calls(tool_call("echo", "approval", text="approved"), metrics=usage(8_000, 1))])
+    agent = spec(
+        WrappedProvider(
+            primary,
+            partial(
+                fallback_stream,
+                model_name="primary",
+                chain=[ChainModel("spare", None, lambda: spare, "approval-spare")],
+                cooldown_key="approval-primary",
+            ),
+        ),
+        gated(echo),
+    )
+    _, paused = await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
+    assert paused.status is RunStatus.paused
+    stored = RunRecord.from_dict(paused.to_dict())
+    [waiting] = stored.requirements
+    approved = ApprovalCall(
+        tool_call_id="approval",
+        tool_name="echo",
+        invoking_agent=agent.id,
+        toolkit_name="gated",
+        arguments_digest=approval_arguments_digest(waiting.tool_execution.tool_args),
+        expires_at_ns=0,
+    )
+    _, resumed = await collect(
+        resume_agent(
+            agent,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=[approved],
+            denied={},
+            context=context,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert resumed.content == "Recovered."
+    effective = primary.requests[-1]
+    assert effective.portable_replay
+    prior = next(message for message in effective.messages if message.role == "assistant")
+    assert prior.meta.request_identity == request_prefixes(spare, spare.requests[0])[-1]
+    assert RequestSizer(primary, "openai").size_from_anchor(effective) is None
+    assert (
+        RequestSizer(spare, "openai").size_from_anchor(
+            replace(effective, fallback_model="spare", strip_encrypted_replay=True),
+        )
+        is not None
+    )
 
 
 async def test_a_resume_keeps_refusing_a_tool_that_was_failing_before_the_pause() -> None:

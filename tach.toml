@@ -6002,6 +6002,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.history.replay",
+    "mindroom.history.request_size",
     "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
     "mindroom.history.summary_input",
@@ -6009,6 +6010,8 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.prompts",
     "mindroom.providers.registry",
+    "mindroom.providers.pipeline",
+    "mindroom.tool_system.runtime_context",
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
     "mindroom.logging_config",
@@ -6083,6 +6086,7 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native_compaction_hook",
     "mindroom.history.runtime",
+    "mindroom.history.summarizer",
 ]
 
 [[modules]]

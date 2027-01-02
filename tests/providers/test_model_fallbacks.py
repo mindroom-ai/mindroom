@@ -68,6 +68,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
@@ -743,7 +744,8 @@ async def test_a_fallback_is_sent_the_request_without_the_first_routes_replay_st
     assert (sent.portable_replay, sent.strip_encrypted_replay, sent.prompt_hold) == (True, True, None)
     turn = events[-1]
     assert isinstance(turn, TurnCompleted)
-    assert turn.message.meta.attempt_rewritten is True
+    assert not turn.message.meta.attempt_rewritten
+    assert turn.message.meta.request_identity == request_prefixes(fallback, sent)[-1]
 
 
 @pytest.mark.asyncio
@@ -1396,7 +1398,8 @@ async def test_native_deferred_tools_are_stripped_for_non_native_bedrock_fallbac
 
 
 @pytest.mark.asyncio
-async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_call() -> None:
+@pytest.mark.parametrize("restart", [False, True])
+async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_call(*, restart: bool) -> None:
     """When fallback B stores a Responses tool-call turn and primary A recovers, A keeps its own checkpoint but never reuses B's state."""
     native = NativeCompactionReplay(route="openai-a", threshold=50_000)
     older_user = Message(role="user", content="earlier turn before checkpoint")
@@ -1422,7 +1425,7 @@ async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_c
     fallback_msg = Message(
         role="assistant",
         tool_calls=[call],
-        meta=MessageMeta(model=ModelProvenance("gpt-6", "OpenAI")),
+        meta=MessageMeta(model=ModelProvenance("gpt-6", "OpenAI"), encrypted_replay_reset="openrouter"),
         provider_data={
             "response_id": "resp_project_b",
             "mindroom_response_stored": True,
@@ -1453,11 +1456,12 @@ async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_c
 
     # Expire primary A's unavailability cooldown so the follow-up turn probes A again.
     fallback_stage._COOLDOWN_UNTIL["project-a"] = time.monotonic() - 1
+    replayed = Message.from_dict(first_turn.message.to_dict()) if restart else first_turn.message
     tool_result = Message(role="tool", tool_call_id="call_b", content="72F sunny")
     await drain(
         provider,
         ModelRequest(
-            messages=(older_user, primary_checkpoint, user, first_turn.message, tool_result),
+            messages=(older_user, primary_checkpoint, user, replayed, tool_result),
             native_compaction=native,
         ),
     )
@@ -1465,7 +1469,13 @@ async def test_portable_replay_works_when_primary_recovers_after_fallback_tool_c
     second_request = primary.requests[1]
     assert second_request.portable_replay is True
     assert second_request.native_compaction == native
-    wire = ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=None)
+    wire = ResponsesWire(
+        route="openai",
+        store=True,
+        explicit_breakpoint=False,
+        default_instructions=None,
+        reset_scope="openrouter",
+    )
     body = responses_request_kwargs(
         model_id="gpt-6",
         request=second_request,

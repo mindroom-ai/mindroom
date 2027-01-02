@@ -139,7 +139,7 @@ def prepare_fork_request(
     base = fork.request
     caps = fork.sizer.model.capabilities
     assert caps.prompt_cache is not None  # _static_skip_reason checks this.
-    warm_only = fork_only or caps.prompt_cache.live_session_only
+    warm_only = fork_only or caps.prompt_cache.live_session_only or base.fallback_model is not None
     native = base.native_compaction
     if native is not None and caps.native_compaction_trigger_optional:
         native = replace(native, threshold=None)
@@ -212,7 +212,10 @@ def pin_warm_dispatch(
     """Recheck the proven cache's lifetime and routing at send time; refuse gateway model lists."""
     model = fork.sizer.model
     answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
-    if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
+    if (
+        answer.meta.fallback_model != request.fallback_model
+        or answering_identity(answer, model.identity) != model.identity
+    ):
         return None, "different_model"
     # Aggregate counts cannot size the context, but zero cache activity still rules out a warm fork.
     usage = answer.metrics
@@ -259,7 +262,10 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
     if reason in {"prefix_mismatch", "prefix_unverified", "route_mismatch"}:
         newest = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
         model = fork.sizer.model
-        if newest.meta.fallback_model is not None or answering_identity(newest, model.identity) != model.identity:
+        if (
+            newest.meta.fallback_model != fork.request.fallback_model
+            or answering_identity(newest, model.identity) != model.identity
+        ):
             return "route_mismatch"
         if (
             reason == "prefix_unverified"
