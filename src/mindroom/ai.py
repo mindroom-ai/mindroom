@@ -31,7 +31,6 @@ from mindroom.approval.resume import approval_decisions, resume_from_session
 from mindroom.approval.tool_owners import validate_approval_tool_owners
 from mindroom.config.models import split_model_reference
 from mindroom.config.resolution import entity_timezone
-from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     delegation_call_job,
@@ -72,7 +71,6 @@ from mindroom.knowledge.enrichment import append_knowledge_availability_enrichme
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
-from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
@@ -97,7 +95,6 @@ from mindroom.owner_run_options import (
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.login_notices import FallbackLoginCapture
-from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import (
@@ -817,10 +814,6 @@ def _memory_conversation(
     The copy lies beside the conversation's database, so in a private agent's own state root.
     """
     policy = provider.capabilities.prompt_cache
-    identity = provider.identity
-    if policy is None and identity.provider in {"claude_code", ROUTE_PROVIDERS["claude_code"]}:
-        # A stable system prompt can continue the live CLI process, even though the route cannot fork a prompt cache.
-        policy = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS)
     if (
         policy is None
         or _skips_turn_memory(ctx)

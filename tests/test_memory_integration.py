@@ -23,13 +23,13 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.messages import render_transient_context
-from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import MemoryPromptParts, search_agent_memories, store_conversation_memory
 from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.providers.identity import model_identity
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.redaction import REDACTED
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -322,11 +322,18 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
         capabilities=replace(provider.capabilities, prompt_cache=None),
     )
     assert _memory_conversation(ctx, config, paths, scope_context, provider=disabled) is None
-    # Claude Code cannot fork a prompt cache, but its live process can reuse a stable system prompt.
-    cli = replace(disabled, identity=model_identity(ModelConfig(provider="claude_code", id="claude-sonnet-5-6")))
+    # Claude Code's live process can reuse a stable system prompt.
+    cli_config = ModelConfig(provider="claude_code", id="claude-invented-1")
+    cli_policy = configured_prompt_cache_policy(cli_config)
+    assert cli_policy is not None
+    cli = replace(
+        provider,
+        identity=model_identity(cli_config),
+        capabilities=replace(provider.capabilities, prompt_cache=cli_policy),
+    )
     cli_snapshot = _memory_conversation(ctx, config, paths, scope_context, provider=cli)
     assert cli_snapshot is not None
-    assert cli_snapshot.cache_policy == PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=1800.0)
+    assert cli_snapshot.cache_policy == cli_policy
     assert _memory_conversation(ctx, mem0, paths, scope_context, provider=provider) is None
     assert (
         _memory_conversation(replace(ctx, agent_mode="minimal"), config, paths, scope_context, provider=provider)

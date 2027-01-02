@@ -6,6 +6,7 @@ import re
 from math import isfinite
 from typing import TYPE_CHECKING
 
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -81,7 +82,7 @@ def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api
     return PromptCachePolicy(warm_ttl_seconds=warm, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds)
 
 
-def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:
+def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:  # noqa: PLR0911
     """Return the same conservative policy used by the runtime provider for this config."""
     route = provider_route(model_config.provider)
     extra = model_config.extra_kwargs or {}
@@ -100,7 +101,13 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
         )
         ttl = claude.effective_cache_ttl()
         return {"1h": EXTENDED_PROMPT_CACHE, "5m": FIXED_5M_PROMPT_CACHE, None: None}[ttl]
-    if route in {"claude_code", "github_copilot", "synthetic"} or not cache_system_prompt:
+    if route == "claude_code":
+        return PromptCachePolicy(
+            warm_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS,
+            cold_ttl_seconds=CLAUDE_CODE_PARKED_TTL_SECONDS,
+            live_session_only=True,
+        )
+    if route in {"github_copilot", "synthetic"} or not cache_system_prompt:
         return None
     if route == "openrouter" and model_config.api != "responses":
         chat = ChatSettings(cache_system_prompt=cache_system_prompt, extended_cache_time=extended_cache_time)

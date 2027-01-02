@@ -964,9 +964,7 @@ depends_on = [
     "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
-    "mindroom.constants",
     "mindroom.run_metadata_keys",
-    "mindroom.providers.names",
     "mindroom.agent_cli.session",
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
@@ -1682,6 +1680,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.providers.prompt_cache_policy"
 depends_on = [
+    "mindroom.constants",
     "mindroom.llm",
     "mindroom.providers.anthropic.settings",
     "mindroom.providers.names",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack
 from unittest.mock import AsyncMock, Mock, create_autospec
@@ -17,6 +18,7 @@ from mindroom.llm.provider import ToolSpec
 from mindroom.providers import live_sessions
 from mindroom.providers.github_copilot import session
 from mindroom.providers.github_copilot.session import SESSIONS
+from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from tests.providers.github_copilot.fake_copilot import MODEL, auto_metadata
 
 if TYPE_CHECKING:
@@ -137,6 +139,146 @@ async def test_evicts_oldest_idle_before_parked_without_evicting_active(
     assert clients.lifecycle[-2:] == [("stop", 1), ("start", 4)]
 
 
+@pytest.mark.parametrize("cancel", ["while-closing", "as-close-ends", "after-close"])
+@pytest.mark.parametrize("one_shot", [False, True])
+async def test_a_cancelled_start_that_waited_for_an_exiting_runtime_leaves_the_slot_to_the_next(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    *,
+    one_shot: bool,
+    cancel: str,
+) -> None:
+    """A start holds no slot while it waits, so cancelling it at any point leaves nothing behind."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path / "old")
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+        if cancel == "as-close-ends":
+            waiting.cancel()
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    if cancel == "after-close":
+        retirement.add_done_callback(lambda _: waiting.cancel())
+    async with temporary_storage_live_sessions(tmp_path) if one_shot else nullcontext():
+        waiting = asyncio.create_task(_start(tmp_path))
+        await asyncio.sleep(0)
+        assert clients.lifecycle == [("start", 0)]
+        if cancel == "while-closing":
+            waiting.cancel()
+        release.set()
+        await retirement
+        following = await _start(tmp_path / "following")
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert SESSIONS.live == {following}
+    assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1)]
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_only_one_start_gets_the_slot_of_an_exiting_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    close_fails: bool,
+) -> None:
+    """Starts waiting for the same runtime never exceed the limit, even when its close raises."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+        if close_fails and process is old:
+            msg = "Close failed after stopping the runtime."
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    starts = [asyncio.create_task(_start(tmp_path)) for _ in range(2)]
+    await asyncio.sleep(0)
+    assert clients.lifecycle == [("start", 0)]
+    release.set()
+    _, started, refused = await asyncio.gather(retirement, *starts, return_exceptions=True)
+
+    assert SESSIONS.live == {started}
+    assert isinstance(refused, ProviderUnavailable)
+    assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1)]
+    assert SESSIONS._slots == 1
+
+
+@pytest.mark.parametrize("shutdown", ["before-the-start", "while-it-waits", "as-it-gets-the-slot"])
+async def test_shutdown_refuses_a_start_that_would_wait_for_an_exiting_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    shutdown: str,
+) -> None:
+    """A start may not launch a runtime that shutdown no longer closes."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    async with asyncio.TaskGroup() as tasks:
+        if shutdown == "before-the-start":
+            tasks.create_task(SESSIONS.close_all())
+            await asyncio.sleep(0)
+        start = asyncio.create_task(_start(tmp_path))
+        await asyncio.sleep(0)
+        if shutdown == "while-it-waits":
+            tasks.create_task(SESSIONS.close_all())
+            await asyncio.sleep(0)
+        release.set()
+        await retirement
+        if shutdown == "as-it-gets-the-slot":
+            # The exit is over but the start has not run again yet, so shutdown finds nothing to wait for.
+            await SESSIONS.close_all()
+        with pytest.raises(ProviderUnavailable, match="shutting down"):
+            await start
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
+    assert SESSIONS._slots == 0
+
+
+async def test_a_start_does_not_wait_for_a_runtime_exiting_on_another_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+) -> None:
+    """Concurrent headless sessions share the limit, but one loop cannot await the other's tasks."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+
+    def start_on_another_loop() -> None:
+        asyncio.run(asyncio.wait_for(_start(tmp_path), timeout=2))
+
+    try:
+        with pytest.raises(ProviderUnavailable, match="limit of 1"):
+            await asyncio.to_thread(start_on_another_loop)
+    finally:
+        release.set()
+        await retirement
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
+
+
 async def test_idle_and_parked_sessions_have_distinct_expiry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -178,6 +320,37 @@ async def test_close_detaches_and_removes_scratch_without_delete_rpc(tmp_path: P
     request.assert_any_await("session.detach", {"sessionId": session_id})
     assert clients.lifecycle == [("start", 0), ("stop", 0)]
     assert not scratch.exists()
+
+
+@pytest.mark.usefixtures("clients")
+async def test_forced_copilot_shutdown_cannot_hold_a_slot_indefinitely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if SDK force-stop cleanup stalls, release the slot after the deadline."""
+    live = await _start(tmp_path)
+    force_stopping, release = asyncio.Event(), asyncio.Event()
+
+    async def stop() -> None:
+        msg = "Graceful stop failed."
+        raise RuntimeError(msg)
+
+    async def force_stop() -> None:
+        force_stopping.set()
+        await release.wait()
+
+    monkeypatch.setattr(session, "_STOP_SECONDS", 0.05)
+    monkeypatch.setattr(live._runtime.client, "stop", stop)
+    monkeypatch.setattr(live._runtime.client, "force_stop", force_stop)
+    retirement = SESSIONS.retire(live)
+    try:
+        await asyncio.wait_for(asyncio.shield(retirement), timeout=1)
+    finally:
+        release.set()
+        await retirement
+    assert force_stopping.is_set()
+    assert SESSIONS._slots == 0
+    assert not list((tmp_path / "github_copilot").iterdir())
 
 
 async def test_stdio_close_wakes_a_waiting_consumer(tmp_path: Path, clients: _Clients) -> None:

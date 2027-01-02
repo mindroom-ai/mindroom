@@ -145,6 +145,9 @@ def prepare_fork_request(
         return None, reason
 
     base = fork.request
+    policy = fork.sizer.model.capabilities.prompt_cache
+    assert policy is not None  # _static_skip_reason checks this.
+    warm_only = fork_only or policy.live_session_only
     prompt_message = Message(
         role="user",
         content=render_transient_context(
@@ -157,7 +160,7 @@ def prepare_fork_request(
             messages=(*base.messages, prompt_message),
             overrides=replace(base.overrides, prompt_cache_ttl="5m"),
         ),
-        warm_only=fork_only,
+        warm_only=warm_only,
     )
 
     size = fork.sizer.size(fork_request, now=clock() if now is None else now)
@@ -172,7 +175,7 @@ def prepare_fork_request(
         assert native.threshold is not None
         if size.tokens + 4_096 >= native.threshold:
             return None, "near_native_trigger"
-    return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
+    return pin_warm_dispatch(fork, fork_request, clock) if warm_only else (fork_request, None)
 
 
 def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequest:

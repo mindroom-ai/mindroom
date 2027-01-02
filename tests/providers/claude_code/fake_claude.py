@@ -31,7 +31,10 @@ without its result, ``cancel`` also cancels it, and ``repeat`` calls the tool of
 message's calls returned. A tool with ``"denied": true`` never reaches the tool server, one with ``"unknown": true``
 is refused with an error tool result without reaching the tool server, one with ``"unused": true`` reaches it and its
 result is dropped, and one with ``raw_name`` is written under that name as it is. A step with ``after_file`` starts
-once that file exists.
+once that file exists. A user message received while waiting for tool results is echoed after those results.
+``user_echo`` can instead make that step's echo ``"late"``, ``"missing"`` or give it the ``"wrong_id"``.
+A process with ``ordinary_echo_after_result`` replays its ordinary first input after returning the answer.
+A process with ``exit_after_file`` waits for that file after receiving EOF, before exiting.
 """
 # ruff: noqa: D102
 
@@ -103,7 +106,17 @@ class FakeClaude:
 
     def read(self) -> dict[str, Any] | None:
         line = sys.stdin.readline()
-        return json.loads(line) if line else None
+        if not line:
+            return None
+        message = json.loads(line)
+        if message.get("type") == "user":
+            self.log(
+                "user",
+                content=message["message"]["content"],
+                client_composed=message.get("client_composed"),
+                uuid=message.get("uuid"),
+            )
+        return message
 
     def start(self, request: dict[str, Any]) -> str:
         """Send one control request and return its id."""
@@ -357,9 +370,14 @@ class FakeClaude:
             if call["id"] == step.get("repeat"):
                 self.finish_call(call, self.start_call(call, with_id=with_id))
 
-    def turn(self, user: dict[str, Any]) -> None:
+    def echo(self, user: dict[str, Any], *, wrong_id: bool = False) -> None:
+        if "--replay-user-messages" in self.args and user.get("uuid"):
+            message_id = str(uuid.uuid4()) if wrong_id else user["uuid"]
+            self.log("user_echo", uuid=message_id)
+            self.send({**user, "uuid": message_id, "session_id": SESSION_ID, "isReplay": True})
+
+    def turn(self, user: dict[str, Any]) -> None:  # noqa: C901, PLR0912 - preserve the scripted event order
         """Answer one user message with the next scripted turn."""
-        self.log("user", content=user["message"]["content"], client_composed=user.get("client_composed"))
         self.usage = dict.fromkeys(DEFAULT_USAGE, 0)
         self.turn_number += 1
         self.init()
@@ -367,7 +385,14 @@ class FakeClaude:
         text = ""
         result: dict[str, Any] = {}
         dies = False
+        deferred = user if self.turn_number == 1 and self.process.get("ordinary_echo_after_result") else None
+        pending = None if deferred is not None else user
         for step in steps:
+            if self.queued and self.queued[0].get("type") == "user":
+                pending = self.queued.pop(0)
+            echo = step.get("user_echo")
+            if pending is not None and echo not in {"missing", "late"}:
+                self.echo(pending, wrong_id=echo == "wrong_id")
             if "exit" in step:
                 self.log("exit")
                 sys.exit(step["exit"])
@@ -383,6 +408,9 @@ class FakeClaude:
                 while "after_file" in step and not Path(step["after_file"]).exists():
                     time.sleep(0.01)
                 text = self.model_message(step)
+            if pending is not None and echo == "late":
+                self.echo(pending)
+            pending = None
         self.emit(
             "result",
             **{
@@ -398,6 +426,8 @@ class FakeClaude:
                 **result,
             },
         )
+        if deferred is not None:
+            self.echo(deferred)
         self.log("turn_end")
         if dies:
             self.log("exit")
@@ -435,6 +465,9 @@ class FakeClaude:
                 self.answer(message)
             elif message.get("type") == "user":
                 self.turn(message)
+        if (exit_after_file := self.process.get("exit_after_file")) is not None:
+            while not Path(exit_after_file).exists():
+                time.sleep(0.01)
         self.log("exit")
 
 

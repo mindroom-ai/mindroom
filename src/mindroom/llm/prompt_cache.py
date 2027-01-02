@@ -33,11 +33,15 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PromptCachePolicy:
-    """Lower bound for betting on a cache hit, upper bound for treating the cache as gone."""
+    """Lower bound for betting on a cache hit, upper bound for treating the cache as gone.
+
+    A ``live_session_only`` cache also requires the matching process at dispatch; a recent touch alone proves nothing.
+    """
 
     warm_ttl_seconds: float
     cold_ttl_seconds: float
     fixed_ttl: bool = False
+    live_session_only: bool = False
 
     def __post_init__(self) -> None:
         """Reject policies without usable, ordered bounds."""
@@ -83,6 +87,7 @@ type PromptCacheReason = Literal[
     "no_history",
     "clock_skew",
     "missing_timestamp",
+    "live_session_unverified",
     "prefix_mismatch",
     "prefix_unverified",
 ]
@@ -138,8 +143,12 @@ def assess_idle_prompt_cache(
     now: float,
     prompt_cache_override: bool = True,
     earliest_touched_at: float | None = None,
+    prefix_verified: bool = False,
 ) -> PromptCacheState:
-    """Assess warmth from the earliest plausible touch and coldness from the latest."""
+    """Assess warmth from the earliest plausible touch and coldness from the latest.
+
+    ``prefix_verified`` lets a matching request attempt process-local reuse; the adapter must still prove it.
+    """
     if policy is None:
         return PromptCacheState(status=PromptCacheStatus.DISABLED, reason="route_disabled")
     if not prompt_cache_override:
@@ -154,7 +163,10 @@ def assess_idle_prompt_cache(
     status: PromptCacheStatus
     reason: PromptCacheReason
     if warm_age < policy.warm_ttl_seconds:
-        status, reason = PromptCacheStatus.WARM, "warm"
+        if policy.live_session_only and not prefix_verified:
+            status, reason = PromptCacheStatus.UNKNOWN, "live_session_unverified"
+        else:
+            status, reason = PromptCacheStatus.WARM, "warm"
     elif cold_age >= policy.cold_ttl_seconds:
         status, reason = PromptCacheStatus.COLD, "idle_expired"
     else:
@@ -204,7 +216,7 @@ def _assess_unanchored(
         )
     latest = max((window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None), default=None)
     idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
-    if idle.is_cold or idle.status is PromptCacheStatus.UNKNOWN:
+    if idle.is_cold or (idle.status is PromptCacheStatus.UNKNOWN and idle.reason != "live_session_unverified"):
         return idle
     return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason=reason, policy=policy)
 
@@ -248,7 +260,13 @@ def assess_request_prompt_cache(
         and not answered_audio
     ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
-        return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
+        return assess_idle_prompt_cache(
+            policy,
+            last_touched_at=latest,
+            earliest_touched_at=earliest,
+            now=now,
+            prefix_verified=True,
+        )
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio

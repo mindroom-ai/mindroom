@@ -83,6 +83,8 @@ class ClaudeProcess:
     async def close(self) -> None:
         """Signal the owner to disconnect and wait for it to finish."""
         self.close_requested.set()
+        if self.owner.cancelled():
+            return  # Its event loop ended first; awaiting the owner would cancel the caller too.
         with suppress(Exception):
             await self.owner
 

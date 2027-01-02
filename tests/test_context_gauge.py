@@ -271,6 +271,15 @@ def test_periodic_context_time_and_spend_omit_absent_segments(
             "cache warm 0% elastic",
         ),
         (
+            PromptCacheState(
+                status=PromptCacheStatus.WARM,
+                reason="warm",
+                policy=PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=1800, live_session_only=True),
+            ),
+            ContextTokens(1000, 950),
+            "cache possibly warm 95%",
+        ),
+        (
             PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=ELASTIC_PROMPT_CACHE),
             ContextTokens(1000, cache_write_tokens=1000),
             "cache warm elastic",

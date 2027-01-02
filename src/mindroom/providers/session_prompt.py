@@ -152,7 +152,12 @@ class _Continuation:
     media: Message | None = None
 
 
-def plan_continuation(answer: Answer, tail: Sequence[Message]) -> _Continuation | None:
+def plan_continuation(
+    answer: Answer,
+    tail: Sequence[Message],
+    *,
+    allow_users_after_results: bool = False,
+) -> _Continuation | None:
     """Match a live answer to its unedited history and new user messages or one result per waiting call."""
     if not tail:
         return None
@@ -167,6 +172,11 @@ def plan_continuation(answer: Answer, tail: Sequence[Message]) -> _Continuation 
     # Documents require a user turn, even when a single tool made them.
     if any(message.files for message in rest):
         return None
+    split = len(rest)
+    if allow_users_after_results:
+        while split and rest[split - 1].role == "user" and rest[split - 1].content != MEDIA_FOLLOW_UP_TEXT:
+            split -= 1
+    rest, users = rest[:split], rest[split:]
     # Media of a batch are pooled; only those of a single call can be attributed to it. Rebuild to keep a note
     # describing omitted media in the history, rather than folding just the surviving images into the result.
     media = (
@@ -179,4 +189,4 @@ def plan_continuation(answer: Answer, tail: Sequence[Message]) -> _Continuation 
     if len(results) != len(call_ids) or sorted(answered_ids) != sorted(call_ids):
         return None
     by_id = {str(message.tool_call_id): message for message in results}
-    return _Continuation({call_id: by_id[call_id] for call_id in call_ids}, media=media)
+    return _Continuation({call_id: by_id[call_id] for call_id in call_ids}, users=users, media=media)
