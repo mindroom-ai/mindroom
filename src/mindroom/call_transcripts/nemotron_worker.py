@@ -52,6 +52,9 @@ def _verify_model(directory: Path) -> None:
 
 def _decode(audio: bytes, samples: int) -> NDArray[np.float32]:
     """Use the declared playable extent (including Opus pre-skip and EOS trim), never packet padding."""
+    # PyAV's wheel does not carry the zlib it needs. Python's own module loads one, also where the system has none.
+    import zlib  # noqa: F401, PLC0415
+
     import av  # noqa: PLC0415 - optional worker dependencies
     import numpy as np  # noqa: PLC0415
 

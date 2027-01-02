@@ -50,6 +50,8 @@ _CHILD_ENV = {
     "VECLIB_MAXIMUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
 }
+# NumPy and PyTorch need the loader paths of the parent where the system has no standard library directory.
+_LOADER_ENV = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "NIX_LD_LIBRARY_PATH")
 _WORKER = Path(__file__).with_name("nemotron_worker.py").absolute()
 _WATCHDOG = _WORKER.parents[1] / "shell" / "parent_death_exec.py"
 
@@ -112,7 +114,7 @@ async def _run_worker(model_dir: Path, chunks: Sequence[_AudioChunk]) -> bytes |
             "-B",
             str(_WORKER),
             str(model_dir),
-            env=_CHILD_ENV,
+            env=_CHILD_ENV | {name: os.environ[name] for name in _LOADER_ENV if name in os.environ},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,

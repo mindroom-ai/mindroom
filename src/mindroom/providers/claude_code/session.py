@@ -64,6 +64,8 @@ _ISOLATION_ENV = {
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     "DISABLE_AUTO_COMPACT": "1",
     "ENABLE_TOOL_SEARCH": "false",
+    # Otherwise each new process sends the whole conversation to a small model to name a terminal nobody sees.
+    "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
     # The SDK only defaults this when it did not inherit a value, so set it explicitly.
     "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1",
