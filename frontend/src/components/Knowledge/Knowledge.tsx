@@ -391,6 +391,8 @@ export function Knowledge() {
   const listing = snapshot?.scope === scope ? snapshot : null;
   const deleteScope =
     settingsSourceType === "local" ? listing?.scope : undefined;
+  const fileHeaders = ["Name", "Size", "Type", "Modified"];
+  if (deleteScope) fileHeaders.push("Actions");
   const status = listing?.status;
 
   const selectBase = useCallback((baseId: string) => {
@@ -1909,13 +1911,7 @@ export function Knowledge() {
                   <table className="w-full min-w-[760px] text-sm">
                     <thead>
                       <tr className="border-b bg-muted/50">
-                        {[
-                          "Name",
-                          "Size",
-                          "Type",
-                          "Modified",
-                          ...(deleteScope ? ["Actions"] : []),
-                        ].map((label) => (
+                        {fileHeaders.map((label) => (
                           <th
                             key={label}
                             className="px-4 py-2.5 text-left align-middle"
@@ -1929,7 +1925,7 @@ export function Knowledge() {
                       {!listing?.files.length ? (
                         <tr>
                           <td
-                            colSpan={deleteScope ? 5 : 4}
+                            colSpan={fileHeaders.length}
                             className="px-4 py-8 text-left text-muted-foreground sm:text-center"
                           >
                             {!listing
