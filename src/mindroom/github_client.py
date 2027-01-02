@@ -23,11 +23,11 @@ from mindroom.oauth.providers import OAuthRefreshRejectedError
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Mapping
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.credentials.manager import CredentialLayers, CredentialsManager
+    from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
     "GITHUB_API_BASE",
@@ -66,7 +66,6 @@ _LINK_REL_RE = re.compile(r';\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))', re.IGNORECAS
 type _Ctx = oauth_lc.OAuthCredentialContext
 type _Hop = tuple[str, httpx.URL, bytes | None]
 type _Tok = tuple[str | None, GitHubAuthMode]
-type _LayersFn = Callable[..., CredentialLayers]
 
 
 class GitHubClientError(RuntimeError):
@@ -99,16 +98,20 @@ def build_user_github_oauth_context(user_id: str, config: Config | None, runtime
     return None if ctx.worker_target is None else ctx
 
 
-def github_user_token_store(context: _Ctx, *, get_layers: _LayersFn = credential_layers) -> CredentialsManager:
+def github_user_token_store(context: _Ctx) -> CredentialsManager:
     """Return the user's primary-only store for their saved GitHub personal access token."""
-    kw = {"credentials_manager": context.credentials_manager, "worker_target": context.worker_target}
-    return get_layers(GITHUB_USER_TOKEN_SERVICE, **kw, primary_built_tool=True).writable_store()
+    return credential_layers(
+        GITHUB_USER_TOKEN_SERVICE,
+        credentials_manager=context.credentials_manager,
+        worker_target=context.worker_target,
+        primary_built_tool=True,
+    ).writable_store()
 
 
-def read_saved_github_token(context: _Ctx, *, get_layers: _LayersFn = credential_layers) -> dict[str, str] | None:
+def read_saved_github_token(context: _Ctx) -> dict[str, str] | None:
     """Return the user's saved ``{token, login}`` or None; raises ``CredentialsUnreadableError`` if unreadable."""
     try:
-        doc = github_user_token_store(context, get_layers=get_layers).read_saved_credentials(GITHUB_USER_TOKEN_SERVICE)
+        doc = github_user_token_store(context).read_saved_credentials(GITHUB_USER_TOKEN_SERVICE)
     except ValueError as exc:
         msg = f"Stored credentials for {GITHUB_USER_TOKEN_SERVICE} could not be located"
         raise CredentialsUnreadableError(msg) from exc
@@ -124,37 +127,30 @@ def read_saved_github_token(context: _Ctx, *, get_layers: _LayersFn = credential
 async def load_usable_github_oauth_credentials(
     context: _Ctx | None,
     *,
-    load_status: Callable[..., Awaitable[oauth_lc.OAuthCredentialsStatus]] = oauth_lc.load_oauth_credentials_status,
-    is_usable: Callable[..., bool] = oauth_lc.oauth_credentials_usable,
     fail_on_unreadable: bool = False,
 ) -> dict[str, Any] | None:
     """Return stored GitHub OAuth credentials while usable, without refreshing or creating a store."""
     if context is None:
         return None
-    status = await load_status(context, create_store=False)
+    status = await oauth_lc.load_oauth_credentials_status(context, create_store=False)
     if fail_on_unreadable and status.reset_required:
         msg = "Stored GitHub OAuth credentials could not be read"
         raise CredentialsUnreadableError(msg)
     creds = status.credentials
     if not creds:
         return None
-    return creds if await asyncio.to_thread(is_usable, context.provider, context.runtime_paths, creds) else None
+    if await asyncio.to_thread(oauth_lc.oauth_credentials_usable, context.provider, context.runtime_paths, creds):
+        return creds
+    return None
 
 
 async def refresh_github_oauth_access_token(
     context: _Ctx | None,
     *,
-    load_status: Callable[..., Awaitable[oauth_lc.OAuthCredentialsStatus]] = oauth_lc.load_oauth_credentials_status,
-    is_usable: Callable[..., bool] = oauth_lc.oauth_credentials_usable,
     fail_on_unreadable: bool = False,
 ) -> str | None:
     """Return a current GitHub OAuth access token, refreshing if needed, or None when unconnected."""
-    if not await load_usable_github_oauth_credentials(
-        context,
-        load_status=load_status,
-        is_usable=is_usable,
-        fail_on_unreadable=fail_on_unreadable,
-    ):
+    if not await load_usable_github_oauth_credentials(context, fail_on_unreadable=fail_on_unreadable):
         return None
     assert context is not None
     try:
@@ -166,7 +162,12 @@ async def refresh_github_oauth_access_token(
         return None
     except OAuthRefreshRejectedError:
         return None
-    if creds is not None and await asyncio.to_thread(is_usable, context.provider, context.runtime_paths, creds):
+    if creds is not None and await asyncio.to_thread(
+        oauth_lc.oauth_credentials_usable,
+        context.provider,
+        context.runtime_paths,
+        creds,
+    ):
         tok = creds.get("token") or creds.get("access_token")
         return tok if isinstance(tok, str) and tok else None
     return None
