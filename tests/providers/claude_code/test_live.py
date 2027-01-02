@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from mindroom.agent_loop.model_loop import LoopEnded
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.summary_call import request_compaction_summary
@@ -150,4 +151,5 @@ async def test_a_signed_in_process_writes_a_warm_summary_fork(tmp_path: Path, mi
     assert usage.tokens.cache_read_tokens > 0
     assert usage.tokens.output_tokens > 0
     assert parked not in session_module.SESSIONS.live
+    await wait_for_background_tasks(owner=session_module.SESSIONS)
     assert session_module.SESSIONS._slots == 0

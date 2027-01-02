@@ -169,7 +169,7 @@ class ClaudeCodeProvider:
         # A process that went on without the results it waited for is replaced by one given the whole conversation.
         for continuation in (tail, []):
             restore = fork and session is not None
-            rests = False
+            owns_session = True
             failure: ProviderError | GeneratorExit | None = None
             try:
                 plan = None if session is None else await self._continuation(request, continuation, session, fork=fork)
@@ -202,16 +202,18 @@ class ClaudeCodeProvider:
                         # It rests before the turn is handed over, since the caller may stop reading there.
                         key = (self._conversation, prefixes[-1], answer.call_ids)
                         SESSIONS.rest(key, session)
-                        rests = True
+                        owns_session = False
                     if fork and isinstance(event, TurnCompleted):
-                        await SESSIONS.retire(session)
+                        # A finished summary must not wait for CLI shutdown, which still holds the slot.
+                        SESSIONS.retire(session)
+                        owns_session = False
                     yield event
             except ResultsOutrun as error:
                 failure = error
                 if fork or plan is None:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
-                rests = True
+                owns_session = False
             except (GeneratorExit, ProviderError) as error:
                 failure = error
                 raise
@@ -220,7 +222,7 @@ class ClaudeCodeProvider:
             finally:
                 if restore and key is not None and session is not None and session.broken() is None:
                     SESSIONS.rest(key, session, restore=True)
-                elif not rests and session is not None:
+                elif owns_session and session is not None:
                     retirement = SESSIONS.retire(session, error=failure)
                     if fork or isinstance(failure, GeneratorExit):
                         # A guard retry can start as soon as aclose() returns.

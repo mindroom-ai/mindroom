@@ -34,6 +34,7 @@ result is dropped, and one with ``raw_name`` is written under that name as it is
 once that file exists. A user message received while waiting for tool results is echoed after those results.
 ``user_echo`` can instead make that step's echo ``"late"``, ``"missing"`` or give it the ``"wrong_id"``.
 A process with ``ordinary_echo_after_result`` replays its ordinary first input after returning the answer.
+A process with ``exit_after_file`` waits for that file after receiving EOF, before exiting.
 """
 # ruff: noqa: D102
 
@@ -464,6 +465,9 @@ class FakeClaude:
                 self.answer(message)
             elif message.get("type") == "user":
                 self.turn(message)
+        if (exit_after_file := self.process.get("exit_after_file")) is not None:
+            while not Path(exit_after_file).exists():
+                time.sleep(0.01)
         self.log("exit")
 
 

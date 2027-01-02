@@ -1979,10 +1979,36 @@ async def test_a_warm_fork_sends_the_directive_before_releasing_results_and_reti
         assert image["mimeType"] == "image/png"
         assert base64.b64decode(image["data"]) == PNG
     assert not SESSIONS.resting
+    await _closed()
     assert SESSIONS._slots == 0
     ordinary = replace(base, messages=[*base.messages, answer.message, *results, user("Continue the work.")])
     assert (await complete(provider, ordinary)).content == "New process."
     assert len(cli.events("spawn")) == 2
+
+
+async def test_a_completed_warm_fork_does_not_wait_for_cli_exit(tmp_path: Path) -> None:
+    release = tmp_path / "release-exit"
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready."), text_turn("Summary.")], "exit_after_file": str(release)})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    try:
+        summary = await request_compaction_summary(model=provider, request=fork, timeout_seconds=2, on_usage=None)
+        assert summary == "Summary."
+        assert not cli.events("exit")
+        assert (SESSIONS.resting, SESSIONS.live, SESSIONS._slots) == ({}, set(), 1)
+    finally:
+        release.touch()
+        await _closed()
+
+    assert len(cli.events("spawn")) == len(cli.events("exit")) == 1
+    assert SESSIONS._slots == 0
 
 
 @pytest.mark.parametrize("case", ["missing", "late", "wrong_id", "undelivered", "offered_tool", "unoffered_tool"])
@@ -2019,6 +2045,7 @@ async def test_a_warm_fork_rejects_unproven_output_or_tool_calls(tmp_path: Path,
         )
     assert len(cli.events("spawn")) == 1
     assert not SESSIONS.resting
+    await _closed()
     assert SESSIONS._slots == 0
 
 
