@@ -424,6 +424,26 @@ async def test_worker_deadline_and_cancellation_reap_the_child(
 
 
 @pytest.mark.asyncio
+async def test_worker_gets_native_library_paths_but_no_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On NixOS, NumPy only loads with the library path MindRoom was started with."""
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import os, sys\n"
+        "sys.stdin.buffer.read()\n"
+        "ok = os.environ.get('LD_LIBRARY_PATH') == '/nix/lib' and 'OPENAI_API_KEY' not in os.environ\n"
+        "sys.stdout.buffer.write(bytes([ok]) * 64)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nemotron, "_WORKER", worker)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/nix/lib")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    assert await nemotron._run_worker(Path("/model"), [nemotron._AudioChunk(b"audio", 1280, 0)]) == b"\x01" * 64
+
+
+@pytest.mark.asyncio
 async def test_worker_exits_after_parent_only_sigkill_even_after_eof(tmp_path: Path) -> None:
     """The real launcher must stop the worker even after it has consumed the entire audio pipe."""
     worker = tmp_path / "worker.py"
