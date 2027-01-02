@@ -14,6 +14,7 @@ from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.providers.names import is_unpinned_openrouter_route
+from mindroom.tool_system.context_scope import turn_disallows_tools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -113,6 +114,7 @@ def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity
     checks = (
         (model.identity != summary_model_identity, "different_model"),
         (caps.prompt_cache is None, "prompt_cache_disabled"),
+        (turn_disallows_tools(), "tools_disallowed"),  # Dispatch would strip tools after the prefix check.
         (caps.authored_native_compaction, "authored_native_trigger"),
         (base.native_compaction is not None and not fork.native_basis, "native_basis_unproven"),
         (base.output_schema is not None, "output_schema_set"),

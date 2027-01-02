@@ -111,9 +111,13 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_restrictions import TurnRestrictions
+from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import formatted_summary, summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
@@ -2742,7 +2746,19 @@ async def test_goal_fork_refuses_authored_compaction_without_typed_replay(tmp_pa
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "entry",
-    ["required", "required-canonical", "large-prompt", "queued", "ephemeral", "live", "restart", "idle"],
+    [
+        "required",
+        "required-canonical",
+        "large-prompt",
+        "queued",
+        "queued-canonical",
+        "queued-no-tools",
+        "ephemeral",
+        "ephemeral-canonical",
+        "live",
+        "restart",
+        "idle",
+    ],
 )
 async def test_stored_text_compaction_on_native_capable_routes(
     tmp_path: Path,
@@ -2764,7 +2780,8 @@ async def test_stored_text_compaction_on_native_capable_routes(
     native = route.native_compaction_settings(threshold=12_000, history_generation="", allow_authored=False)
     live = ModelRequest(
         messages=(*_SYS, _msg("user", "Results from the sample batch. " * 3_100)),
-        native_compaction=None if entry == "required-canonical" else native,
+        tools=(_TOOL,),
+        native_compaction=None if entry.endswith("-canonical") else native,
         portable_replay=True,
     )
     reply = (await complete(model, live)).message
@@ -2773,12 +2790,10 @@ async def test_stored_text_compaction_on_native_capable_routes(
     seed_session(storage, _session(sid, runs=[_completed_run("r1", messages=[live.messages[-1], reply])]))
     ctx = _scope_ctx(storage, sid, config, paths)
     assert ctx.session is not None
-    if entry in {"queued", "live", "restart"}:
+    if entry.startswith("queued") or entry in {"live", "restart"}:
         set_force_compaction(storage, session=ctx.session, forced=True)
     if entry not in {"required", "required-canonical", "restart"}:
         remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, sid), live)
-    xml_calls = SummaryCalls(summary=formatted_summary("Cold summary from canonical history"))
-    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
     install_model_providers(monkeypatch, {"default": model})
     if entry == "live":
         assert not await compact_scope_now(ctx, inputs, lambda: model, RecordingCompactionLifecycle(), config, paths)
@@ -2786,21 +2801,42 @@ async def test_stored_text_compaction_on_native_capable_routes(
         assert await compact_idle_scope(ctx, inputs, model, config, idle_threshold=8_000) is not None
     else:
         repeats = {"required": 1_700, "required-canonical": 3_000, "large-prompt": 4_300}.get(entry, 1)
-        turn = TurnMessages(prompt=_msg("user", "Next sample. " * repeats))
-        if entry == "ephemeral":
-            turn = replace(turn, transient=(Message(role="user", content="Incoming goal", ephemeral=True),))
-        system = (_msg("system", "New instructions."),) if entry in {"queued", "ephemeral"} else _SYS
-        prepared = await prepare_scope_history(
-            sizer=RequestSizer(model, "openai"),
-            frame=RequestFrame(ModelRequest(messages=()), system, turn),
-            resolved_inputs=inputs,
-            runtime_paths=paths,
-            config=config,
-            scope_context=ctx,
-            compaction_lifecycle=RecordingCompactionLifecycle(),
-            pipeline_timing=None,
-            allow_native_compaction=True,
+        turn = TurnMessages(
+            prompt=_msg("user", "Next sample. " * repeats),
+            transient=(Message(role="user", content="Incoming goal", ephemeral=True),)
+            if entry.startswith("ephemeral")
+            else (),
         )
+        system = (
+            (_msg("system", "New instructions."),) if entry in {"queued", "queued-canonical", "ephemeral"} else _SYS
+        )
+        tools = (*live.tools, replace(_TOOL, name="check_goal")) if entry == "ephemeral-canonical" else live.tools
+        template = ModelRequest(messages=(), tools=tools)
+        restricted = entry == "queued-no-tools"
+        with detached_requester_context(
+            DetachedRequesterContext(
+                "@reader:example.org",
+                config,
+                paths,
+                isolated_membership_index(),
+                lambda: config,
+                None,
+                turn_restrictions=TurnRestrictions(no_tools=True),
+            )
+            if restricted
+            else None,
+        ):
+            prepared = await prepare_scope_history(
+                sizer=RequestSizer(model, "openai"),
+                frame=RequestFrame(template.without_tools() if restricted else template, system, turn),
+                resolved_inputs=inputs,
+                runtime_paths=paths,
+                config=config,
+                scope_context=ctx,
+                compaction_lifecycle=RecordingCompactionLifecycle(),
+                pipeline_timing=None,
+                allow_native_compaction=True,
+            )
         if entry in {"required", "required-canonical", "large-prompt"}:
             assert prepared.compaction_decision.reason == "request_exceeds_limit"
             assert (prepared.static_tokens >= 12_000) is (entry == "large-prompt")
@@ -2809,12 +2845,13 @@ async def test_stored_text_compaction_on_native_capable_routes(
         assert prepared.native_history is not None
         assert prepared.native_history.native_compaction is None
     assert ctx.session.summary is not None
-    if entry == "restart":
-        assert len(bodies) == len(xml_calls.inputs) == 1
-        assert "Results from the sample batch." in xml_calls.inputs[0]
+    previous, summary = bodies
+    assert "context_management" not in summary
+    if entry in {"restart", "queued-no-tools"}:
+        assert summary["input"][-1]["content"].startswith("<new_conversation>")
+        assert "Results from the sample batch." in summary["input"][-1]["content"]
+        assert not summary.get("tools")
     else:
-        assert not xml_calls.inputs
-        previous, summary = bodies
         assert summary["input"][: len(previous["input"])] == previous["input"]
-        assert "context_management" not in summary
+        assert summary["tools"] == previous["tools"]
         assert all(text not in json.dumps(summary["input"]) for text in ("Next sample.", "Incoming goal"))

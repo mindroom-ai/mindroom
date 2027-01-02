@@ -6085,6 +6085,7 @@ depends_on = [
     "mindroom.history.request_messages",
     "mindroom.llm",
     "mindroom.providers.names",
+    "mindroom.tool_system.context_scope",
 ]
 visibility = [
     "mindroom.history.native_checkpoint",
@@ -10943,6 +10944,7 @@ visibility = [
     "mindroom.delegation.targets",
     "mindroom.history.compaction",
     "mindroom.history.summary_call",
+    "mindroom.history.summary_fork",
     "mindroom.oauth.client",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.plugin_context",

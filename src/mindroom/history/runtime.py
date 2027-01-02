@@ -725,12 +725,17 @@ async def prepare_scope_history(
         )
 
     if compaction_decision.mode == "required":
+        # Queued compaction and ephemeral turns need the remembered frame even after a canonical answer.
         fork = await _build_scope_fork(
             sizer,
             resolved_inputs,
             scope_context,
             visible_runs,
-            frame=(with_native_history(frame.template, native_history), frame.system_messages),
+            frame=(
+                None
+                if state.force_compact_before_next_run or sized.request.has_ephemeral_messages
+                else (with_native_history(frame.template, native_history), frame.system_messages)
+            ),
         )
         # The portable text owner always receives canonical history and counts.
         if native_history is not None and native_history.native_compaction is not None:

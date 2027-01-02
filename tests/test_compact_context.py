@@ -29,6 +29,7 @@ from mindroom.history.types import (
     with_force_compaction,
     with_force_compaction_flag,
 )
+from mindroom.history.warm_frames import remember_fork_frame, warm_frame_key
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -406,6 +407,7 @@ async def test_compact_context_warm_fork_succeeds_when_cold_xml_cannot_fit_exist
         meta=MessageMeta(model=ModelProvenance(active_model.identity.id, active_model.identity.provider)),
     )
     stamp_request_identity(assistant_message, active_model, live_request)
+    remember_fork_frame(warm_frame_key(storage.identity_key, _AGENT_SCOPE, "session-1"), live_request)
     session = _session(
         "session-1",
         runs=[
