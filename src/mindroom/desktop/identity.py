@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from mindroom.bot import AgentBot
 
 
 class DesktopIdentityError(RuntimeError):
@@ -23,52 +23,9 @@ class DesktopControllerIdentity:
     ed25519: str
 
 
-class _AgentUserIdentity(Protocol):
-    @property
-    def user_id(self) -> str: ...
-
-    @property
-    def device_id(self) -> str | None: ...
-
-
-class _OlmAccountIdentity(Protocol):
-    @property
-    def identity_keys(self) -> Mapping[str, object]: ...
-
-
-class _OlmIdentity(Protocol):
-    @property
-    def account(self) -> _OlmAccountIdentity: ...
-
-
-class _MatrixClientIdentity(Protocol):
-    @property
-    def user_id(self) -> str: ...
-
-    @property
-    def device_id(self) -> str | None: ...
-
-    @property
-    def olm(self) -> _OlmIdentity | None: ...
-
-
-class _LiveBotIdentity(Protocol):
-    @property
-    def running(self) -> bool: ...
-
-    @property
-    def agent_name(self) -> str: ...
-
-    @property
-    def agent_user(self) -> _AgentUserIdentity: ...
-
-    @property
-    def client(self) -> _MatrixClientIdentity | None: ...
-
-
 def controller_identity_for_live_bot(
     entity_name: str,
-    bot: _LiveBotIdentity | None,
+    bot: AgentBot | None,
 ) -> DesktopControllerIdentity:
     """Resolve one pin from the exact running bot that already owns its store."""
     if type(entity_name) is not str or not entity_name:
