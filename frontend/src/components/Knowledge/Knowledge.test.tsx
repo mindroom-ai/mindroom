@@ -4,6 +4,7 @@ import {
   screen,
   fireEvent,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { Knowledge } from "./Knowledge";
@@ -370,17 +371,17 @@ describe("Knowledge", () => {
           base_id: "beta",
           files: [
             {
-              name: "a.txt",
-              path: "a.txt",
-              size: 10,
-              modified: "2026-02-09T00:00:00.000Z",
-              type: "txt",
-            },
-            {
               name: "b.txt",
               path: "b.txt",
               size: 20,
               modified: "2026-02-09T00:01:00.000Z",
+              type: "txt",
+            },
+            {
+              name: "a.txt",
+              path: "a.txt",
+              size: 10,
+              modified: "2026-02-09T00:00:00.000Z",
               type: "txt",
             },
           ],
@@ -413,7 +414,53 @@ describe("Knowledge", () => {
     expect(
       screen.getByRole("button", { name: "Delete Active Base" }),
     ).not.toBeDisabled();
+
+    const [, firstFile, secondFile] = screen.getAllByRole("row");
+    expect(
+      within(firstFile).getByText("b.txt", { selector: "code" }),
+    ).toBeInTheDocument();
+    expect(
+      within(secondFile).getByText("a.txt", { selector: "code" }),
+    ).toBeInTheDocument();
   });
+
+  it.each([
+    { source: "local", message: "No files uploaded yet.", hasActions: true },
+    {
+      source: "Git",
+      message: "No repository files available yet.",
+      hasActions: false,
+    },
+  ])(
+    "spans the $source file table with its empty message",
+    async ({ message, hasActions }) => {
+      mockStore({
+        docs: {
+          path: "./knowledge_docs/docs",
+          watch: true,
+          ...(hasActions
+            ? {}
+            : { git: { repo_url: "https://github.com/org/docs" } }),
+        },
+      });
+      setKnowledgeApiMock({ docs: emptyKnowledgePayloads("docs") });
+
+      render(<Knowledge />);
+
+      const emptyCell = await screen.findByRole("cell", { name: message });
+      const labels = screen
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent);
+      expect(labels).toEqual([
+        "Name",
+        "Size",
+        "Type",
+        "Modified",
+        ...(hasActions ? ["Actions"] : []),
+      ]);
+      expect(emptyCell).toHaveAttribute("colspan", hasActions ? "5" : "4");
+    },
+  );
 
   it("ignores stale status and file responses after the selected base changes", async () => {
     let knowledgeBases: Record<string, KnowledgeBaseConfig> = {
@@ -562,7 +609,9 @@ describe("Knowledge", () => {
     expect(screen.getByText("Files: Unknown")).toBeInTheDocument();
     expect(screen.getByText("Indexed: Unknown")).toBeInTheDocument();
     expect(screen.getByText("Total Size: Unknown")).toBeInTheDocument();
-    expect(screen.getByText("File listing unavailable.")).toBeInTheDocument();
+    expect(
+      screen.getByRole("cell", { name: "File listing unavailable." }),
+    ).toHaveAttribute("colspan", "4");
 
     setKnowledgeApiMock({ ...payloads, beta: sharedFilePayloads("beta", 29) });
     fireEvent.click(screen.getByRole("button", { name: /^alpha /i }));

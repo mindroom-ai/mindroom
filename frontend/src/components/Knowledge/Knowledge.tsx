@@ -8,12 +8,6 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from "react";
-import {
-  type ColumnDef,
-  flexRender,
-  tableFeatures,
-  useTable,
-} from "@tanstack/react-table";
 import { apiErrorMessageFromResponse, API_ENDPOINTS } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useConfigStore, type SaveConfigResult } from "@/store/configStore";
@@ -101,7 +95,6 @@ type KnowledgeSnapshot = KnowledgeFilesResponse & {
   status: KnowledgeStatus;
 };
 
-const EMPTY_FILES: KnowledgeFile[] = [];
 const MIN_CHUNK_SIZE = 128;
 const DEFAULT_CHUNK_SIZE = 5000;
 const DEFAULT_CHUNK_OVERLAP = 0;
@@ -318,10 +311,6 @@ const KNOWLEDGE_BASE_EDITOR_FIELDS = [
   "git",
 ] as const;
 
-/** The file table only lists rows, so it needs no optional table features. */
-const fileTableFeatures = tableFeatures({});
-type FileColumn = ColumnDef<typeof fileTableFeatures, KnowledgeFile>;
-
 export function Knowledge() {
   const {
     config,
@@ -400,6 +389,8 @@ export function Knowledge() {
   );
   const scopeRef = useRef(scope);
   const listing = snapshot?.scope === scope ? snapshot : null;
+  const deleteScope =
+    settingsSourceType === "local" ? listing?.scope : undefined;
   const status = listing?.status;
 
   const selectBase = useCallback((baseId: string) => {
@@ -870,69 +861,6 @@ export function Knowledge() {
       setReindexing(false);
     }
   }, [loadData, reportFailure, selectedBase, settingsMode, toast]);
-
-  const columns: FileColumn[] = useMemo(() => {
-    const baseColumns: FileColumn[] = [
-      {
-        accessorKey: "name",
-        header: () => <span className="font-medium">Name</span>,
-        cell: ({ row }) => (
-          <div className="space-y-1">
-            <div className="font-medium">{row.original.name}</div>
-            <code className="text-xs text-muted-foreground">
-              {row.original.path}
-            </code>
-          </div>
-        ),
-      },
-      {
-        accessorKey: "size",
-        header: () => <span className="font-medium">Size</span>,
-        cell: ({ row }) => formatBytes(row.original.size),
-      },
-      {
-        accessorKey: "type",
-        header: () => <span className="font-medium">Type</span>,
-        cell: ({ row }) => <Badge variant="outline">{row.original.type}</Badge>,
-      },
-      {
-        accessorKey: "modified",
-        header: () => <span className="font-medium">Modified</span>,
-        cell: ({ row }) => formatModifiedDate(row.original.modified),
-      },
-    ];
-
-    if (!listing || settingsSourceType === "git") {
-      return baseColumns;
-    }
-    return [
-      ...baseColumns,
-      {
-        id: "actions",
-        header: () => <span className="font-medium">Actions</span>,
-        cell: ({ row }) => (
-          <div className="flex justify-end">
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => handleDeleteFile(listing.scope, row.original.path)}
-              disabled={isDirty || deletingFile}
-              title="Delete file"
-              aria-label={`Delete ${row.original.path}`}
-            >
-              <Trash2 className="h-4 w-4 text-destructive" />
-            </Button>
-          </div>
-        ),
-      },
-    ];
-  }, [listing, deletingFile, handleDeleteFile, isDirty, settingsSourceType]);
-
-  const table = useTable({
-    features: fileTableFeatures,
-    data: listing?.files ?? EMPTY_FILES,
-    columns,
-  });
 
   const onFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = event.target.files
@@ -1980,32 +1908,28 @@ export function Knowledge() {
                 <div className="max-h-[55vh] overflow-auto rounded-md border">
                   <table className="w-full min-w-[760px] text-sm">
                     <thead>
-                      {table.getHeaderGroups().map((headerGroup) => (
-                        <tr
-                          key={headerGroup.id}
-                          className="border-b bg-muted/50"
-                        >
-                          {headerGroup.headers.map((header) => (
-                            <th
-                              key={header.id}
-                              className="px-4 py-2.5 text-left align-middle"
-                            >
-                              {header.isPlaceholder
-                                ? null
-                                : flexRender(
-                                    header.column.columnDef.header,
-                                    header.getContext(),
-                                  )}
-                            </th>
-                          ))}
-                        </tr>
-                      ))}
+                      <tr className="border-b bg-muted/50">
+                        {[
+                          "Name",
+                          "Size",
+                          "Type",
+                          "Modified",
+                          ...(deleteScope ? ["Actions"] : []),
+                        ].map((label) => (
+                          <th
+                            key={label}
+                            className="px-4 py-2.5 text-left align-middle"
+                          >
+                            <span className="font-medium">{label}</span>
+                          </th>
+                        ))}
+                      </tr>
                     </thead>
                     <tbody>
-                      {table.getRowModel().rows.length === 0 ? (
+                      {!listing?.files.length ? (
                         <tr>
                           <td
-                            colSpan={columns.length}
+                            colSpan={deleteScope ? 5 : 4}
                             className="px-4 py-8 text-left text-muted-foreground sm:text-center"
                           >
                             {!listing
@@ -2016,19 +1940,46 @@ export function Knowledge() {
                           </td>
                         </tr>
                       ) : (
-                        table.getRowModel().rows.map((row) => (
-                          <tr key={row.id} className="border-b last:border-b-0">
-                            {row.getAllCells().map((cell) => (
-                              <td
-                                key={cell.id}
-                                className="px-4 py-2.5 align-middle"
-                              >
-                                {flexRender(
-                                  cell.column.columnDef.cell,
-                                  cell.getContext(),
-                                )}
+                        listing.files.map((file) => (
+                          <tr
+                            key={file.path}
+                            className="border-b last:border-b-0"
+                          >
+                            <td className="px-4 py-2.5 align-middle">
+                              <div className="space-y-1">
+                                <div className="font-medium">{file.name}</div>
+                                <code className="text-xs text-muted-foreground">
+                                  {file.path}
+                                </code>
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 align-middle">
+                              {formatBytes(file.size)}
+                            </td>
+                            <td className="px-4 py-2.5 align-middle">
+                              <Badge variant="outline">{file.type}</Badge>
+                            </td>
+                            <td className="px-4 py-2.5 align-middle">
+                              {formatModifiedDate(file.modified)}
+                            </td>
+                            {deleteScope && (
+                              <td className="px-4 py-2.5 align-middle">
+                                <div className="flex justify-end">
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() =>
+                                      handleDeleteFile(deleteScope, file.path)
+                                    }
+                                    disabled={isDirty || deletingFile}
+                                    title="Delete file"
+                                    aria-label={`Delete ${file.path}`}
+                                  >
+                                    <Trash2 className="h-4 w-4 text-destructive" />
+                                  </Button>
+                                </div>
                               </td>
-                            ))}
+                            )}
                           </tr>
                         ))
                       )}
