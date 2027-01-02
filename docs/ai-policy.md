@@ -119,8 +119,8 @@ ai_policy:
     ai_tool: []
 ```
 
-File memory needs no separate Mem0 extraction model.
-If you use Mem0 instead, configure and tag its local `memory.llm` explicitly; the implicit model is untagged and will be blocked.
+File memory needs no separate extraction model.
+If you use vector memory instead, configure and tag its local `memory.llm` explicitly; the implicit model is untagged and will be blocked.
 
 ### Zero-data-retention cloud and local AI
 
@@ -191,8 +191,8 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 | Destination tags | Purpose | Applies to |
 | --- | --- | --- |
 | `models.<name>.tags` | Depends on use | Any configured model alias, including reply models, LLM judgments, and `voice.intelligence.model` |
-| `memory.embedder.tags` | `embedding` | Embeddings for Mem0, semantic file memory, and semantic knowledge bases |
-| `memory.llm.tags` | `memory` | Mem0 extraction model; when `memory.llm` is omitted, the implicit Ollama `gemma4` has `tags: []` |
+| `memory.embedder.tags` | `embedding` | Embeddings for vector memory, semantic file memory, and semantic knowledge bases |
+| `memory.llm.tags` | `memory` | Vector memory extraction model; when `memory.llm` is omitted, the implicit Ollama `gemma4` has `tags: []` |
 | `judgments.<name>.tags` | `judgment` | `typesafe`, `openai_decisions`, and `gemini_decisions`; `provider: llm` uses the referenced model's tags instead |
 | `reranker.tags` | `rerank` | Memory and knowledge reranker, including judgment-based rerankers |
 | `voice.stt.tags` | `speech` | Voice-message STT, composer dictation, and call transcription via `voice.stt` |

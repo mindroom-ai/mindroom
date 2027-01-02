@@ -34,9 +34,8 @@ _LOOP_RESTART_MAX_DELAY_SECONDS = 30.0
 # A loop that ran this long before it ended counts as healthy, so its next restart waits the initial delay again.
 _LOOP_HEALTHY_RUN_SECONDS = 30.0
 
-# Global registries keep strong references to background tasks and optional owners.
-_background_tasks: set[asyncio.Task[Any]] = set()
-_background_task_owners: dict[asyncio.Task[Any], object] = {}
+# Keep strong references to each task, its optional owner, and whether cancellation must finish before handoff.
+_background_tasks: dict[asyncio.Task[Any], tuple[object | None, bool]] = {}
 
 
 async def run_coroutine_until_complete[Result](
@@ -197,6 +196,7 @@ def create_background_task(
     name: str | None = None,
     *,
     owner: object | None = None,
+    drain_on_cancel: bool = False,
     log_exceptions: bool = True,
     context: Context | None = None,
 ) -> asyncio.Task[Any]:
@@ -206,6 +206,7 @@ def create_background_task(
         coro: The coroutine to run in the background
         name: Optional name for the task (for logging)
         owner: Optional logical owner used for scoped shutdown waits
+        drain_on_cancel: Join cancellation cleanup before handoff, for tasks that can own admitted durable writes
         log_exceptions: Whether unhandled task exceptions should be logged automatically
         context: Execution context for the task and its completion callback. ``None``
             preserves asyncio's normal caller-context inheritance.
@@ -218,15 +219,10 @@ def create_background_task(
     if name:
         task.set_name(name)
 
-    # Add to global set to prevent garbage collection
-    _background_tasks.add(task)
-    if owner is not None:
-        _background_task_owners[task] = owner
+    _background_tasks[task] = (owner, drain_on_cancel)
 
-    # Add completion callback to remove from set and handle errors
     def _task_done_callback(task: asyncio.Task[Any]) -> None:
-        _background_tasks.discard(task)
-        _background_task_owners.pop(task, None)
+        _background_tasks.pop(task, None)
         try:
             # This will raise if the task had an exception
             task.result()
@@ -246,7 +242,7 @@ def create_background_task(
 def _tasks_for_owner(owner: object | None) -> tuple[asyncio.Task[Any], ...]:
     if owner is None:
         return tuple(_background_tasks)
-    return tuple(task for task in _background_tasks if _background_task_owners.get(task) is owner)
+    return tuple(task for task, (task_owner, _) in _background_tasks.items() if task_owner is owner)
 
 
 async def _cancel_and_drain_background_tasks(
@@ -271,6 +267,11 @@ async def _cancel_and_drain_background_tasks(
         )
         await asyncio.gather(*done, return_exceptions=True)
         await asyncio.sleep(0)
+        pending_tasks = _tasks_for_owner(owner)
+    # The grace period still cancels network work. Do not hand off an owner while admitted storage work unwinds.
+    handoff_tasks = tuple(task for task in pending_tasks if _background_tasks[task][1])
+    if handoff_tasks:
+        await run_coroutine_until_complete(drain_tasks(handoff_tasks))
         pending_tasks = _tasks_for_owner(owner)
     if pending_tasks:
         logger.warning(

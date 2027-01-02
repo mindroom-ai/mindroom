@@ -219,9 +219,9 @@ def test_non_openai_provider_is_never_in_use() -> None:
     assert not embedder_in_use(config)
 
 
-def test_mem0_backend_uses_embedder() -> None:
-    """The mem0 backend always embeds."""
-    assert embedder_in_use(_config(memory={"backend": "mem0"}))
+def test_vector_backend_uses_embedder() -> None:
+    """The vector backend always embeds."""
+    assert embedder_in_use(_config(memory={"backend": "vector"}))
 
 
 def test_plugin_backend_only_embeds_for_independent_consumers(tmp_path: Path) -> None:
@@ -716,8 +716,13 @@ def test_factory_binds_health_before_credential_resolution(tmp_path: Path, monke
     config = _config(memory={"embedder": {"config": {"api_key": SECRET}}})
     resolve = factory.resolve_embedder_settings
 
-    def resolve_then_rotate(config: Config, paths: RuntimePaths) -> object:
-        settings = resolve(config, paths)
+    def resolve_then_rotate(
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        vector_memory: bool,
+    ) -> factory._ResolvedEmbedderSettings:
+        settings = resolve(config, paths, vector_memory=vector_memory)
         reset_embedder_health_generation(config).record(EMBEDDER_AUTH_FAILED_DETAIL)
         return settings
 

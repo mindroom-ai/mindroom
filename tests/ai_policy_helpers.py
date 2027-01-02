@@ -10,7 +10,6 @@ import httpx2
 import pytest
 
 import mindroom.embeddings.signatures as embedder_signatures
-import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
 import mindroom.providers.github_copilot.builder as copilot_builder
 from mindroom.tool_system import dependencies
@@ -37,7 +36,7 @@ def forbid_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         monkeypatch.setattr(package.Client, "send", send)
         monkeypatch.setattr(package.AsyncClient, "send", asend)
     monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: tripwire("socket.create_connection"))
-    for module in (dependencies, memory_module, claude_builder, copilot_builder, embedder_signatures):
+    for module in (dependencies, claude_builder, copilot_builder, embedder_signatures):
         monkeypatch.setattr(module, "ensure_optional_deps", lambda *_a, **_kw: tripwire("ensure_optional_deps"))
     monkeypatch.setattr(
         copilot_builder,

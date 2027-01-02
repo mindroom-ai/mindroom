@@ -27,7 +27,8 @@ from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory._backend import resolve_memory_backend
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
-from mindroom.memory.functions import MemoryPromptParts, search_agent_memories
+from mindroom.memory.functions import MemoryPromptParts, search_agent_memories, store_conversation_memory
+from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.providers.identity import model_identity
 from mindroom.redaction import REDACTED
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -37,6 +38,7 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.memory_plugin_support import SYNTHETIC_PLUGIN, memory_provider, memory_turn
+from tests.memory_test_support import offline_vector_memory
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 
@@ -212,13 +214,9 @@ class TestMemoryIntegration:
     @pytest.mark.asyncio
     async def test_ai_response_error_handling(self, tmp_path: Path, config: Config) -> None:
         """Test error handling in AI response."""
-        # Mock memory to prevent real memory instance creation during error handling
-        mock_memory = AsyncMock()
-        mock_memory.search.return_value = {"results": []}
-
         with (
             patch("mindroom.ai.create_agent", side_effect=Exception("Model error")),
-            patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory),
+            patch("mindroom.memory._vector_backend.VectorMemoryBackend.search", return_value=MemorySearchOutcome([])),
         ):
             response = await ai_response(
                 replace(make_turn_context("general", session_id="session"), prompt="Test"),
@@ -244,44 +242,25 @@ class TestMemoryIntegration:
         config: Config,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Test that memory persists across multiple AI calls."""
-        # This is more of a documentation test showing expected behavior
-        mock_memory = AsyncMock()
-
-        # First call - no memories
-        mock_memory.search.return_value = {"results": []}
-
-        install_model_providers(monkeypatch, {"default": ScriptedModel([answer("First response"), answer("A is 1.")])})
-        with patch("mindroom.memory._backend.create_memory_instance", return_value=mock_memory):
-            # First interaction
+        """A later turn receives facts saved by the completed-turn handoff, not by the model reply path."""
+        paths = self._runtime_paths(tmp_path)
+        persist_entity_accounts(config, paths)
+        model = ScriptedModel([answer("First response"), answer("A is 1.")])
+        install_model_providers(monkeypatch, {"default": model})
+        async with offline_vector_memory():
             await ai_response(
                 replace(make_turn_context("general", session_id="session1"), prompt="Remember this: A=1"),
-                self._runtime_paths(tmp_path),
+                paths,
                 config,
             )
-
-            # Note: Memory storage now happens at the bot level, not in ai_response
-            # This test just demonstrates the memory integration with prompt enhancement
-
-            # Reset for second call
-            mock_memory.reset_mock()
-
-            # Second call - should find previous memory (only user prompt stored)
-            mock_memory.search.return_value = {"results": [{"memory": "Remember this: A=1", "id": "1"}]}
-
+            await store_conversation_memory("Remember this: A=1", "general", "session1", config, paths)
             await ai_response(
                 replace(make_turn_context("general", session_id="session2"), prompt="What is A?"),
-                self._runtime_paths(tmp_path),
+                paths,
                 config,
             )
-
-            # Memory search should have been called
-            mock_memory.search.assert_called_with(
-                "What is A?",
-                filters={"user_id": "agent_general"},
-                top_k=3,
-                threshold=pytest.approx(1 / 2.8),
-            )
+        assert all("Recalled agent memories" not in str(msg.content) for msg in model.requests[0].messages)
+        assert any("Remember this: A=1" in str(msg.content) for msg in model.requests[1].messages)
 
 
 @pytest.mark.parametrize(
@@ -470,11 +449,11 @@ async def test_plugin_pre_generation_refusal_aborts_without_fallback(
             expected_calls = ["recall"] if phase == "recall" else ["recall", "entrypoint"]
 
         with (
-            patch("mindroom.memory._backend.Mem0MemoryBackend") as mem0,
+            patch("mindroom.memory._backend.VectorMemoryBackend") as vector,
             patch("mindroom.memory._backend.FileMemoryBackend") as file,
         ):
             result = await ai_response(ctx, turn.runtime_paths, turn.config)
-        mem0.assert_not_called()
+        vector.assert_not_called()
         file.assert_not_called()
         assert result.completed is None
         assert result.failed is not None

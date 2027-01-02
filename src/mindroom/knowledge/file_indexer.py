@@ -28,10 +28,10 @@ from mindroom.embeddings.errors import (
     embedder_credentials_rejected,
     embedder_failure_is_transient,
 )
+from mindroom.embeddings.retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.knowledge.chunk_context import chunk_contexts
 from mindroom.knowledge.collections import write_file_rows
 from mindroom.knowledge.corpus_signature import file_signature
-from mindroom.knowledge.index_retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.knowledge.readers import ensure_reader_available, read_knowledge_file
 from mindroom.logging_config import get_logger
 

@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
@@ -19,8 +20,10 @@ from mindroom.ai_policy import (
     payload_logging_opted_out,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
+    require_memory_llm_allowed,
     retained_model_tags,
 )
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -28,7 +31,7 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_request_headers, current_llm_request_log_context
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -55,6 +58,7 @@ from mindroom.providers.openai.build import (
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.openai.build import supports_tool_free_requests as openai_supports_tool_free_requests
+from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
@@ -66,7 +70,8 @@ from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.request_log import RequestLog
+from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
+from mindroom.providers.pipeline.retry import retrying_stream
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
@@ -101,6 +106,7 @@ __all__ = [
     "configured_model",
     "fallback_eligibility",
     "model_token_counter",
+    "open_extraction_provider",
     "supports_tool_free_requests",
 ]
 
@@ -161,6 +167,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     *,
     execution_identity: ToolExecutionIdentity | None,
     codex_requester_id: str | None,
+    credentials_resolved: bool = False,
 ) -> ModelProvider:
     """Return the bare adapter of the family that serves ``model_config.provider``."""
     provider = provider_route(model_config.provider)
@@ -171,6 +178,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
             media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
             codex_requester_id=codex_requester_id,
+            credentials_resolved=credentials_resolved,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -178,7 +186,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             build_provider as build_claude_provider,
         )
 
-        return build_claude_provider(model_config, runtime_paths)
+        return build_claude_provider(model_config, runtime_paths, credentials_resolved=credentials_resolved)
     if provider == "google":
         from mindroom.providers.gemini.adapter import (  # noqa: PLC0415 - keep the google-genai SDK out of import time
             build_provider as build_gemini_provider,
@@ -190,7 +198,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             build_provider as build_ollama_provider,
         )
 
-        return build_ollama_provider(model_config, runtime_paths)
+        return build_ollama_provider(model_config, runtime_paths, credentials_resolved=credentials_resolved)
     if provider == "claude_code":
         from mindroom.providers.claude_code.builder import (  # noqa: PLC0415 - loads only for a model that uses it
             build_provider as build_claude_code_provider,
@@ -207,6 +215,59 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
         return build_synthetic_provider(model_config)
     msg = f"Unsupported AI provider: {model_config.provider}"
     raise ValueError(msg)
+
+
+@asynccontextmanager
+async def open_extraction_provider(
+    model: ModelConfig,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[ModelProvider]:
+    """Open a memory route with per-attempt policy and accounting, without chat fallback or deadlines."""
+
+    def check_policy() -> None:
+        require_memory_llm_allowed(config, live=live_runtime_config())
+
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, Any]) -> None:
+            await request.on_send(body)
+            # Adapters can await body preparation and client acquisition after stream admission.
+            check_policy()
+
+        check_policy()
+        return logged_stream(inner, replace(request, on_send=on_send), log=log)
+
+    log = RequestLog(
+        model_name="memory.llm",
+        configured_provider=model.provider,
+        debug_config=lambda: None,
+        storage_root=runtime_paths.storage_root,
+    )
+    check_policy()
+    # Headless request headers belong to the agent's chat route, not this separately configured destination.
+    with bind_request_headers(None):
+        adapter = await run_blocking_until_complete(
+            partial(
+                _build_adapter,
+                model,
+                config,
+                runtime_paths,
+                execution_identity=None,
+                codex_requester_id=None,
+                credentials_resolved=True,
+            ),
+        )
+        try:
+            if isinstance(adapter, ChatAdapter):
+                # Existing compatible memory endpoints need JSON object mode, not necessarily JSON Schema mode.
+                adapter = replace(adapter, capabilities=replace(adapter.capabilities, structured_output="json_mode"))
+            provider = WrappedProvider(adapter, guard)
+            if model.provider in {"openai", "openrouter", "anthropic"}:
+                provider = WrappedProvider(provider, partial(retrying_stream, wire_retries=2))
+            yield provider
+        finally:
+            if (close := getattr(adapter, "aclose", None)) is not None:
+                await run_coroutine_until_complete(close())
 
 
 def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: str) -> AsyncIterator[StreamEvent]:

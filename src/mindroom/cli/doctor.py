@@ -18,14 +18,14 @@ import typer
 
 from mindroom import constants, storage_format
 from mindroom.ai_policy import check_tags_allowed
-from mindroom.config.resolution import memory_backend
+from mindroom.config.resolution import memory_backend, team_uses_vector
 from mindroom.constants import RuntimePaths, env_key_for_provider
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.sync import provider_key_with_source
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EMBEDDER_UNREACHABLE_DETAIL
-from mindroom.embeddings.factory import resolve_embedder_settings
+from mindroom.embeddings.factory import UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL, resolve_embedder_settings
 from mindroom.embeddings.health_state import semantic_embedder_configured
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
@@ -508,16 +508,16 @@ def _ollama_model_options(config: Config, model_name: str, runtime_paths: Runtim
     return build_provider(model_config, runtime_paths).client_options()
 
 
-def _mem0_ollama_options(config: Config, runtime_paths: RuntimePaths) -> dict[str, Any]:
-    """Return the client options of Mem0's Ollama memory LLM, which MindRoom gives only the host."""
-    from mindroom.memory.config import mem0_ollama_host  # noqa: PLC0415 - memory setup loads tiktoken
+def _memory_ollama_options(config: Config, runtime_paths: RuntimePaths) -> dict[str, Any]:
+    """Return the settings of the Ollama memory extraction route."""
+    from mindroom.memory.config import memory_model_config  # noqa: PLC0415 - only probe the selected route
 
-    return ollama_client_options(mem0_ollama_host(config, runtime_paths), None)
+    return ollama_client_options(memory_model_config(config, runtime_paths).host, None)
 
 
-def _ollama_embedder_options(config: Config, runtime_paths: RuntimePaths) -> dict[str, Any]:
-    """Return the client options of the Ollama embedder the runtime builds."""
-    settings = resolve_embedder_settings(config, runtime_paths)
+def _ollama_embedder_options(config: Config, runtime_paths: RuntimePaths, *, vector_memory: bool) -> dict[str, Any]:
+    """Return the client options for the selected Ollama embedder route."""
+    settings = resolve_embedder_settings(config, runtime_paths, vector_memory=vector_memory)
     return ollama_client_options(settings.host, settings.api_key)
 
 
@@ -838,21 +838,21 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
     if len(backends) > 1:
         labels = "/".join("disabled" if backend == "none" else backend for backend in sorted(backends))
         console.print(f"[green]✓[/green] Memory backend: mixed (per-agent {labels})")
-    elif "mem0" not in backends:
+    else:
         backend = next(iter(backends))
-        label = {"none": "disabled", "file": "file (markdown)"}.get(backend, backend)
+        label = {"none": "disabled", "file": "file (markdown)", "vector": "vector memory"}.get(backend, backend)
         console.print(f"[green]✓[/green] Memory backend: {label}")
-    uses_mem0 = "mem0" in backends
-    passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_mem0 else (1, 0, 0)
-    if uses_mem0 or semantic_embedder_configured(config):
-        p, f, w = _check_memory_embedder(config, runtime_paths=runtime_paths)
+    uses_vector = "vector" in backends or any(team_uses_vector(config, name) for name in config.teams)
+    passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_vector else (1, 0, 0)
+    if semantic_embedder_configured(config):
+        p, f, w = _check_memory_embedder(config, runtime_paths, vector_memory=uses_vector)
         return passed + p, failed + f, warnings + w
     return passed, failed, warnings
 
 
 def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Check the Ollama server used by the configured or default memory LLM."""
-    if (options := _ollama_options("Memory LLM", partial(_mem0_ollama_options, config, runtime_paths))) is None:
+    if (options := _ollama_options("Memory LLM", partial(_memory_ollama_options, config, runtime_paths))) is None:
         return 0, 0, 1
     if config.memory.llm is not None:
         return _check_ollama_server("Memory LLM: ollama", options)
@@ -868,8 +868,13 @@ def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tup
     return 0, 0, 1
 
 
-def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: C901, PLR0911
+def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: PLR0911
     """Check memory LLM configuration. Returns (passed, failed, warnings)."""
+    from mindroom.memory.config import (  # noqa: PLC0415 - only check when vector memory is selected
+        LegacyMemoryLLMBindingError,
+        resolve_memory_llm_binding,
+    )
+
     llm = config.memory.llm
     if _probe_skipped(config, "memory", "memory.llm", llm.tags if llm else ()):
         return 0, 0, 0
@@ -877,55 +882,72 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         return _check_ollama_memory_llm(config, runtime_paths)
 
     subject = f"Memory LLM ({llm.provider}/{llm.config.get('model', 'default')})"
-    if llm.provider == "gemini" and llm.config.get("vertexai"):
-        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
+    if llm.provider not in {"openai", "openrouter", "anthropic"}:
+        print_literal("[yellow]![/yellow] ", f"{subject}: could not validate API key (no key check for this provider)")
         return 0, 0, 1
-    route = provider_route(llm.provider)
-    if route == "anthropic" and (variable := env_auth_header_override(route, runtime_paths)):
+    try:
+        binding = resolve_memory_llm_binding(llm, runtime_paths)
+    except LegacyMemoryLLMBindingError as exc:
+        print_literal("[red]✗[/red] ", str(exc))
+        return 0, 1, 0
+    except (OSError, ValueError):
+        print_literal(
+            "[yellow]![/yellow] ",
+            f"{subject}: could not resolve extraction settings; check the credential store",
+        )
+        return 0, 0, 1
+    variable = env_auth_header_override(llm.provider, runtime_paths)
+    if llm.provider == "anthropic" and variable:
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
-    env_key = env_key_for_provider(llm.provider)
-    configured_key = llm.config.get("api_key")
-    if configured_key:
-        api_key, key_name = configured_key, "memory.llm.config.api_key"
-    elif env_key:
-        require_binding = config.ai_policy is not None and route in PROVIDER_KEY_CHECKS
-        if (require_binding and not llm.uses_shared_provider_key) or (
-            shared := _shared_key(llm.provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
-        ) is None:
-            return _skip_unbound_shared_key(subject)
-        api_key, key_name = shared
-    else:
-        api_key, key_name = None, "API key"
-    if env_key and not api_key:
-        print_literal("[yellow]![/yellow] ", f"{subject}: {env_key} not set")
+    if not binding.api_key:
+        print_literal("[yellow]![/yellow] ", f"{subject}: {env_key_for_provider(llm.provider)} not set")
         return 0, 0, 1
-    # Any endpoint setting or variable skips the check, whichever key it is, and so does an OPENROUTER_API_KEY in the
-    # process environment, which Mem0's OpenAI client, for openai and openrouter alike, sends to OpenRouter in place of
-    # the key it is given; only an openrouter key equal to it is the key Mem0 sends.
-    if env_key:
-        reasons = _endpoint_settings(llm.config, "memory.llm.config")
-        reasons += _endpoint_variables(env_key, runtime_paths)
-        if route in {"openai", "openrouter"}:
-            mem0_key = runtime_paths.process_env.get("OPENROUTER_API_KEY")
-            gateway = "OPENROUTER_API_KEY" if mem0_key and (route == "openai" or mem0_key != api_key) else None
-            reasons.extend(filter(None, (env_auth_header_override(route, runtime_paths), gateway)))
-        if _report_key_not_checked(subject, llm.provider, key_name, reasons):
-            return 0, 0, 1
-    return _check_api_key(subject, llm.provider, api_key or "", key_name)
+    if llm.config.get("host"):
+        print_literal(
+            "[yellow]![/yellow] ",
+            f"{subject}: {binding.key_source} not checked: memory.llm.config.host does not establish the extraction endpoint",
+        )
+        return 0, 0, 1
+    if _report_key_not_checked(
+        subject,
+        llm.provider,
+        binding.key_source,
+        [reason for reason in (binding.endpoint_override, variable) if reason],
+    ):
+        return 0, 0, 1
+    return _check_api_key(subject, llm.provider, binding.api_key, binding.key_source)
 
 
-def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: PLR0911
+def _check_memory_embedder(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    vector_memory: bool = False,
+) -> tuple[int, int, int]:
     """Check memory embedder configuration. Returns (passed, failed, warnings)."""
     emb = config.memory.embedder
     if _probe_skipped(config, "embedding", "memory.embedder", emb.tags):
         return 0, 0, 0
     if emb.provider == "ollama":
-        options = _ollama_options("Memory embedder", partial(_ollama_embedder_options, config, runtime_paths))
+        options = _ollama_options(
+            "Memory embedder",
+            partial(_ollama_embedder_options, config, runtime_paths, vector_memory=vector_memory),
+        )
         return (0, 0, 1) if options is None else _check_ollama_server("Memory embedder: ollama", options)
 
-    if emb.provider == "sentence_transformers":
-        valid, detail = _validate_sentence_transformers_embedder(runtime_paths, emb.config.model)
+    if emb.provider == "huggingface" and (
+        not vector_memory or semantic_embedder_configured(config, include_vector=False)
+    ):
+        print_literal("[red]✗[/red] ", "Memory embedder: huggingface is only supported by vector memory")
+        return 0, 1, 0
+
+    if emb.provider in {"sentence_transformers", "huggingface"}:
+        valid, detail = _validate_sentence_transformers_embedder(
+            runtime_paths,
+            emb.config.model,
+            unprompted=vector_memory,
+        )
         return _print_validation(
             valid,
             detail,
@@ -953,34 +975,19 @@ def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple
             f"Memory embedder: {emb.provider}/{emb.config.model} could not reach embeddings endpoint{host_suffix}",
         )
 
-    # This fallback does not build Mem0's embedder, so its credential binding is not known.
-    if config.ai_policy is not None and provider_route(emb.provider) in PROVIDER_KEY_CHECKS:
-        return _skip_unbound_shared_key(f"Memory embedder ({emb.provider})")
-    env_key = env_key_for_provider(emb.provider)
-    api_key = get_secret_from_env(env_key, runtime_paths=runtime_paths) if env_key else None
-    if env_key and not api_key:
-        console.print(
-            f"[yellow]![/yellow] Memory embedder ({emb.provider}): {env_key} not set",
-        )
-        return 0, 0, 1
-    variables = _endpoint_variables(env_key, runtime_paths) if env_key else []
-    if _report_key_not_checked("Memory embedder", emb.provider, env_key or "", variables):
-        return 0, 0, 1
-
-    valid, detail = _validate_provider_key(emb.provider, api_key or "")
-    return _print_validation(
-        valid,
-        detail,
-        f"Memory embedder: {emb.provider}/{emb.config.model} API key valid",
-        f"Memory embedder: {emb.provider}/{emb.config.model} API key invalid",
-        f"Memory embedder: {emb.provider}/{emb.config.model} could not validate",
-    )
+    print_literal("[red]✗[/red] Memory embedder: ", UNSUPPORTED_EMBEDDER_PROVIDER_DETAIL)
+    return 0, 1, 0
 
 
-def _validate_sentence_transformers_embedder(runtime_paths: RuntimePaths, model: str) -> tuple[bool, str]:
+def _validate_sentence_transformers_embedder(
+    runtime_paths: RuntimePaths,
+    model: str,
+    *,
+    unprompted: bool,
+) -> tuple[bool, str]:
     """Validate a local sentence-transformers model with a tiny embedding request."""
     try:
-        embedder = create_sentence_transformers_embedder(runtime_paths, model)
+        embedder = create_sentence_transformers_embedder(runtime_paths, model, unprompted=unprompted)
         embedding = embedder.embed(["mindroom doctor embedder check"], purpose="query")[0]
     except Exception as exc:
         return False, str(exc)

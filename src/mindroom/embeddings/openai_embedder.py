@@ -16,6 +16,7 @@ request succeeds again.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx2
@@ -28,12 +29,13 @@ from mindroom.embeddings.errors import (
     EmbedderRequestError,
     openai_embedder_error,
 )
+from mindroom.embeddings.retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.errors import retry_after_seconds
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from openai.types import CreateEmbeddingResponse, Embedding
 
@@ -44,6 +46,7 @@ __all__ = ["OpenAIEmbedder"]
 
 #: The most texts one request carries; longer lists go in further requests.
 _MAX_TEXTS_PER_REQUEST = 100
+_MEMORY_BATCH_RETRY = EmbeddingRetryPolicy(max_attempts=3)
 # Allow float JSON overhead without letting an upstream response allocate unbounded memory.
 _MAX_PINNED_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -156,6 +159,7 @@ class OpenAIEmbedder:
     client: OpenAI | None = field(default=None, repr=False)
     async_client: AsyncOpenAI | None = field(default=None, repr=False)
     pinned_destination: bool = False
+    before_memory_request: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def sends_batches(self) -> bool:
@@ -224,22 +228,28 @@ class OpenAIEmbedder:
     async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         """Return one vector per text asynchronously; raise a classified error on failure.
 
-        A failing batch fails the whole call instead of retrying per item:
-        after a batch-wide auth failure every retry repeats the same rejected
-        credential and obscures the root cause.
+        Vector memory retries only the transiently failed batch, rechecking admission each time.
         """
         if self.pinned_destination:
             return await self._aembed_pinned(texts, purpose=purpose)
         vectors: list[list[float]] = []
         for batch in self._batches(texts):
-            try:
-                response = await self._async_sdk_client().embeddings.create(
-                    **self._request_parameters(batch, purpose=purpose),
-                )
-            except Exception as exc:
-                raise _classified_request_error(exc, self.health_recorder) from None
+            send = partial(self._send_batch, self._request_parameters(batch, purpose=purpose))
+            response = (
+                await run_with_embedding_retry(send, policy=_MEMORY_BATCH_RETRY)
+                if self.before_memory_request is not None
+                else await send()
+            )
             vectors.extend(_validated_embeddings(response, len(batch), self.health_recorder))
         return vectors
+
+    async def _send_batch(self, parameters: dict[str, Any]) -> CreateEmbeddingResponse:
+        if self.before_memory_request is not None:
+            self.before_memory_request()
+        try:
+            return await self._async_sdk_client().embeddings.create(**parameters)
+        except Exception as exc:
+            raise _classified_request_error(exc, self.health_recorder) from None
 
     async def _aembed_pinned(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
         # Reuse the adapter's wire parameters, but not SDK-selected credentials, headers, routing or retries.

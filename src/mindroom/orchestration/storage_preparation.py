@@ -25,7 +25,7 @@ from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.logging_config import get_logger
 from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
-from mindroom.memory.legacy_team_memory import migrate_team_memory
+from mindroom.memory.legacy_vector_memory import prepare_vector_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.agent_state_migration import migrate_agent_state, needs_agent_state_migration
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
@@ -164,8 +164,9 @@ async def prepare_configured_storage(
     statuses = initial_statuses or await run_blocking_until_complete(check_storage_format, runtime_paths)
     blockers: list[str] = []
 
-    # Team memory checks a receipt; Spotify probes credential paths for configured agents and discovered stored agent scopes.
-    await migrate_team_memory(runtime_paths, config, blockers=blockers)
+    # Finish the vector upgrade (including the earlier team merge) before any runtime can use these records.
+    await prepare_vector_memory(runtime_paths, config)
+    # Spotify probes credential paths for configured agents and discovered stored agent scopes.
     await migrate_legacy_spotify_credentials(runtime_paths, config, blockers=blockers)
 
     # Always-run invariant: PostgreSQL preflight, with the same session-volume gate for retained SQLite as above.

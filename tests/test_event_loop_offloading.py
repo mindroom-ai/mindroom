@@ -220,7 +220,7 @@ def _paths_with_accounts(config: Config, tmp_path: Path) -> RuntimePaths:
     return runtime_paths
 
 
-def _prompt_preparation_config(memory_backend: str = "mem0") -> Config:
+def _prompt_preparation_config(memory_backend: str = "vector") -> Config:
     return Config.model_validate(
         {"agents": {"general": {"display_name": "General", "role": "test", "memory_backend": memory_backend}}},
     )
@@ -317,7 +317,7 @@ async def test_prepare_agent_and_prompt_builds_agent_off_event_loop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_finished", ["memory", "agent"])
-@pytest.mark.parametrize("memory_backend", ["mem0", "file"])
+@pytest.mark.parametrize("memory_backend", ["vector", "file"])
 async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_history(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -487,9 +487,9 @@ async def test_prepare_agent_and_prompt_keeps_cold_default_workspace_serial(
         ("file", "persona"),
         ("file", "sandbox"),
         ("file", "minimal"),
-        ("mem0", "persona"),
-        ("mem0", "sandbox"),
-        ("mem0", "minimal"),
+        ("vector", "persona"),
+        ("vector", "sandbox"),
+        ("vector", "minimal"),
     ],
 )
 async def test_prompt_preparation_does_not_probe_workspace_or_resolve_a_provider_early(
@@ -524,7 +524,7 @@ async def test_prompt_preparation_does_not_probe_workspace_or_resolve_a_provider
     probe.assert_not_called()
     resolve.assert_not_called()
     build.assert_called_once()
-    parallel = backend == "mem0"
+    parallel = backend == "vector"
     assert timing.metadata["prompt_branches_parallel"] is parallel
     assert timing.metadata["prompt_branches_memory_backend"] == backend
     assert "prompt_branches_serial_reason" not in timing.metadata

@@ -99,21 +99,6 @@ def _scrub_olm_validation_record(record: logging.LogRecord) -> bool:
     return True
 
 
-class _Mem0KeywordSearchFilter(logging.Filter):
-    """Drop Mem0's advice to leave Chroma, which it logs for every memory MindRoom builds."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        """Return False for Mem0's Chroma keyword-search warning and True for every other record.
-
-        Chroma is the only vector store MindRoom configures, so the advice to switch to another one cannot be
-        followed, and MindRoom builds a Mem0 memory for every memory operation.
-        """
-        return not (
-            record.name == "mem0.memory.main"
-            and record.getMessage().startswith("The 'chroma' vector store does not support keyword search.")
-        )
-
-
 _REPORT_VIEW_LINK_PATH = re.compile(rf"(?P<report>/reports/public/[^/]+/){REPORT_VIEW_LINK_SEGMENT.pattern}(?=/|$)")
 _HTTP_ACCESS_TARGET = re.compile(r' - "[^\s"]+ (?P<target>[^\s"]+)(?= HTTP/)')
 
@@ -615,7 +600,7 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
             "()": _QueuedLogHandler.to_stderr,
             "stream": "ext://sys.stderr",
             "formatter": renderer_name,
-            "filters": ["nio_validation", "mem0_keyword_search"],
+            "filters": ["nio_validation"],
         },
     }
     if log_file is not None:
@@ -626,7 +611,7 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
             "mode": "a",
             "encoding": "utf-8",
             "formatter": "json" if renderer_name == "json" else "text",
-            "filters": ["nio_validation", "mem0_keyword_search"],
+            "filters": ["nio_validation"],
         }
 
     logging.config.dictConfig(
@@ -653,9 +638,6 @@ def _configure_logging(*, level: str, log_file: Path | None) -> str:
             "filters": {
                 "nio_validation": {
                     "()": _NioValidationFilter,
-                },
-                "mem0_keyword_search": {
-                    "()": _Mem0KeywordSearchFilter,
                 },
             },
             "handlers": handlers,

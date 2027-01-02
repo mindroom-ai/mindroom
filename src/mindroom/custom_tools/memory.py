@@ -75,8 +75,8 @@ def _with_matches(message: str, results: Sequence[MemoryResult]) -> str:
 def _embedder_credential_advice(config: Config) -> str:
     """Describe the active credential binding without recommending a fallback that cannot win."""
     if config.memory.embedder.provider == "ollama":
-        # The Mem0 backend's own Ollama client reads OLLAMA_API_KEY only from the process environment, while the file
-        # backend's embedder also reads the .env beside config.yaml, so the advice names the place both read.
+        # Vector memory reads the process environment only; file memory also reads the .env beside config.yaml.
+        # Recommend the credential source both read.
         return (
             "Repair the embedder credential: the Ollama embedder sends only OLLAMA_API_KEY, "
             "so set it in the environment of the MindRoom process and restart MindRoom."

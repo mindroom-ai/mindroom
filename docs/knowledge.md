@@ -537,7 +537,7 @@ knowledge_bases:
 ## Embedder Configuration
 
 Semantic knowledge bases use the embedder configured under `memory.embedder`; files-mode bases use none.
-Semantic knowledge and file-memory indexes support the `openai`, `ollama`, `sentence_transformers`, and `vertex_ai` providers, while the Mem0 memory backend supports `huggingface` instead of `vertex_ai`.
+Semantic knowledge and file-memory indexes support the `openai`, `ollama`, `sentence_transformers`, and `vertex_ai` providers, while the vector memory backend supports `huggingface` instead of `vertex_ai`.
 
 | Provider | Model example | Notes |
 |----------|---------------|-------|

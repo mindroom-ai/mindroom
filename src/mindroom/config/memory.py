@@ -18,7 +18,14 @@ from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
 from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
-__all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
+__all__ = [
+    "AgentMemorySearchConfig",
+    "MemoryAutoFlushConfig",
+    "MemoryBackend",
+    "MemoryConfig",
+    "MemorySearchConfig",
+    "canonical_memory_backend",
+]
 
 
 def _validate_plugin_selector(selector: str) -> str:
@@ -28,8 +35,13 @@ def _validate_plugin_selector(selector: str) -> str:
     return selector
 
 
+def canonical_memory_backend(selector: str) -> str:
+    """Treat the old embedded selector as input for the same native provider."""
+    return "vector" if selector == "mem0" else selector
+
+
 MemoryBackend = (
-    Literal["mem0", "file", "none"]
+    Annotated[Literal["vector", "file", "none", "mem0"], AfterValidator(canonical_memory_backend)]
     | Annotated[
         str,
         Field(
@@ -39,6 +51,7 @@ MemoryBackend = (
         AfterValidator(_validate_plugin_selector),
     ]
 )
+_NormalizedProviderName = Annotated[str, AfterValidator(normalized_provider_name)]
 _MemorySearchMode = Literal["keyword", "semantic"]
 
 # Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
@@ -138,17 +151,11 @@ class _MemoryEmbedderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tags: AITags = Field(default_factory=list, description="AI policy tags for this embedding backend")
-    provider: str = Field(
+    provider: _NormalizedProviderName = Field(
         default="openai",
         description="Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
     )
     config: EmbedderConfig = Field(default_factory=EmbedderConfig, description="Provider-specific config")
-
-    @field_validator("provider")
-    @classmethod
-    def _canonical_provider(cls, value: str) -> str:
-        """Spell the provider as every embedder consumer compares it, so `OpenAI` selects openai."""
-        return normalized_provider_name(value)
 
     @model_validator(mode="after")
     def _reject_fields_the_provider_never_reads(self) -> Self:
@@ -175,23 +182,15 @@ class _MemoryLLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tags: AITags = Field(default_factory=list, description="AI policy tags for this memory extraction model")
-    provider: str = Field(default="ollama", description="LLM provider (ollama, openai, openrouter, anthropic)")
+    provider: _NormalizedProviderName = Field(
+        default="ollama",
+        description="LLM provider (ollama, openai, openrouter, anthropic)",
+    )
     config: dict[str, Any] = Field(
         default_factory=dict,
         description="Provider-specific LLM config; may include credentials",
         json_schema_extra=dashboard_hint(secret=True),
     )
-
-    @property
-    def uses_shared_provider_key(self) -> bool:
-        """Whether MindRoom supplies the provider's shared credential to Mem0."""
-        return self.provider in {"openai", "openrouter", "anthropic"}
-
-    @field_validator("provider")
-    @classmethod
-    def _canonical_provider(cls, value: str) -> str:
-        """Spell the provider as Mem0 and every memory LLM consumer compare it, so `OpenRouter` selects openrouter."""
-        return normalized_provider_name(value)
 
     @field_validator("config")
     @classmethod
@@ -330,9 +329,9 @@ class MemoryConfig(BaseModel):
         return drop_retired_fields(data, RETIRED_MEMORY_FIELDS)
 
     backend: MemoryBackend = Field(
-        default="mem0",
+        default="vector",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
+            "Memory backend: 'vector' (legacy alias 'mem0'), 'file' (markdown), 'none' (disabled), "
             "or 'plugin:<name>' (enabled memory plugin)"
         ),
     )

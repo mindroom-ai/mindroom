@@ -437,9 +437,10 @@
           "anyOf": [
             {
               "enum": [
-                "mem0",
+                "vector",
                 "file",
-                "none"
+                "none",
+                "mem0"
               ],
               "type": "string"
             },
@@ -455,7 +456,7 @@
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('vector', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -4795,9 +4796,10 @@
           "anyOf": [
             {
               "enum": [
-                "mem0",
+                "vector",
                 "file",
-                "none"
+                "none",
+                "mem0"
               ],
               "type": "string"
             },
@@ -4809,8 +4811,8 @@
               "type": "string"
             }
           ],
-          "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "default": "vector",
+          "description": "Memory backend: 'vector' (legacy alias 'mem0'), 'file' (markdown), 'none' (disabled), or 'plugin:<name>' (enabled memory plugin)",
           "title": "Backend"
         },
         "embedder": {
@@ -7931,7 +7933,7 @@
     "memory": {
       "$ref": "#/$defs/MemoryConfig",
       "default": {
-        "backend": "mem0",
+        "backend": "vector",
         "embedder": {
           "config": {
             "api_key": null,

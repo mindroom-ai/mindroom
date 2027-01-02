@@ -790,7 +790,7 @@ describe("configStore", () => {
     it("should handle load errors", async () => {
       const existingConfig: Config = {
         memory: {
-          backend: "mem0",
+          backend: "vector",
           embedder: {
             provider: "openai",
             config: { model: "text-embedding-3-small" },
@@ -1046,7 +1046,7 @@ describe("configStore", () => {
       useConfigStore.setState({
         config: {
           memory: {
-            backend: "mem0",
+            backend: "vector",
             embedder: {
               provider: "openai",
               config: { model: "text-embedding-3-small" },
@@ -1128,7 +1128,7 @@ describe("configStore", () => {
     it("preserves a newer dirty structured draft when a late load returns 422", async () => {
       const existingConfig = {
         memory: {
-          backend: "mem0",
+          backend: "vector",
           embedder: {
             provider: "openai",
             config: { model: "text-embedding-3-small" },
@@ -1484,7 +1484,7 @@ describe("configStore", () => {
     it("loads config and records a non-blocking diagnostic when agent policy derivation fails during reload", async () => {
       const existingConfig = {
         memory: {
-          backend: "mem0",
+          backend: "vector",
           embedder: {
             provider: "openai",
             config: { model: "text-embedding-3-small" },
@@ -1614,7 +1614,7 @@ describe("configStore", () => {
       useConfigStore.setState({
         config: {
           memory: {
-            backend: "mem0",
+            backend: "vector",
             embedder: {
               provider: "openai",
               config: { model: "text-embedding-3-small" },
@@ -1674,7 +1674,7 @@ describe("configStore", () => {
       useConfigStore.setState({
         config: {
           memory: {
-            backend: "mem0",
+            backend: "vector",
             embedder: {
               provider: "openai",
               config: { model: "text-embedding-3-small" },
@@ -1731,7 +1731,7 @@ describe("configStore", () => {
       useConfigStore.setState({
         config: {
           memory: {
-            backend: "mem0",
+            backend: "vector",
             embedder: {
               provider: "openai",
               config: { model: "text-embedding-3-small" },
@@ -4098,7 +4098,7 @@ describe("configStore", () => {
 
       const { updateMemoryConfig } = useConfigStore.getState();
       const newMemoryConfig = {
-        backend: "mem0" as const,
+        backend: "vector" as const,
         embedder: {
           provider: "ollama",
           config: {

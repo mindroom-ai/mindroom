@@ -20,6 +20,7 @@ from uuid import uuid4
 from ollama import AsyncClient
 from ollama import Message as OllamaMessage
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.sync import get_ollama_api_key, get_ollama_host
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.messages import stored_tool_call, tool_result_view, with_joined_system
@@ -167,7 +168,7 @@ class OllamaProvider:
         reply = _OllamaReply()
         timer = TurnTimer()
         try:
-            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
+            client = self._client if self._client is not None else await run_blocking_until_complete(self._sdk_client)
             await request.on_send(call)
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
@@ -243,6 +244,11 @@ class OllamaProvider:
                 if self._client is None:
                     self._client = AsyncClient(**self.client_options())
         return self._client
+
+    async def aclose(self) -> None:
+        """Release the transport of a short-lived model."""
+        if self._client is not None:
+            await self._client._client.aclose()
 
     def client_options(self) -> dict[str, Any]:
         """Return the Ollama SDK client options every request of this model goes out with, as doctor checks them."""
@@ -392,9 +398,7 @@ def _usage(chunk: ChatResponse) -> MessageMetrics:
     return MessageMetrics(tokens=counts.with_totals())
 
 
-def _stop_reason(reply: _OllamaReply) -> StopReason | None:
-    if not reply.done:
-        return None
+def _stop_reason(reply: _OllamaReply) -> StopReason:
     if reply.done_reason == "length":
         return "output_limit"
     # A server from before ``done_reason`` existed, or an Ollama-compatible one, ends a normal reply without it.
@@ -403,9 +407,16 @@ def _stop_reason(reply: _OllamaReply) -> StopReason | None:
     return "tool_use" if reply.tool_calls else "end"
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> OllamaProvider:
+def build_provider(
+    model_config: ModelConfig,
+    runtime_paths: RuntimePaths,
+    *,
+    credentials_resolved: bool = False,
+) -> OllamaProvider:
     """Build the adapter for an ``ollama`` model config; without a key of its own it sends ``OLLAMA_API_KEY``."""
-    api_key = model_config.configured_api_key() or get_ollama_api_key(runtime_paths)
+    api_key = model_config.configured_api_key()
+    if not api_key and not credentials_resolved:
+        api_key = get_ollama_api_key(runtime_paths)
     extra_kwargs = {**(model_config.extra_kwargs or {}), "api_key": api_key}
     settings = settings_from_extra_kwargs(OllamaSettings, extra_kwargs, provider=model_config.provider)
     host = get_ollama_host(

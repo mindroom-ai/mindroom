@@ -299,6 +299,8 @@ def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
     assert {
         "mindroom/__init__.py",
         "mindroom/custom_tools/ui_destinations_catalog_v1.json",
+        "mindroom/memory/_mem0_2_2_1_extraction.txt",
+        "mindroom/memory/_mem0_LICENSE.txt",
         "mindroom/_bundled_skills/agent-conversations/SKILL.md",
         f"{docs}/SKILL.md",
         f"{docs}/references/llms.txt",

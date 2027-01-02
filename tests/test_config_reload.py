@@ -19,6 +19,7 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 import yaml
@@ -27,7 +28,8 @@ from structlog.testing import capture_logs
 import mindroom.orchestration.plugin_watch as plugin_watch_module
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
-from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
+from mindroom.ai_policy import AIPolicyError, is_vector_extraction_allowed
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -35,6 +37,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
@@ -67,6 +70,7 @@ from mindroom.orchestration.runtime import log_startup_phase_finished, log_start
 from mindroom.orchestration.script_runtime import ScriptReloadBlockedError
 from mindroom.orchestrator import _MultiAgentOrchestrator, _watch_skills_task
 from mindroom.personal_agents import _append_personal_agent_roster_entry
+from mindroom.providers.pipeline import wrapped
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
@@ -75,8 +79,11 @@ from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests.bot_helpers import make_test_agent_bot
+from tests.memory_test_support import TestMemoryEmbedder, wire_openai_extraction
+from tests.providers.golden_support import Wire
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.common import TEST_PASSWORD
@@ -88,7 +95,7 @@ from tests.support.config_reload import (
 )
 from tests.support.plugins import cached_plugin_module, write_hook_plugin
 from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
-from tests.support.turn_inputs import request_envelope
+from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import install_send_response_mock
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
@@ -96,10 +103,11 @@ from tests.test_plugins import _write_import_task_plugin
 from tests.workflow_helpers import set_run, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.base import EmbeddingPurpose
     from mindroom.orchestration.entity_fleet import EntityFleet
     from mindroom.orchestration.rooms import RoomSetup
 
@@ -4227,7 +4235,7 @@ async def test_startup_embedder_health_uses_policy_reloaded_during_first_sync(tm
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
-async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
+async def test_reload_passes_incoming_vector_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
     """Both removal and restart stop their bots before publication, but see the incoming policy."""
     old = _owner_reload_config(["lobby"])
     new = _owner_reload_config(["lobby"], display_name="Generalist")
@@ -4242,7 +4250,7 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
         assert runtime.config is old
         effective = runtime.effective_policy_config()
         assert effective is new
-        assert not is_mem0_extraction_allowed(old, effective)
+        assert not is_vector_extraction_allowed(old, effective)
 
     runtime, bots, _ = await _reload_with_bots(
         old,
@@ -4255,6 +4263,102 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
     bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
     assert runtime.config is new
     assert runtime.effective_policy_config() is runtime.config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["queued", "lookup", "retry", "relaxation"])
+async def test_completed_vector_memory_obeys_both_policies_during_reload_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    """Drain the real handoff before publication, including lookup and retry already in flight."""
+    old = _runtime_bound_config(Config(), tmp_path)
+    old.agents = {name: AgentConfig(display_name=name) for name in ("general", "other")}
+    old.memory = MemoryConfig.model_validate(
+        {
+            "backend": "vector",
+            "embedder": {"tags": ["trusted"]},
+            "llm": {"provider": "openai", "tags": ["extraction"], "config": {"api_key": "test-key"}},
+        },
+    )
+    incoming = old.model_copy(deep=True)
+    if stage == "relaxation":
+        old.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    elif stage == "lookup":
+        incoming.agents["other"].allow_ai_tags = ["extraction"]
+    else:
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+
+    paths = runtime_paths_for(old)
+    runtime = ready_runtime(old, paths)
+    user = AgentMatrixUser(
+        agent_name="general",
+        display_name="General",
+        user_id="@general:localhost",
+        password=TEST_PASSWORD,
+    )
+    bot = make_test_agent_bot(user, orchestrator=runtime)
+    identity = build_requester_execution_identity(agent_name="general", runtime_paths=paths, requester_id="@a:test")
+    queue = bot._response_runner.locked.memory_persistence(
+        agent_name=["general", "other"] if stage == "lookup" else "general",
+        config=old,
+        plugins=config_plugins(old, paths),
+        turn_id="turn",
+        memory_exposures=None,
+        session_id="complete",
+        execution_identity=identity,
+        prompt="The launch is Friday.",
+        thread_history=(),
+        user_id=identity.requester_id,
+        hook_source=None,
+        origin=message_origin(),
+    )
+    assert queue is not None
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(_delay: float = 0) -> None:
+        waiting.set()
+        await resume.wait()
+
+    class Embedder(TestMemoryEmbedder):
+        async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
+            vectors = await super().aembed(texts, purpose=purpose)
+            if stage == "lookup":
+                await pause()
+            return vectors
+
+    embedder = Embedder()
+    wire = Wire(lambda _: httpx.Response(429 if stage == "retry" else 400))
+    wire_openai_extraction(monkeypatch, wire)
+    monkeypatch.setattr("mindroom.memory.config.create_configured_embedder", lambda *_args, **_kwargs: embedder)
+    monkeypatch.setattr(wrapped, "asyncio", SimpleNamespace(sleep=pause))
+
+    async def drain_then_fail(*_args: object, **_kwargs: object) -> None:
+        assert runtime.config is old
+        assert runtime.effective_policy_config() is incoming
+        if stage == "relaxation":
+            queue()
+        resume.set()
+        assert await wait_for_background_tasks(timeout=3, owner=bot._runtime_view)
+        msg = "reload failed during drain"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(runtime.fleet, "stop", drain_then_fail)
+    async with wire.client, asyncio.timeout(5):
+        if stage != "relaxation":
+            queue()
+        if stage in {"lookup", "retry"}:
+            await waiting.wait()
+        with pytest.raises(RuntimeError, match="reload failed during drain"):
+            await runtime._apply_config_update_plan(
+                old,
+                ConfigUpdatePlan(new_config=incoming, stop=frozenset({"general"})),
+            )
+
+    assert runtime.effective_policy_config() is runtime.config is old
+    assert len(embedder.calls) == int(stage in {"lookup", "retry"})
+    assert len(wire.requests) == int(stage == "retry")
 
 
 @pytest.mark.asyncio

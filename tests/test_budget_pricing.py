@@ -5,12 +5,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
-from openai.types import CompletionUsage
 from structlog.testing import capture_logs
 
 from mindroom.budgets.pricing import (
@@ -25,7 +23,6 @@ from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
-from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.registry import build_model_provider
 from mindroom.usage.evidence import attempt_evidence
 from mindroom.usage.settlement import price_run_usage
@@ -229,7 +226,7 @@ def test_a_price_conflict_is_logged_once_per_config() -> None:
 def test_openai_memory_extraction_is_priced_by_any_openai_entry_of_its_model(
     api: Literal["chat_completions", "responses"] | None,
 ) -> None:
-    """Mem0's OpenAI usage costs what an ``openai`` entry for the model costs, whichever API that entry uses."""
+    """Vector memory's OpenAI Chat usage costs what an ``openai`` entry for the model costs, whichever API that entry uses."""
     config = Config(
         models={
             "luna": ModelConfig(
@@ -241,23 +238,12 @@ def test_openai_memory_extraction_is_priced_by_any_openai_entry_of_its_model(
             ),
         },
     )
-    usage = CompletionUsage(prompt_tokens=1_000_000, completion_tokens=0, total_tokens=1_000_000)
-    create = MagicMock(return_value=SimpleNamespace(usage=usage))
-    llm = SimpleNamespace(
-        config=SimpleNamespace(model="gpt-6-luna"),
-        client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
-    )
-    install_mem0_usage_capture(llm, "openai")
-    with counted_mem0_usage() as calls:
-        llm.client.chat.completions.create()
-    extraction = mem0_usage(calls)
-    assert extraction is not None
-
+    extraction = RunMetrics(tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000))
     cost, unknown, _ = price_run_usage(
-        extraction.metrics,
+        extraction,
         (),
-        model_provider=extraction.provider,
-        model_id=extraction.model,
+        model_provider="OpenAI Chat",
+        model_id="gpt-6-luna",
         prices=model_prices(config),
     )
 
