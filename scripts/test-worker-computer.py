@@ -528,7 +528,6 @@ res.writeHead(200,{'Content-Type':'text/html'});res.end(HTML);
             config_lifecycle.ApiSnapshot(
                 1,
                 self.paths,
-                self.config.model_dump(),
                 runtime_config=self.config,
             ),
         )
