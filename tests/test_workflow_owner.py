@@ -9,18 +9,24 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, Mock
 
+import nio
 import pytest
 import pytest_asyncio
 
+from mindroom.bot import AgentBot
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import TeamConfig
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.event_journal.replies import ReplyStopped
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.message_target import MessageTarget
@@ -32,6 +38,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
+from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.execution import with_job_admission
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
@@ -48,12 +55,14 @@ from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowN
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.access_schema_support import OBSERVER_USER_ID, member_event, membership_index, with_responder_access
+from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
+from tests.reply_span_helpers import reply_span
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
+from tests.tool_job_helpers import job_actor, stopped_job_coordinator, toolkit_job_tools, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -392,6 +401,57 @@ async def test_pass_that_judged_a_run_before_a_job_took_it_starts_no_attempt_for
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["reply", "job"])
+async def test_workflow_waiting_to_continue_is_owned_by_its_job_not_the_reply(
+    stack: WorkflowStack,
+    stop: str,
+) -> None:
+    """A workflow started in a reply can outlive it, but cancelling the workflow job prevents another attempt."""
+    principal = stack.jobs.journal.principal("watcher@test")
+    async with reply_span(
+        principal,
+        source_event_id="$workflow-source",
+        room_id=stack.context.room_id,
+        entity_name="watcher",
+    ) as span:
+        handle = await _started(stack)
+    job_id = handle["job_id"]
+    accepted = stack.jobs.retained_job(job_id)
+    assert accepted is not None
+    assert accepted.reply_id is None
+
+    await stack.restart()
+    assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+    assert await stack.recover() == []
+    if stop == "job":
+        await stack.call("job", action="cancel", job_id=job_id)
+        job = await _ended_job(stack, job_id)
+        assert await stack.maintain() == []
+        assert (job.status, _run(stack).state, _run(stack).attempt, stack.scripts.launched) == (
+            "cancelled",
+            WorkflowRunState.CANCELLED,
+            1,
+            [],
+        )
+    else:
+        principal = stack.jobs.journal.principal("watcher@test")
+        recorded = await principal.replies.stop(span.reply_id, receipt_order=1, now_ns=time.time_ns())
+        assert recorded is not None
+        assert ReplyStopped(span.reply_id) in recorded.post_commit
+        await cancel_stopped_reply_jobs(stack.context.runtime_paths, span.reply_id)
+        assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+        await stack.next_primary()
+        await stack.finish_attempt(result="the report")
+        job = await _ended_job(stack, job_id)
+        assert (job.status, await stack.collect(job), _run(stack).attempt, len(stack.scripts.launched)) == (
+            "completed",
+            "the report",
+            2,
+            1,
+        )
+
+
+@pytest.mark.asyncio
 async def test_stop_that_a_restart_found_saved_delivers_the_report_of_a_run_that_had_completed(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -429,6 +489,113 @@ async def test_stop_that_a_restart_found_saved_delivers_the_report_of_a_run_that
     [job] = stack.jobs.retained_jobs()
     assert (job.status, await stack.collect(job)) == ("completed", "the report")
     assert (_run(stack).state, _run(stack).result) == (WorkflowRunState.COMPLETED, "the report")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled", [True, False], ids=["completed", "exited"])
+async def test_restart_roster_miss_preserves_saved_workflow_report(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    settled: bool,
+) -> None:
+    """A run that reported and exited keeps its outcome even if the job never got to publish it."""
+
+    async def park_job(_run_id: str, launch: Callable[[], Awaitable[WorkflowRun]], _owner: str) -> None:
+        await launch()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(stack.engine, "wait", park_job)
+    job_id = (await _started(stack))["job_id"]
+    if settled:
+        await stack.finish_attempt(result="the report")
+    else:
+        await nodes.finish(stack.engine, stack.attempt, result="the report", error=None)
+        await stack.scripts.end(stack.attempt.run_id, ScriptRunState.EXITED)
+    assert _run(stack).state is (WorkflowRunState.COMPLETED if settled else WorkflowRunState.RUNNING)
+    await stack.kill()
+    assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+
+    async def reconcile_roster_miss() -> None:
+        config, room_id = stack.context.config, stack.context.room_id
+        config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+        coordinator.workflow_engine = lambda: stack.engine
+        bot = coordinator.bot_provider("watcher")
+        assert bot is not None
+        assert bot.client is not None
+        cached = nio.MatrixRoom(room_id, "@watcher:test")
+        bot.client.rooms = {room_id: cached}
+        bot.observed_sliding_join.return_value = False
+        bot.current_joined_room_ids = AsyncMock(return_value=frozenset())
+
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        await asyncio.gather(*coordinator._room_roster_probes.values())
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        assert bot.client.rooms[room_id] is cached
+
+    await reconcile_roster_miss()
+    if settled:
+        job = await _ended_job(stack, job_id)
+        assert (job.status, await stack.collect(job)) == ("completed", "the report")
+    else:
+        # A roster miss before maintenance sees the exited attempt must leave no terminal outcome or cancel intent.
+        saved = await stack.jobs._store.load_by_id(job_id)
+        assert saved is not None
+        assert json.loads(saved.job_json)["status"] == "running"
+        assert [waiting.job_id for waiting in stack.jobs.awaiting_continuation()] == [job_id]
+
+    await stack.kill()
+    assert await stack.maintain() == []
+    await reconcile_roster_miss()
+    [job] = stack.jobs.retained_jobs()
+    assert (job.job_id, job.status, await stack.collect(job)) == (job_id, "completed", "the report")
+    assert (_run(stack).state, _run(stack).attempt, stack.scripts.launched) == (WorkflowRunState.COMPLETED, 1, [])
+
+
+@pytest.mark.asyncio
+async def test_recorded_recipient_leave_cancels_a_recovering_workflow_even_after_rejoin(stack: WorkflowStack) -> None:
+    """Durable membership transitions still stop abandoned work, including a job waiting to continue."""
+    job_id = (await _started(stack))["job_id"]
+    room_id = stack.context.room_id
+    principal = stack.jobs.journal.principal("watcher@test")
+    await admit_room_membership(principal, room_id, "join")
+    await stack.kill()
+    assert [job.job_id for job in stack.jobs.awaiting_continuation()] == [job_id]
+    assert await stack.recover() == []
+    assert (_run(stack).state, _run(stack).attempt) == (WorkflowRunState.STARTING, 1)
+
+    bot = cast(
+        "AgentBot",
+        SimpleNamespace(
+            agent_name="watcher",
+            config=stack.context.config,
+            first_sync_complete=False,
+            runtime_paths=stack.context.runtime_paths,
+            journal_principal=lambda: stack.jobs.journal.principal("watcher@test"),
+            steward_duties=Mock(),
+            _call_manager=None,
+            _kept_rooms=set(),
+            _sliding_room_demand={},
+            _reply_runtime=SimpleNamespace(departed=AsyncMock()),
+            _room_lifecycle=SimpleNamespace(forget_invited_room=AsyncMock(), on_contact_room_left=AsyncMock()),
+        ),
+    )
+    for membership, previous in (("leave", "join"), ("join", "leave")):
+        admission = await room_membership_admission(bot.journal_principal(), room_id, membership)
+        assert admission is not None
+        [record] = admission.records
+        assert record.previous_membership == previous
+        facts = await bot.journal_principal().admit_ingestion_batch(admission)
+        await AgentBot._apply_ingestion_membership(bot, record, receipt_new=facts.record_facts[0].receipt_new)
+        job = await _ended_job(stack, job_id)
+        assert job.status == "cancelled"
+        assert await stack.maintain() == []
+        assert (_run(stack).state, _run(stack).attempt, stack.scripts.launched) == (WorkflowRunState.CANCELLED, 1, [])
+
+    await stack.continue_jobs()
+    assert await stack.maintain() == []
+    [job] = stack.jobs.retained_jobs()
+    assert (job.job_id, job.status, _run(stack).attempt, stack.scripts.launched) == (job_id, "cancelled", 1, [])
 
 
 @pytest.mark.asyncio

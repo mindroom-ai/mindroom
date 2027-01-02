@@ -61,9 +61,17 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   Jobs a subagent starts never outlive its turn and do not restart on their own.
   The worker's pass launches the continuation, not recovery, which runs before the first sync; the launch is the one `continue_subagent` uses, so the caller's delegation and the requester's access are checked again.
   A stopped job has no task for a while, so every fact that decides whether it goes on is read from a durable record by the start that would continue it, not kept beside the job.
-  The pass launches only once the job's bot has completed its first sync, because by then the bot's client holds the rooms it is in and room-backed reply grants can resolve; a bot that is only late keeps the job waiting, and one whose start failed for good ends it interrupted, so no job waits for a bot that will not come.
-  A synced bot that is not in the job's room left it, so the job ends interrupted: the leave may have been seen by a process that had jobs off, which cancelled nothing.
-  Access that stays unresolved under a synced bot, as a grant room the control client left does, ends the job interrupted after 10 minutes, a fixed bound and not an option; access proven gone is cancelled as revocation, and a bot that has not synced, as while Matrix is unreachable, keeps the job waiting without a bound.
+  The pass waits for the job's recipient bot to complete its first sync and for the room to be ready on that bot's current Matrix session.
+  Classic sync supplies joined rooms on the first sync; Sliding Sync may omit them, so the first sync or a cached room alone does not make the job ready.
+  The worker checks Sliding Sync membership and retention in the background so slow Matrix reads do not delay unrelated work.
+  The worker requests room state when the recipient is joined and the room is retained but has not supplied its initial state.
+  If the restart probe finds the recipient is not joined, it holds a stopped workflow job so maintenance can settle its old attempt without replaying it from cached membership.
+  If that run has ended, the job saves its report without restarting the run; otherwise the job stays on hold until the recipient is joined and passes the usual room readiness and access checks, or an explicit Stop ends it.
+  Other stopped jobs end interrupted if the probe finds the recipient is not joined.
+  A recorded join-to-leave transition still cancels the recipient's live jobs in that room, including jobs waiting to continue; rejoining does not revive them.
+  A bot that failed to start for good ends the job interrupted; an unresolved room or a late bot keeps it waiting.
+  The runtime rechecks the bot, room, and requester's access before launching the saved continuation.
+  Once the recipient's room is ready, unresolved access ends the job interrupted after 10 minutes in that process; confirmed revocation cancels it.
   The child is sent `SUBAGENT_RESTART_CONTINUATION_PROMPT` with tool guidance, what the cut-short turn was sent, and an account of its cut-short run's calls, the one a replayed reply's prompt gets of its stopped attempt, after its history; what the turn was sent and the account are each bounded.
   Both are in the prompt because the child's history limits apply to a recovered run as to any turn and may leave the task and the calls out; the stored history is unchanged and the prompt adds one user message, so a provider's prompt cache still matches whatever history the request replays.
   A turn that called no tool left nothing in history to continue from, so it is sent again what it was sent: a subagent's turn its task, and a continuation its prompt, so a second restart before the continuation's first call loses none of the account.
@@ -73,7 +81,7 @@ What the feature does and how to configure it is on [Agent Orchestration](../too
   A job that was waiting for a person, on an approval card or another human decision, ends instead, because the restart denies its card and continuing would ask again about a call the person saw denied or go on without it; so does a job continued after two restarts already, in case continuing it is what stops the process.
   A wait for a person that cancellation unwinds therefore leaves the job saved as waiting, so an orderly shutdown, an event-loop teardown, and a crash all read the same status.
   A Stop of the reply that started a working subagent lets it work on, as before, and no restart continues it: the reply's record holds the Stop, the job saves which reply started it and the Stop that reply had recorded by then, and recovery reads the reply's record for each subagent job the restart stopped, so a Stop the process did not live to apply to the job counts, and a Stop from before a regeneration that started the job does not.
-  An orderly shutdown ends a job whose reply it saw stopped instead of keeping it, and a job that a Stop marks while it waits to continue ends when the pass comes to it.
+  An orderly shutdown ends a job whose reply it saw stopped instead of keeping it, and Stop settles a job still waiting to continue without waiting for the next worker pass.
   Such a job's result says that its user stopped it and that it is not to be continued unless the user asks, because the interruption's own reason invites a follow-up and the parent that read it continued the child itself; the runtime puts that result where it publishes a job's end, for every interruption of a subagent job whose reply was stopped, so a child that waited for an approval when the restart came ends with it too.
   A continued job is a job of its reply again, held to the rule a live job is held to and no stricter one: a Stop that lands while a continuation launches has the effect a Stop has on a working job, which is refused its next approval, and which the next restart does not continue.
   Nothing orders a Stop against the launch more finely than that, because each such check left another order of the Stop's record, its effects, and the launch's save to close.
@@ -150,7 +158,7 @@ A subagent job waits to continue while its bot has not completed its first sync,
 The 10 minutes a job waits for unresolved access count from the first pass of the current process that found it so, so each restart starts them again.
 Tool hooks see a continuation as a `continue_subagent` call whose message is the cut-short turn's task.
 What a cut-short turn was sent is cut at 8,000 characters in the continuation prompt, which for a continuation cut short after its own calls is the prompt it was sent, the earlier run's account included.
-A requester's access that turns unresolved while a continuation is being saved leaves the job waiting with that continuation counted, so restarts may end the job one continuation sooner; it never runs without access.
+If the requester's access becomes unresolved while a continuation is being saved, the job does not launch, and a successful rollback leaves it waiting without counting that continuation.
 A bot that left the job's room and rejoined it while MindRoom was down counts as joined.
 A saved job stays readable only while its tool's registered factory keeps the module and name the job was built from, so moving or renaming a factory makes that tool's saved jobs unavailable after the upgrade.
 Only functions of toolkits MindRoom assembles become jobs; the knowledge search, skill access, and team delegation functions MindRoom adds beside those toolkits execute inline.

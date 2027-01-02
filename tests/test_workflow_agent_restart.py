@@ -12,16 +12,21 @@ from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
+import nio
 import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.usage import Decoded
+from mindroom.orchestration import tool_job_runtime as job_coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
@@ -37,7 +42,7 @@ from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import JobApprovalCards, wait_for_status
+from tests.tool_job_helpers import JobApprovalCards, stopped_job_coordinator, wait_for_status
 from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -111,15 +116,31 @@ async def _working(stack: WorkflowStack, *, after_append: bool, key: str = "@0")
     await stack.until(lambda: len(model.requests) == len(turns))
 
 
-async def _restarted(stack: WorkflowStack, *turns: object, continued: bool = True) -> None:
+async def _restarted(stack: WorkflowStack, *turns: object, continued: bool = True, sliding: bool = False) -> None:
     """Restart the primary, script the agent's next turns, and run the starting primary's passes.
 
     With *continued* the coordinator continues the agents' jobs; without, its bot is no longer in the room, so each
-    job ends as the restart left it.
+    job ends as the restart left it. *sliding* exercises a retained room observed by the recipient at each restart.
     """
     await stack.restart()
     stack.child_script(*turns)
-    await stack.continue_agents(joined=continued)
+    if sliding:
+        config, room_id = stack.context.config, stack.context.room_id
+        config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+        bot = coordinator.bot_provider("watcher")
+        assert bot is not None
+        assert bot.client is not None
+        bot.client.rooms = {room_id: nio.MatrixRoom(room_id, "@watcher:test")}
+        bot.observed_sliding_join.return_value = True
+        bot.is_room_retained = AsyncMock(return_value=True)
+        bot.has_initial_room_state = AsyncMock(return_value=True)
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        await asyncio.gather(*coordinator._room_retention_probes.values())
+        await coordinator._continue_stopped_jobs(stack.jobs)
+        bot.is_room_retained.assert_awaited_once_with(room_id)
+    else:
+        await stack.continue_agents(joined=continued)
     assert await stack.recover() == [stack.run_id]
 
 
@@ -277,7 +298,11 @@ async def test_crash_after_accepting_peer_mail_keeps_the_answer_and_acknowledges
 
 
 @pytest.mark.asyncio
-async def test_continuation_after_a_tool_call_is_sent_the_whole_prompt_however_long(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("sliding", [False, True], ids=["classic", "sliding"])
+async def test_continuation_after_a_tool_call_is_sent_the_whole_prompt_however_long(
+    stack: WorkflowStack,
+    sliding: bool,
+) -> None:
     """What the call asks for may stand at the end of a long prompt: the continued agent is sent all of it."""
     prompt = "Append a line. " + "x" * 9_000 + " Then answer with the word tide."
     model = stack.child_script(
@@ -286,18 +311,25 @@ async def test_continuation_after_a_tool_call_is_sent_the_whole_prompt_however_l
     )
     await stack.submit("@0", "agent", {"prompt": prompt})
     await stack.until(lambda: len(model.requests) == 2)
+    job_id = stack.node_job("@0").job_id
 
-    await _restarted(stack, calls(tool_call("append", "c2", line="b")), [Await(asyncio.Event().wait), *answer("never")])
+    await _restarted(
+        stack,
+        calls(tool_call("append", "c2", line="b")),
+        [Await(asyncio.Event().wait), *answer("never")],
+        sliding=sliding,
+    )
     await stack.until(lambda: len(stack.models["watcher"].requests) == 2)
 
     assert f"<interrupted_task>\n{prompt}\n</interrupted_task>" in _sent(stack, 0)
     # The run keeps the prompt: the job, whose every snapshot repeats its adapter, keeps only what was put around it.
     assert "x" * 100 not in json.dumps(stack.node_job("@0").adapter)
 
-    await _restarted(stack, answer("tide"))
+    await _restarted(stack, answer("tide"), sliding=sliding)
 
     # A second restart puts the same prompt, whole, into what the agent is sent then.
     assert await stack.result("@0", "agent", {"prompt": prompt}) == "tide"
+    assert stack.node_job("@0").job_id == job_id
     assert (prompt in _sent(stack), stack.counting_tool.lines) == (True, ["a", "b"])
 
 
@@ -1080,6 +1112,83 @@ async def test_agent_of_a_run_that_was_cancelled_while_jobs_were_off_is_not_cont
 
     await wait_for_status(stack.jobs, job_id, "interrupted")
     assert (model.requests, stack.store.get_run(stack.run_id).state) == ([], WorkflowRunState.CANCELLED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["cancel", "rejoin"])
+async def test_restart_roster_miss_cannot_replay_workflow_from_cache(  # noqa: PLR0915 - one workflow restart.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A restart roster miss holds the owner until explicit Stop or a genuinely ready room."""
+    monkeypatch.setattr(manager_module, "background_script_supervision_supported", lambda: True)
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        stack.continues = job_coordinator_module._continues
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        try:
+            source = "def main(args):\n    return None\n"
+            handle = json.loads(await stack.call("workflow_write", action="start", source=source))
+            stack.run_id = handle["run_id"]
+            await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+            await _working(stack, after_append=False)
+            child_id, owner_id = stack.node_job("@0").job_id, handle["job_id"]
+            attempt = stack.store.get_run(stack.run_id).attempt
+            await stack.restart(kill=True)
+            model = stack.child_script(answer("must not be asked"))
+
+            config, room_id = stack.context.config, stack.context.room_id
+            config.matrix_sync = MatrixSyncConfig(mode="sliding")
+            coordinator = stopped_job_coordinator(stack.jobs, config, stack.context.runtime_paths, stack.context)
+            coordinator.workflow_engine = lambda: stack.engine
+            recipient = coordinator.bot_provider("watcher")
+            assert recipient is not None
+            assert recipient.client is not None
+            cached_room = nio.MatrixRoom(room_id, "@watcher:test")
+            recipient.client.rooms = {room_id: cached_room}
+            recipient.observed_sliding_join.return_value = False
+            roster = AsyncMock(return_value=None)
+            recipient.current_joined_room_ids = roster
+            stack.engine.owner_access = lambda _run: stack.context if bot_in_room(recipient, room_id) else "revoked"
+
+            for joined, waiting in ((None, {owner_id, child_id}), (frozenset(), {owner_id})):
+                roster.return_value = joined
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await asyncio.gather(*coordinator._room_roster_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                assert await stack.recover() == []
+                assert {job.job_id for job in stack.jobs.awaiting_continuation()} == waiting
+                # Maintenance still judges the cached room usable, and the old attempt is ready for a replay.
+                assert recipient.client.rooms[room_id] is cached_room
+                assert bot_in_room(recipient, room_id) is True
+                run = stack.store.get_run(stack.run_id)
+                assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.STARTING, attempt, [])
+                assert model.requests == []
+
+            if action == "cancel":
+                await stack.call("job", action="cancel", job_id=owner_id)
+                await wait_for_status(stack.jobs, owner_id, "cancelled")
+                assert await stack.maintain() == []
+                run = stack.store.get_run(stack.run_id)
+                assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.CANCELLED, attempt, [])
+            else:
+                recipient.client.rooms = {room_id: nio.MatrixRoom(room_id, "@watcher:test")}
+                recipient.observed_sliding_join.return_value = True
+                recipient.is_room_retained = AsyncMock(return_value=True)
+                recipient.has_initial_room_state = AsyncMock(return_value=True)
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await asyncio.gather(*coordinator._room_retention_probes.values())
+                await coordinator._continue_stopped_jobs(stack.jobs)
+                await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == attempt + 1)
+                await stack.finish_attempt(result="rejoined")
+                await wait_for_status(stack.jobs, owner_id, "completed")
+                owner = stack.jobs.retained_job(owner_id)
+                assert owner is not None
+                assert (await stack.collect(owner), len(stack.scripts.launched)) == ("rejoined", 1)
+            assert model.requests == []
+        finally:
+            await stack.close()
 
 
 @pytest.mark.asyncio

@@ -1441,33 +1441,48 @@ class ToolJobRuntime:
             and self._grant(entry.job) == "allowed"
         )
 
-    async def continue_stopped(self, job_id: str, spec: JobSpec | BackgroundOutcome | None) -> None:
+    async def continue_stopped(
+        self,
+        job_id: str,
+        spec: JobSpec | BackgroundOutcome | None,
+        *,
+        still_ready: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         """Run a job a restart stopped on as ``spec``, settle a decided outcome, or end it interrupted when None.
 
         A job that was continued, cancelled, or settled since it was listed is left alone. A Stop of its reply that
         marked it while it waited ends it, and it stays as it is while its requester's access is no longer allowed:
-        revocation cancels it, or a later pass continues it.
+        revocation cancels it, or a later pass continues it. ``still_ready`` rechecks the admitted transport
+        without waiting for a future sync or making a network request.
         """
         async with self._lock:
             self._ensure_open(accepting=True)
             entry = self._entries.get(job_id)
             if entry is None or entry.interruption is None or not self._awaits_continuation(entry):
                 return
+            if still_ready is not None and not await still_ready():
+                return
             if isinstance(spec, BackgroundOutcome):
                 await self._publish_outcome(entry, spec)
             elif spec is None or entry.control.reply_stopped:
                 await self._publish_outcome(entry, entry.interruption)
             elif self._grant(entry.job) == "allowed":
-                await run_coroutine_until_complete(self._relaunch(entry, spec))
+                await run_coroutine_until_complete(self._relaunch(entry, spec, still_ready))
 
-    async def _relaunch(self, entry: _Entry, spec: JobSpec) -> None:
+    async def _relaunch(
+        self,
+        entry: _Entry,
+        spec: JobSpec,
+        still_ready: Callable[[], Awaitable[bool]] | None,
+    ) -> None:
         """Save a stopped job with the adapter it continues on, then launch it; callers finish this first.
 
-        The save comes first, so a later restart finds what the job ran. The requester's access is checked again
-        after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
-        effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
+        The save comes first, so a later restart finds what the job ran. The transport and access are checked again
+        after it, with no await between the final checks and task creation. A Stop of the job's reply that lands
+        while a continuation launches has the effect it has on a working job (`cancel_stopped_reply`).
         """
-        job = _updated(entry.job, adapter=spec.adapter)
+        previous = entry.job
+        job = _updated(previous, adapter=spec.adapter)
         source = spec.adapter.get(SOURCE_TURN_KEY, entry.job.adapter.get(SOURCE_TURN_KEY))
         # A job that goes on with the turn that waited for approvals still waits; any other works.
         await self._publish(
@@ -1475,9 +1490,13 @@ class ToolJobRuntime:
             job if waited_for_approval(job) else replace(job, status="running"),
             adapter=_canonical_job_adapter(job, source, job_turn_restrictions(entry.job)),
         )
+        ready = (still_ready is None or await still_ready()) and self._grant(entry.job) == "allowed"
+        if not ready:
+            # A later pass must prepare its own continuation, without spending a restart attempt on this one.
+            await self._publish(entry, _updated(previous))
         if self._shutting_down:
             entry.control.cancel(shutdown=True)
-        elif self._grant(entry.job) == "allowed":
+        elif ready:
             entry.cancel = spec.cancel
             entry.task_cancelled = False
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
@@ -2443,9 +2462,9 @@ class ToolJobRuntime:
     async def cancel_stopped_reply(self, reply_id: str) -> None:
         """Refuse a stopped reply's jobs every later approval, and cancel those waiting on cards, which denies them.
 
-        A job whose approved call already runs keeps running; any other is cancelled when it next asks or is answered.
-        A job a restart continued is such a job again. One that still waits to be continued ends when its turn to
-        continue comes (`continue_stopped`), and no later restart continues a stopped reply's job (`_keeps`).
+        A working job, including one already continued by a restart, keeps running until its next approval. A job
+        still waiting to continue ends without waiting for room or access readiness, and no later restart continues
+        it (`_keeps`).
         """
         stopped = [entry for entry in self._entries.values() if entry.job.reply_id == reply_id]
         # Marked before the lock, so a decision already waiting for the lock is refused too.
@@ -2453,8 +2472,12 @@ class ToolJobRuntime:
             entry.control.reply_stopped = True
         async with self._lock:
             for entry in stopped:
-                if entry.job.status == "awaiting_approval" and not self._shutting_down:
+                if self._shutting_down:
+                    break
+                if entry.job.status == "awaiting_approval":
                     await self._request_cancel(entry)
+                elif entry.interruption is not None and self._awaits_continuation(entry):
+                    await self._publish_outcome(entry, entry.interruption)
 
     async def _request_cancel(
         self,

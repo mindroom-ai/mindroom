@@ -84,7 +84,7 @@ from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
 from mindroom.workflow_runs.store import workflow_store_read_errors
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     import nio
 
@@ -105,11 +105,19 @@ if TYPE_CHECKING:
 
 __all__ = ["ToolJobRuntimeCoordinator"]
 
+type _RoomSource = tuple[AgentBot, nio.AsyncClient]
+type _TransportReady = Callable[[], Awaitable[bool]]
+
+
+class _WorkflowDeparture:
+    """The workflow's recipient has left; only an outcome its run already reached may be published."""
+
+
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
 _RETRY_SECONDS = 5.0
 _SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
-# How long a stopped subagent job waits for its requester's access to resolve once its bot has synced.
+# How long a stopped subagent job waits for its requester's access once its bot and room are ready.
 _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
@@ -270,6 +278,14 @@ class ToolJobRuntimeCoordinator:
     stable_config_snapshots: bool = False
     # When each stopped job's requester's access was first found unresolved under a synced bot, by the loop's clock.
     _unresolved_since: dict[str, float] = field(default_factory=dict, init=False)
+    _room_roster_probes: dict[_RoomSource, asyncio.Task[frozenset[str] | None]] = field(
+        default_factory=dict,
+        init=False,
+    )
+    _room_retention_probes: dict[tuple[_RoomSource, str, int], asyncio.Task[bool | None]] = field(
+        default_factory=dict,
+        init=False,
+    )
     _instance: ToolJobInstance | None = field(default=None, init=False)
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
@@ -602,6 +618,12 @@ class ToolJobRuntimeCoordinator:
         if task is not None:
             self._cancel_task(task)
             await asyncio.gather(task, return_exceptions=True)
+        probes = (*self._room_roster_probes.values(), *self._room_retention_probes.values())
+        self._room_roster_probes.clear()
+        self._room_retention_probes.clear()
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
         if (runtime := self._runtime) is not None:
             await runtime.quiesce()
             if self._shutdown_publication_finished:
@@ -700,21 +722,39 @@ class ToolJobRuntimeCoordinator:
         jobs = runtime.awaiting_continuation()
         waiting = {job.job_id for job in jobs}
         self._unresolved_since = {job_id: at for job_id, at in self._unresolved_since.items() if job_id in waiting}
-        # A run's agents before the run: its replay then finds each of them continued or ended.
-        for job in sorted(jobs, key=lambda job: job.kind == "workflow"):
-            try:
-                await self._continue_stopped_job(runtime, job)
-            except Exception:
-                logger.exception("Subagent job a restart stopped was not settled; retrying", job_id=job.job_id)
+        # A completed probe is shared for this pass, not kept as durable membership or retention evidence.
+        rosters = [key for key, probe in self._room_roster_probes.items() if probe.done()]
+        retentions = [key for key, probe in self._room_retention_probes.items() if probe.done()]
+        try:
+            # A run's agents before the run: its replay then finds each of them continued or ended.
+            for job in sorted(jobs, key=lambda job: job.kind == "workflow"):
+                try:
+                    await self._continue_stopped_job(runtime, job)
+                except Exception:
+                    logger.exception("Subagent job a restart stopped was not settled; retrying", job_id=job.job_id)
+        finally:
+            for source in rosters:
+                del self._room_roster_probes[source]
+            for key in retentions:
+                del self._room_retention_probes[key]
 
     async def _continue_stopped_job(self, runtime: ToolJobRuntime, job: BackgroundJob) -> None:
         """Continue one stopped job, end it, or leave it for a later pass while its bot or its access is not ready."""
-        bot = self._ready_bot(job)
-        if bot is None:
+        ready = await self._ready_bot(job)
+        if ready is None:
+            return
+        bot, still_ready = ready
+        if isinstance(bot, _WorkflowDeparture):
+            # Keeping the job held lets maintenance settle the old attempt, but not start another one from cache.
+            if (
+                self.workflow_engine is not None
+                and (outcome := await stopped_workflow_job(self.workflow_engine(), job, live=False)) is not None
+            ):
+                await runtime.continue_stopped(job.job_id, outcome, still_ready=still_ready)
             return
         if isinstance(bot, str):
             logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=bot)
-            await runtime.continue_stopped(job.job_id, None)
+            await runtime.continue_stopped(job.job_id, None, still_ready=still_ready)
             return
         context = self._conversation_context(bot, job)
         if context is None:
@@ -736,32 +776,126 @@ class ToolJobRuntimeCoordinator:
             if isinstance(spec, str):
                 logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
                 spec = None
-            await runtime.continue_stopped(job.job_id, spec)
+            await runtime.continue_stopped(job.job_id, spec, still_ready=still_ready)
 
-    def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
-        """Return the bot a stopped job continues under, why the job ends instead, or None while the job waits.
+    def _room_source(self, name: str) -> _RoomSource | None:
+        if (
+            (bot := self.bot_provider(name)) is None
+            or not bot.running
+            or not bot.accepting_work
+            or not bot.first_sync_complete
+            or bot.matrix_session_poisoned is True
+            or (client := bot.client) is None
+        ):
+            return None
+        return bot, client
 
-        A bot is ready once it has completed its first sync: by then its client holds the rooms it is in, and
-        room-backed reply grants can resolve, which the first pass runs too early for. A bot that is only late keeps
-        its job waiting; one whose start failed for good, or that is no longer in the job's room, ends it. Access
-        that stays unresolved under a synced bot, as a grant room its control client left does, ends the job after a
-        bounded wait; access proven gone is revocation's to cancel.
-        """
+    async def _ready_bot(  # noqa: C901, PLR0911 - keep transport guards with the decisions they validate.
+        self,
+        job: BackgroundJob,
+    ) -> tuple[AgentBot | str | _WorkflowDeparture, _TransportReady | None] | None:
+        """Resolve transport readiness, keeping any room decision guarded until it is acted on."""
         recipient = job.owner.recipient
         if self.entity_unavailable(recipient):
-            return f"the bot of {recipient!r} could not start"
-        bot = self.bot_provider(recipient)
-        if bot is None or not bot.running or not bot.first_sync_complete or bot.client is None:
+            return f"the bot of {recipient!r} could not start", None
+        config = self.config_provider()
+        if (source := self._room_source(recipient)) is None:
             return None
-        if job.owner.room_id not in bot.client.rooms:
-            return f"the bot of {recipient!r} is no longer in the job's room"
+        bot, client = source
+        room_id = job.owner.room_id
+        sliding = config.matrix_sync.mode == "sliding" and room_id is not None
+        room = client.rooms.get(room_id) if room_id is not None else None
+
+        def current() -> bool:
+            return (
+                self._room_source(recipient) == source
+                and (not (sliding or self.stable_config_snapshots) or self.config_provider() is config)
+                and (room_id is None or client.rooms.get(room_id) is room)
+            )
+
+        def joined_here() -> bool | None:
+            if sliding and room_id is not None:
+                return self._sliding_joined(source, room_id)
+            return room_id in client.rooms
+
+        async def still_ready() -> bool:
+            if not current() or room_id is None or room_id not in client.rooms:
+                return False
+            return not sliding or (
+                await bot.has_initial_room_state(room_id) and current() and room_id not in client.invited_rooms
+            )
+
+        joined = joined_here()
+        if joined is False:
+
+            async def still_departed() -> bool:
+                return current() and joined_here() is False
+
+            reason = f"the bot of {recipient!r} is no longer in the job's room"
+            return (_WorkflowDeparture() if job.kind == "workflow" else reason), still_departed
+        if joined is None or (
+            sliding and not (self._room_retained(source, room_id, config, current) and await still_ready())
+        ):
+            return None
         grant = self._grant(job)
+
+        async def access_still(expected: JobGrant) -> bool:
+            return await still_ready() and self._grant(job) == expected
+
         if grant == "allowed":
-            return bot
+            return bot, partial(access_still, "allowed")
         now = asyncio.get_running_loop().time()
         if grant == "pending" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
-            return "its requester's access stayed unresolved after the bot's first sync"
+            reason = "its requester's access stayed unresolved after the bot's first sync"
+            return reason, partial(access_still, "pending")
         return None
+
+    @staticmethod
+    def _observed_join(source: _RoomSource, room_id: str) -> bool:
+        bot, client = source
+        return room_id not in client.invited_rooms and room_id in client.rooms and bot.observed_sliding_join(room_id)
+
+    def _sliding_joined(self, source: _RoomSource, room_id: str) -> bool | None:
+        """Use a fresh join observation or one bounded authoritative roster per session, never cached rooms alone."""
+        bot, client = source
+        if self._observed_join(source, room_id):
+            return True
+        if (probe := self._room_roster_probes.get(source)) is None:
+            self._room_roster_probes[source] = asyncio.create_task(
+                self._probe_room_evidence(bot.current_joined_room_ids),
+            )
+        elif probe.done() and (joined := probe.result()) is not None:
+            return (None if room_id in client.invited_rooms else True) if room_id in joined else False
+        return None
+
+    def _room_retained(self, source: _RoomSource, room_id: str, config: Config, current: Callable[[], bool]) -> bool:
+        """Resolve slow retention and subscription off the shared pass, once per room and session."""
+
+        async def retained() -> bool:
+            bot, _ = source
+            if not await bot.is_room_retained(room_id) or not current():
+                return False
+            needs_state = not bot.observed_sliding_join(room_id) or not await bot.has_initial_room_state(room_id)
+            if needs_state and current():
+                await bot.ensure_sliding_room_subscription(room_id)
+            return current()
+
+        key = (source, room_id, id(config))
+        if (probe := self._room_retention_probes.get(key)) is None:
+            self._room_retention_probes[key] = asyncio.create_task(self._probe_room_evidence(retained))
+        return probe is not None and probe.done() and probe.result() is True
+
+    @staticmethod
+    async def _probe_room_evidence[T](probe: Callable[[], Awaitable[T]]) -> T | None:
+        """Bound Matrix retries without holding up reconciliation or Stop."""
+        try:
+            async with asyncio.timeout(_RETRY_SECONDS):
+                return await probe()
+        except TimeoutError:
+            return None
+        except Exception:
+            logger.warning("Could not check room evidence for tool jobs", exc_info=True)
+            return None
 
     def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | None:
         """Rebuild a job's turn once its bot can provide a context."""

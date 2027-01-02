@@ -1880,6 +1880,10 @@ class AgentBot:
         """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
         return await self._room_lifecycle.is_room_retained(room_id)
 
+    def observed_sliding_join(self, room_id: str) -> bool:
+        """Return whether this ingestion session observed its own join, rather than restoring it from cache."""
+        return self._sliding_room_demand.get(room_id) == "observed"
+
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
         session = self._ingestion_session
@@ -1887,7 +1891,7 @@ class AgentBot:
             session is not None
             and not self.matrix_session_poisoned
             # A surviving runner can borrow this session before cleanup supplies any inventory.
-            and (self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed")
+            and (self.config.matrix_sync.mode != "sliding" or self.observed_sliding_join(room_id))
             and await probe_initial_room_state(session, room_id) is True
         )
 
