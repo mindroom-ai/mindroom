@@ -452,9 +452,6 @@ class LocalDesktopProvider:
         self._capture_screen = (
             _capture_macos_primary_screen if sys.platform == "darwin" else self._require_local_input().capture
         )
-        self._capture_app_window: Callable[..., PillowImage] | None = (
-            _capture_macos_window if sys.platform == "darwin" else None
-        )
         self._display_geometry = macos_displays if sys.platform == "darwin" else self._primary_display_geometry
         self._hud = _HudWindows()
         self._max_screenshot_width = max_screenshot_width
@@ -891,29 +888,19 @@ class LocalDesktopProvider:
         before_capture: Callable[[], None],
     ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         assert target.process_id is not None
-        if self._capture_app_window is None:
+        if sys.platform != "darwin":
             msg = "Window-bound capture is unavailable for this accessibility backend."
             raise DesktopProviderError(msg)
-        if self._capture_app_window is _capture_macos_window:
-            return _capture_macos_window_fast(
-                target.process_id,
-                region,
-                target.window_id,
-                attached_sheets=target.attached_sheets,
-                allow_xpc_panel=target.allow_xpc_panel,
-                max_width=min(1280, self._max_screenshot_width) if _live_window.get() else self._max_screenshot_width,
-                jpeg_quality=65 if _live_window.get() else self._jpeg_quality,
-                before_capture=before_capture,
-            )
-        before_capture()
-        image = self._capture_app_window(
+        return _capture_macos_window_fast(
             target.process_id,
             region,
             target.window_id,
             attached_sheets=target.attached_sheets,
             allow_xpc_panel=target.allow_xpc_panel,
+            max_width=min(1280, self._max_screenshot_width) if _live_window.get() else self._max_screenshot_width,
+            jpeg_quality=65 if _live_window.get() else self._jpeg_quality,
+            before_capture=before_capture,
         )
-        return None, image
 
     def _capture_guard(self, app_id: str, target: AccessibilityCapture) -> Callable[[], None]:
         state = target.state
@@ -2152,25 +2139,6 @@ def _capture_macos_window_cgimage(
         msg = "The application window changed during capture; request fresh app state."
         raise DesktopProviderError(msg)
     return cg_image
-
-
-def _capture_macos_window(
-    process_id: int,
-    region: DesktopRect,
-    window_id: int | None = None,
-    *,
-    attached_sheets: tuple[AttachedSheetCapture, ...] = (),
-    allow_xpc_panel: bool = False,
-) -> PillowImage:
-    """Capture the one Core Graphics window matching the revalidated AX target."""
-    cg_image = _capture_macos_window_cgimage(
-        process_id,
-        region,
-        window_id,
-        attached_sheets=attached_sheets,
-        allow_xpc_panel=allow_xpc_panel,
-    )
-    return _pillow_image_from_macos_capture(cg_image)
 
 
 def _capture_macos_window_fast(

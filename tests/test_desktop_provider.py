@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -38,7 +39,7 @@ from mindroom.desktop.provider import (
     DesktopProviderError,
     LocalDesktopProvider,
     _capture_macos_primary_screen,
-    _capture_macos_window,
+    _capture_macos_window_cgimage,
     _pillow_image_from_macos_capture,
     _type_macos_unicode,
     normalized_point,
@@ -448,9 +449,6 @@ def _provider() -> tuple[LocalDesktopProvider, FakeLocalInput, FakeAccessibility
     provider._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
     provider._local_input = local_input
     provider._capture_screen = local_input.capture
-    provider._capture_app_window = lambda _pid, region, _wid=None, **_kw: FakeImage(
-        (region.width * 2, region.height * 2),
-    )
     provider._max_screenshot_width = 1600
     provider._jpeg_quality = 80
     provider._accessibility = accessibility
@@ -470,25 +468,33 @@ def test_overlay_target_uses_fallback_binding_without_posting_input() -> None:
         provider.annotation_target(_DESTINATION)
 
 
-def test_app_capture_uses_window_bound_pixels() -> None:
+@pytest.fixture
+def macos_window_pixels(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Fake the OS window lookup and capture, without bypassing the provider's guards."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(macos_input, "screen_size", FakeLocalInput().screen_size)
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True))
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id, **_kwargs: expected_window_id,
+    )
+    capture = Mock(
+        side_effect=lambda _window_id, _pid, region, **_kwargs: FakeImage((region.width * 2, region.height * 2)),
+    )
+    monkeypatch.setattr("mindroom.desktop.provider.macos_capture.capture_window", capture)
+    monkeypatch.setattr("mindroom.desktop.provider.macos_imageio.encode_cgimage_to_jpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda image: image)
+    return capture
+
+
+def test_app_capture_uses_window_bound_pixels(macos_window_pixels: Mock) -> None:
     """A semantic app capture uses pixels from its exact process/window binding."""
     provider, _, _ = _provider()
-    calls: list[tuple[int, DesktopRect, int | None]] = []
-
-    def capture_window(
-        process_id: int,
-        region: DesktopRect,
-        window_id: int | None = None,
-        **_kwargs: object,
-    ) -> FakeImage:
-        calls.append((process_id, region, window_id))
-        return FakeImage((1600, 1200))
-
-    provider._capture_app_window = capture_window
 
     capture = provider.screenshot(app_id="com.example.Editor", state_id="state-1")
 
-    assert calls == [(42, DesktopRect(100, 50, 800, 600), 3)]
+    macos_window_pixels.assert_called_once()
+    assert macos_window_pixels.call_args.args == (3, 42, DesktopRect(100, 50, 800, 600))
     assert (capture.screen_width, capture.screen_height) == (1512, 982)
     assert (capture.capture_x, capture.capture_y) == (100, 50)
     assert (capture.capture_width, capture.capture_height) == (800, 600)
@@ -737,33 +743,29 @@ def test_macos_window_capture_binds_process_and_exact_bounds(monkeypatch: pytest
         kCGWindowBounds="bounds",
         kCGWindowNumber="number",
     )
-    expected = FakeImage((800, 600))
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_window",
         lambda window_id, _pid, _region, **_kwargs: captured_window_ids.append(window_id) or "cg-image",
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
-    monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
 
-    image = _capture_macos_window(42, DesktopRect(100, 50, 800, 600))
-
-    assert image is expected
+    assert _capture_macos_window_cgimage(42, DesktopRect(100, 50, 800, 600)) == "cg-image"
     assert captured_window_ids == [3]
     assert seen_options == [2, 2]  # kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements
 
     # Ambiguous without expected_window_id, but exact window_id disambiguates same-bounds windows (e.g. across Spaces).
     infos.append({"pid": 42, "layer": 0, "bounds": DesktopRect(100, 50, 800, 600), "number": 4})
     with pytest.raises(DesktopProviderError, match="one exact"):
-        _capture_macos_window(42, DesktopRect(100, 50, 800, 600))
-    assert _capture_macos_window(42, DesktopRect(100, 50, 800, 600), window_id=4) is expected
+        _capture_macos_window_cgimage(42, DesktopRect(100, 50, 800, 600))
+    assert _capture_macos_window_cgimage(42, DesktopRect(100, 50, 800, 600), window_id=4) == "cg-image"
     assert captured_window_ids == [3, 4]
 
     # Nonzero layer (e.g. floating panel/sheet) is ignored in bounds-only fallback but allowed with exact window_id.
     panel_rect = DesktopRect(200, 120, 400, 300)
     infos.append({"pid": 42, "layer": 3, "bounds": panel_rect, "number": 7})
     with pytest.raises(DesktopProviderError, match="one exact"):
-        _capture_macos_window(42, panel_rect)
-    assert _capture_macos_window(42, panel_rect, window_id=7) is expected
+        _capture_macos_window_cgimage(42, panel_rect)
+    assert _capture_macos_window_cgimage(42, panel_rect, window_id=7) == "cg-image"
     assert captured_window_ids == [3, 4, 7]
 
 
@@ -830,12 +832,13 @@ def test_keypress_accepts_explicit_edit_chord_after_focus() -> None:
     ]
 
 
-def test_secondary_retina_capture_emits_negative_logical_origin_and_scale() -> None:
+def test_secondary_retina_capture_emits_negative_logical_origin_and_scale(macos_window_pixels: Mock) -> None:
     """Secondary capture keeps logical bounds separate from source pixels."""
     provider, _, accessibility = _provider()
     accessibility.window = DesktopRect(-1800, 100, 800, 600)
     provider._display_geometry = lambda: (DisplayGeometry("2", DesktopRect(-1920, 0, 1920, 1080), 3840, 2160),)
     capture = provider.screenshot(app_id="com.example.Editor", state_id="state-1")
+    macos_window_pixels.assert_called_once()
     assert (capture.capture_x, capture.capture_y, capture.image_width, capture.image_height) == (-1800, 100, 1600, 1200)
     assert capture.coordinates == {
         "display": {"id": "2", "bounds": {"x": -1920, "y": 0, "width": 1920, "height": 1080}, "scale": 2.0},
@@ -1420,10 +1423,15 @@ def test_keypress_is_not_sent_after_the_allowed_app_loses_keyboard_focus() -> No
 
 
 @pytest.mark.parametrize("app_id", ["com.example.Editor", PRIMARY_SCREEN_APP_ID])
-def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(app_id: str) -> None:
+def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(
+    app_id: str,
+    macos_window_pixels: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A valid prepared capture cannot start after its display preflight ends desktop access."""
     provider, _, backend = _provider()
     if app_id == PRIMARY_SCREEN_APP_ID:
+        monkeypatch.setattr(sys, "platform", "linux")
         backend.process_id = None
     stopped = False
     display_geometry = provider._display_geometry
@@ -1435,7 +1443,6 @@ def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(ap
 
     provider._display_geometry = stop_during_display_lookup
     provider._capture_screen = lambda: pytest.fail("Read screen pixels after Stop Access")
-    provider._capture_app_window = lambda *_args, **_kwargs: pytest.fail("Read window pixels after Stop Access")
     with (
         desktop_app_scope(lambda: "stopped" if stopped else "saved_apps"),
         pytest.raises(AccessibilityError, match="Desktop access stopped") as exc,
@@ -1443,20 +1450,21 @@ def test_capture_does_not_read_pixels_when_access_stops_during_display_lookup(ap
         provider.screenshot(app_id=app_id, state_id="state-1")
     assert exc.value.refusal is not None
     assert exc.value.refusal.reason == "desktop_stopped"
+    macos_window_pixels.assert_not_called()
 
 
-def test_capture_rejects_display_replacement_during_capture() -> None:
+def test_capture_rejects_display_replacement_during_capture(macos_window_pixels: Mock) -> None:
     """Metadata cannot bind pixels to an OS display that changed during capture."""
     provider, _, _ = _provider()
     display = DisplayGeometry("before", DesktopRect(0, 0, 1512, 982), 1512, 982)
     provider._display_geometry = lambda: (display,)
 
-    def capture(_process_id: int, region: DesktopRect, _window_id: int | None = None, **_kw: object) -> FakeImage:
+    def capture(_window_id: int, _process_id: int, region: DesktopRect, **_kw: object) -> FakeImage:
         nonlocal display
         display = DisplayGeometry("after", DesktopRect(0, 0, 1512, 982), 1512, 982)
         return FakeImage((region.width, region.height))
 
-    provider._capture_app_window = capture
+    macos_window_pixels.side_effect = capture
     with pytest.raises(DesktopProviderError, match="display changed"):
         provider.screenshot(app_id="com.example.Editor", state_id="state-1")
 
@@ -1532,12 +1540,8 @@ def test_window_replacement_during_screenshot_discards_pixels(monkeypatch: pytes
         "mindroom.desktop.provider.macos_capture.capture_window",
         lambda *_args, **_kwargs: "image",
     )
-    monkeypatch.setattr(
-        "mindroom.desktop.provider._pillow_image_from_macos_capture",
-        lambda _image: FakeImage((800, 600)),
-    )
     with pytest.raises(DesktopProviderError, match="window changed"):
-        _capture_macos_window(42, DesktopRect(100, 50, 800, 600))
+        _capture_macos_window_cgimage(42, DesktopRect(100, 50, 800, 600))
 
 
 def test_status_preserves_actionable_display_mapping_error() -> None:
@@ -1712,7 +1716,7 @@ def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -
     ]
 
 
-def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
+def test_provider_forwards_window_id_and_attached_sheet_capture_flags(macos_window_pixels: Mock) -> None:
     """Provider forwards optional window_id to accessibility and sheet/XPC flags to window capture."""
     provider, _, accessibility = _provider()
     state = provider.get_app_state("com.example.Editor", include_elements=False, window_id=202)
@@ -1722,17 +1726,12 @@ def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
     sheet = AttachedSheetCapture(window_id=77, rect=DesktopRect(150, 80, 500, 400))
     accessibility.attached_sheets = (sheet,)
     accessibility.allow_xpc_panel = True
-    capture_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def capture_window(*args: object, **kwargs: object) -> FakeImage:
-        capture_calls.append((args, kwargs))
-        return FakeImage((1600, 1200))
-
-    provider._capture_app_window = capture_window
     provider.screenshot(app_id="com.example.Editor", state_id="state-1")
-    assert capture_calls == [
-        ((42, DesktopRect(100, 50, 800, 600), 3), {"attached_sheets": (sheet,), "allow_xpc_panel": True}),
-    ]
+    macos_window_pixels.assert_called_once()
+    args, kwargs = macos_window_pixels.call_args
+    assert args == (3, 42, DesktopRect(100, 50, 800, 600))
+    assert kwargs["attached_sheets"] == (sheet,)
+    assert kwargs["allow_xpc_panel"] is True
 
 
 def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1778,26 +1777,30 @@ def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.
         ),
     )
     captured_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    expected = FakeImage((500, 350))
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setitem(sys.modules, "AppKit", appkit)
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_capture.capture_window",
         lambda *args, **kwargs: captured_calls.append((args, kwargs)) or "cg-image",
     )
-    monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _image: expected)
 
     # Without expected window_id or without allow_xpc_panel, XPC panels fail closed.
     with pytest.raises(DesktopProviderError, match="one exact"):
-        _capture_macos_window(42, panel_rect, allow_xpc_panel=True)
+        _capture_macos_window_cgimage(42, panel_rect, allow_xpc_panel=True)
     with pytest.raises(DesktopProviderError, match="one exact"):
-        _capture_macos_window(42, panel_rect, window_id=78)
+        _capture_macos_window_cgimage(42, panel_rect, window_id=78)
 
     # Exact AX-derived window_id + allow_xpc_panel + verified NSRunningApplication bundleIdentifier succeeds.
     panel_sheet = AttachedSheetCapture(window_id=78, rect=panel_rect)
     assert (
-        _capture_macos_window(42, panel_rect, window_id=78, attached_sheets=(panel_sheet,), allow_xpc_panel=True)
-        is expected
+        _capture_macos_window_cgimage(
+            42,
+            panel_rect,
+            window_id=78,
+            attached_sheets=(panel_sheet,),
+            allow_xpc_panel=True,
+        )
+        == "cg-image"
     )
     assert captured_calls == [
         ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True, "before_capture": None}),
@@ -1805,7 +1808,7 @@ def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.
 
     # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.
     with pytest.raises(DesktopProviderError, match="one exact"):
-        _capture_macos_window(42, panel_rect, window_id=99, allow_xpc_panel=True)
+        _capture_macos_window_cgimage(42, panel_rect, window_id=99, allow_xpc_panel=True)
 
 
 def test_click_element_center_click_fallback_uses_background_pid_pipeline(
