@@ -172,6 +172,7 @@ from mindroom.tools.update_awareness import update_awareness_tools
 from mindroom.tools.usage_stats import usage_stats_tools
 from mindroom.tools.visualization import visualization_tools
 from mindroom.tools.webex import webex_tools
+from mindroom.tools.webrouter import webrouter_tools
 from mindroom.tools.website import website_tools
 from mindroom.tools.whatsapp import whatsapp_tools
 from mindroom.tools.wikipedia import wikipedia_tools

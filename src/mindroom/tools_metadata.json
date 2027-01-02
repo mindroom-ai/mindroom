@@ -14417,6 +14417,73 @@
       "agent_override_fields": null,
       "auth_provider": null,
       "category": "research",
+      "config_fields": [
+        {
+          "authored_override": true,
+          "default": null,
+          "description": null,
+          "env": [],
+          "label": "Fixed Max Results",
+          "name": "fixed_max_results",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": 30,
+          "description": null,
+          "env": [],
+          "label": "Timeout",
+          "name": "timeout",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "number",
+          "validation": null
+        },
+        {
+          "authored_override": true,
+          "default": false,
+          "description": null,
+          "env": [],
+          "label": "Use Environment Keys",
+          "name": "use_environment_keys",
+          "options": null,
+          "placeholder": null,
+          "required": false,
+          "type": "boolean",
+          "validation": null
+        }
+      ],
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": [
+        "webrouter"
+      ],
+      "description": "Web search across several providers, without an API key by default",
+      "display_name": "WebRouter",
+      "docs_url": "https://docs.mindroom.chat/tools/web-search/#webrouter",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "webrouter_search"
+      ],
+      "helper_text": null,
+      "icon": "FaSearch",
+      "icon_color": "text-blue-600",
+      "name": "webrouter",
+      "requires_conversation": false,
+      "requires_room_context": false,
+      "setup_type": "none",
+      "status": "available"
+    },
+    {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "research",
       "config_fields": null,
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",

@@ -132,6 +132,12 @@ def test_hosted_writes_only(name: str, writes: tuple[str | None, ...], reads: tu
         ("twilio", "twilio_send", "Twilio rejected the SMS (HTTP 400).", "SMS sent. SID: 123"),
         ("cal_com", "cal_com_write", "Failed to cancel booking: private", "Booking cancelled successfully."),
         ("zep", "zep_add_message", "Error adding message: private", "Message added to Zep memory."),
+        (
+            "webrouter",
+            "webrouter_search",
+            "Error: WebRouter search failed: nimble: rate_limit (HTTP 429)",
+            '{"provider": "nimble", "results": []}',
+        ),
     ],
 )
 def test_native_text_errors_do_not_match_successes(toolkit: str, name: str, failure: str, success: str) -> None:

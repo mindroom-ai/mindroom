@@ -533,6 +533,9 @@ desktop = [
   "pyobjc-framework-quartz>=12.2.1; sys_platform=='darwin'",
   "pyobjc-framework-screencapturekit>=12.2.1; sys_platform=='darwin'",
 ]
+webrouter = [
+  "webrouter>=0.21.0,<1",
+]
 [project.scripts]
 apply_patch = "mindroom.agent_cli.apply_patch:main"
 mindroom-agent = "mindroom.agent_cli.main:main"

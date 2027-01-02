@@ -16,11 +16,12 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
 | [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
+| [`webrouter`] | Nothing | Web results from the first of several search providers that answers. |
 
 ## Setup
 
 Add the tool to an agent's `tools` list; see [Per-Agent Tool Configuration](https://docs.mindroom.chat/tools/#per-agent-tool-configuration) for inline options and `include_tools`/`exclude_tools`.
-`duckduckgo`, `googlesearch`, and `baidusearch` work without any setup.
+`duckduckgo`, `googlesearch`, `baidusearch`, and `webrouter` work without any setup.
 `searxng` needs only a reachable `host` URL.
 The API-backed tools need an `api_key`, set through the dashboard or credential store (see [Security Restrictions](https://docs.mindroom.chat/tools/#security-restrictions)).
 Each API-backed tool also reads its key from the environment when no `api_key` is stored:
@@ -329,6 +330,28 @@ agents:
     tools:
       - tinyfish:
           location: GB
+```
+
+## [`webrouter`]
+
+`webrouter` provides `webrouter_search(query, max_results=None)`, which uses the [WebRouter](https://github.com/Nimbleway/webrouter) library to search without an API key.
+It returns JSON with the `provider` that answered and `results` with `title`, `url`, `snippet`, and `date` when known.
+WebRouter tries its keyless providers one after another until one returns results, so one search can send the query to several third-party services.
+The [provider list](https://docs.webrouter.net/providers) names them, and each applies its own terms, so do not put private data or credentials in a query.
+The keyless providers are rate-limited; when every provider fails, the error gives each one's failure kind and HTTP status.
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `fixed_max_results` | `number` | `null` | Result count for every call, replacing the per-call `max_results`; values outside 1 to 20 are clamped. |
+| `timeout` | `number` | `30` | Time limit in seconds for the whole search; values below 5 count as 5. |
+| `use_environment_keys` | `boolean` | `false` | Also use every search provider whose API key is in MindRoom's process environment, such as `TAVILY_API_KEY`, `EXA_API_KEY`, or a `DEEPSEEK_API_KEY` set for a model. These providers can bill you. |
+
+```yaml
+agents:
+  researcher:
+    tools:
+      - webrouter:
+          fixed_max_results: 8
 ```
 
 ## Related Docs

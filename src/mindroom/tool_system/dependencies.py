@@ -137,6 +137,7 @@ _PIP_TO_IMPORT: dict[str, str] = {
     "pyyaml": "yaml",
     "relate-db": "relate",
     "tavily-python": "tavily",
+    "webrouter": "web_router",
     "spider-client": "spider",
 }
 
