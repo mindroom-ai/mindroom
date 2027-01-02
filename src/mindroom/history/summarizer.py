@@ -506,33 +506,35 @@ async def _try_fork_summary(  # noqa: C901, PLR0912, PLR0915 - keep fork outcome
     assert candidate.model is not None
     fork_request, skip_reason = None, "different_provider_binding"
     identity = candidate.model.identity if summarizer.allow_warm_fork else None
-    if alias is not None:
-        identity, skip_reason = None, "fallback_unavailable"
-        route = next((fb for fb in state.fallbacks if fb.name == alias), None)
-        if summarizer.fallback_fork is not None and not state.fork_only and route is not None:
-            candidate = route
-            try:
-                resolved = await asyncio.to_thread(summarizer.fallback_fork, route, fork)
-            except Exception as exc:
-                _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, alias, exc)
-                resolved = None
-            if resolved is not None:
-                fork, identity = resolved, resolved.sizer.model.identity
-    if identity is not None:
-        prepare = partial(
-            prepare_fork_request,
-            fork,
-            summary_model_identity=identity,
-            fork_only=state.fork_only,
-            clock=summarizer.clock,
-        )
-        directive = format_summary_body_budget(summary_body_tokens)
-        fork_request, skip_reason = await asyncio.to_thread(
-            prepare,
-            summary_prompt=summarizer._request_prompt + directive,
-        )
-        if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
-            fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer._request_prompt)
+    try:
+        if alias is not None:
+            identity, skip_reason = None, "fallback_unavailable"
+            route = next((fb for fb in state.fallbacks if fb.name == alias), None)
+            if summarizer.fallback_fork is not None and not state.fork_only and route is not None:
+                candidate = route
+                if (resolved := await asyncio.to_thread(summarizer.fallback_fork, route, fork)) is not None:
+                    fork, identity = resolved, resolved.sizer.model.identity
+        if identity is not None:
+            prepare = partial(
+                prepare_fork_request,
+                fork,
+                summary_model_identity=identity,
+                fork_only=state.fork_only,
+                clock=summarizer.clock,
+            )
+            directive = format_summary_body_budget(summary_body_tokens)
+            fork_request, skip_reason = await asyncio.to_thread(
+                prepare,
+                summary_prompt=summarizer._request_prompt + directive,
+            )
+            if directive and skip_reason in {"exceeds_context_window", "near_native_trigger"}:
+                fork_request, skip_reason = await asyncio.to_thread(prepare, summary_prompt=summarizer._request_prompt)
+    except Exception as exc:
+        if alias is None:
+            raise
+        # Whatever stops the fallback before it is sent anything, the configured model can still summarize.
+        _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, alias, exc)
+        fork_request, skip_reason = None, "fallback_unavailable"
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(

@@ -71,6 +71,7 @@ from mindroom.llm.errors import (
     CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     WarmCacheUnavailableError,
@@ -118,7 +119,7 @@ from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
-from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -3155,6 +3156,7 @@ async def test_wire_compaction_follows_the_fallback_answer(
         "reload-at-send",
         "allowance-unverified",
         "signed-out",
+        "stage-fails",
     ],
 )
 async def test_wire_compaction_uses_primary_xml_when_fallback_fork_cannot_serve(
@@ -3259,6 +3261,17 @@ async def _wire_fallback_compaction(  # noqa: C901, PLR0912, PLR0915 - one table
             return "transient" if len(requests) > 1 else allowance
 
         monkeypatch.setattr(codex_usage, "_read_usage", read_usage)
+    if entry == "stage-fails":
+
+        def failing_inputs(*_args: object) -> Never:
+            msg = "No inputs for this route"
+            raise ModelStageError(msg)
+
+        def bind_stage(name: str, *_args: object) -> object:
+            projection = RequestProjection(lambda _inner, request: request, failing_inputs)
+            return (lambda inner, request: inner.stream(request), projection) if name == "spare" else None
+
+        monkeypatch.setattr(registry, "model_stage_binding", lambda *_args: (("test", "stage", None), bind_stage))
     if entry == "reload-at-send":
 
         def reconnect(home: str, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -3388,12 +3401,15 @@ async def _wire_fallback_compaction(  # noqa: C901, PLR0912, PLR0915 - one table
         "reload-at-send",
         "allowance-unverified",
         "signed-out",
+        "stage-fails",
     }:
         assert order[2:] == [("primary", "xml")]
         if entry == "reload-at-send":
             assert any(log.get("fork_skip_reason") == "fallback_no_longer_eligible" for log in logs)
         if entry == "allowance-unverified":
             assert any("Could not verify Codex included usage" in str(log.get("error")) for log in logs)
+        if entry == "stage-fails":
+            assert any(log.get("error") == "No inputs for this route" for log in logs)
         return
     else:
         assert order[2:] == [("spare", "fork"), *(("primary", "reply"),) * mid_turn]
