@@ -84,6 +84,14 @@ async def echo_without_room(websocket: WebSocket) -> None:
             await websocket.send_text(f"{user.user_id}: {text}")
 
 
+@router.websocket("/slow-echo")
+async def slow_echo(websocket: WebSocket) -> None:
+    async with client_stream(websocket) as user:
+        async for text in websocket.iter_text():
+            await websocket.send_text(f"{user.user_id}: {text}")
+            await _probe.read_next.wait()
+
+
 @router.websocket("/waits")
 async def waits(websocket: WebSocket) -> None:
     # Waits on something other than the websocket, as a stream pushing server events does.
@@ -843,6 +851,26 @@ async def test_a_client_reads_the_too_many_streams_refusal_on_the_embedded_serve
             await session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN)
 
     assert refused.value.status == 503
+
+
+@pytest.mark.asyncio
+async def test_a_slow_reading_plugin_can_resume_with_a_queued_message(app: FastAPI) -> None:
+    """A second message stays pending while the plugin pauses reading, then is echoed when it resumes."""
+    token = client_session_store(app).create(ALICE).token
+    read_next = sys.modules[PROBE_MODULE].read_next = asyncio.Event()
+    async with _serving(app) as port, aiohttp.ClientSession() as session:
+        url = f"http://127.0.0.1:{port}/api/plugins/demo/slow-echo"
+        async with session.ws_connect(url, protocols=_offers(token), origin=CLIENT_ORIGIN) as websocket:
+            try:
+                await websocket.send_str("first")
+                assert await websocket.receive_str(timeout=5) == f"{ALICE}: first"
+                await websocket.send_str("second")
+                with pytest.raises(TimeoutError):
+                    await websocket.receive_str(timeout=0.25)
+                read_next.set()
+                assert await websocket.receive_str(timeout=5) == f"{ALICE}: second"
+            finally:
+                read_next.set()
 
 
 @pytest.mark.asyncio
