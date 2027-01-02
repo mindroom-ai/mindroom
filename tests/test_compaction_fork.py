@@ -2740,8 +2740,11 @@ async def test_goal_fork_refuses_authored_compaction_without_typed_replay(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["required", "large-prompt", "queued", "ephemeral", "live", "restart", "idle"])
-async def test_stored_text_compaction_reuses_a_native_frame(
+@pytest.mark.parametrize(
+    "entry",
+    ["required", "required-canonical", "large-prompt", "queued", "ephemeral", "live", "restart", "idle"],
+)
+async def test_stored_text_compaction_on_native_capable_routes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     entry: str,
@@ -2761,7 +2764,7 @@ async def test_stored_text_compaction_reuses_a_native_frame(
     native = route.native_compaction_settings(threshold=12_000, history_generation="", allow_authored=False)
     live = ModelRequest(
         messages=(*_SYS, _msg("user", "Results from the sample batch. " * 3_100)),
-        native_compaction=native,
+        native_compaction=None if entry == "required-canonical" else native,
         portable_replay=True,
     )
     reply = (await complete(model, live)).message
@@ -2772,7 +2775,7 @@ async def test_stored_text_compaction_reuses_a_native_frame(
     assert ctx.session is not None
     if entry in {"queued", "live", "restart"}:
         set_force_compaction(storage, session=ctx.session, forced=True)
-    if entry not in {"required", "restart"}:
+    if entry not in {"required", "required-canonical", "restart"}:
         remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, sid), live)
     xml_calls = SummaryCalls(summary=formatted_summary("Cold summary from canonical history"))
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
@@ -2782,7 +2785,7 @@ async def test_stored_text_compaction_reuses_a_native_frame(
     elif entry == "idle":
         assert await compact_idle_scope(ctx, inputs, model, config, idle_threshold=8_000) is not None
     else:
-        repeats = {"required": 1_700, "large-prompt": 4_300}.get(entry, 1)
+        repeats = {"required": 1_700, "required-canonical": 3_000, "large-prompt": 4_300}.get(entry, 1)
         turn = TurnMessages(prompt=_msg("user", "Next sample. " * repeats))
         if entry == "ephemeral":
             turn = replace(turn, transient=(Message(role="user", content="Incoming goal", ephemeral=True),))
@@ -2798,13 +2801,13 @@ async def test_stored_text_compaction_reuses_a_native_frame(
             pipeline_timing=None,
             allow_native_compaction=True,
         )
+        if entry in {"required", "required-canonical", "large-prompt"}:
+            assert prepared.compaction_decision.reason == "request_exceeds_limit"
+            assert (prepared.static_tokens >= 12_000) is (entry == "large-prompt")
+            assert prepared.static_tokens < 25_000  # Only the combined request exceeds the hard limit.
         assert prepared.compaction_reply_outcome == "success"
         assert prepared.native_history is not None
         assert prepared.native_history.native_compaction is None
-        if entry in {"required", "large-prompt"}:
-            assert prepared.compaction_decision.reason == "request_exceeds_limit"
-        if entry == "large-prompt":
-            assert 12_000 < prepared.static_tokens < 25_000  # Only the combined request exceeds the hard limit.
     assert ctx.session.summary is not None
     if entry == "restart":
         assert len(bodies) == len(xml_calls.inputs) == 1

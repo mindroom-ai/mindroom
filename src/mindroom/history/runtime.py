@@ -166,7 +166,10 @@ async def _build_scope_fork(
         return None
     template, system_messages = frame
     native_basis = None
-    if template.native_compaction is not None:
+    if recorded_native is None:
+        # Match the cached answer's replay, not the incoming turn's compaction policy.
+        template = replace(template, native_compaction=None)
+    elif template.native_compaction is not None:
         native_basis = await asyncio.to_thread(
             warm_native_basis,
             sizer.model,
@@ -176,7 +179,7 @@ async def _build_scope_fork(
             runs,
             inputs,
         )
-    if not native_basis and (template.native_compaction is not None or recorded_native is not None):
+    if recorded_native is not None and not native_basis:
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
