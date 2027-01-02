@@ -109,18 +109,12 @@ def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt
 def _static_skip_reason(fork: SummaryFork, summary_model_identity: ModelIdentity) -> str | None:
     model = fork.sizer.model
     base = fork.request
-    replay = base.native_compaction
     caps = model.capabilities
     checks = (
         (model.identity != summary_model_identity, "different_model"),
         (caps.prompt_cache is None, "prompt_cache_disabled"),
-        (replay is not None and not fork.native_basis, "native_basis_unproven"),
-        (
-            replay is not None
-            and replay.threshold is None
-            and not (caps.native_compaction_trigger_optional or caps.native_compaction_client_triggered),
-            "authored_native_trigger",
-        ),
+        (caps.authored_native_compaction, "authored_native_trigger"),
+        (base.native_compaction is not None and not fork.native_basis, "native_basis_unproven"),
         (base.output_schema is not None, "output_schema_set"),
         (base.tool_choice is not None, "tool_choice_set"),
     )

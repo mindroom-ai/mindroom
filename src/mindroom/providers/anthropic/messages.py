@@ -68,6 +68,7 @@ from mindroom.providers.anthropic.native_compaction import (
     ON_DEMAND_COMPACTION_BETA,
     authored_native_compaction_supported,
     compaction_context_management,
+    has_authored_compaction_edit,
     managed_native_compaction_protocol,
     native_replay_messages_for_route,
     on_demand_compaction,
@@ -1070,6 +1071,7 @@ def _claude_capabilities(
         native_compaction=protocol is not None,
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
+        authored_native_compaction=has_authored_compaction_edit(settings),
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
         provider_default_sampling=not keeps_legacy_api_version(route, sent_model_id),
         prompt_cache=configured_prompt_cache_policy(model_config),

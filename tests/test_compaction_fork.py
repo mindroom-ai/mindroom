@@ -2606,6 +2606,8 @@ def _wire_native_model(
             return pipeline_provider(provider_for(cfg, tmp_path, client))
     if route == "codex":
         extra = {"codex_home": "<codex_home>"}
+    if route == "responses-authored":
+        extra["request_params"] = {"context_management": [{"type": "compaction", "compact_threshold": 60_000}]}
     cfg = {"provider": "codex" if route == "codex" else "openai", "id": "gpt-5.4", "extra_kwargs": extra}
     return pipeline_provider(openai_family_adapter(cfg, tmp_path, respond))
 
@@ -2696,7 +2698,49 @@ async def test_native_text_fork_preserves_serialized_prefix(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["required", "queued", "ephemeral", "live", "restart", "idle"])
+@pytest.mark.parametrize("route", ["claude-authored", "responses-authored"])
+async def test_goal_fork_refuses_authored_compaction_without_typed_replay(tmp_path: Path, route: str) -> None:
+    bodies: list[dict[str, Any]] = []
+    model = _wire_native_model(route, tmp_path, bodies, input_tokens=8_000)
+    native_route = model.native_history_route
+    assert native_route is not None
+    goal_text = "Keep checking samples until verified."
+    goal = Message(role="user", content=goal_text, ephemeral=True)
+    live = ModelRequest(
+        messages=(*_SYS, _msg("user", "Verify the results."), goal),
+        native_compaction=native_route.native_compaction_settings(
+            threshold=60_000,
+            history_generation="",
+            allow_authored=True,
+        ),
+        portable_replay=True,
+    )
+    assert live.native_compaction is None
+    reply = (await complete(model, live)).message
+    stamp_request_identity(reply, model, live)
+    (body,) = bodies
+    if route == "claude-authored":
+        assert body["context_management"] == {
+            "edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 60_000}}],
+        }
+    else:
+        assert body["context_management"] == [{"type": "compaction", "compact_threshold": 60_000}]
+    assert goal_text in json.dumps(body)
+
+    fork = SummaryFork(
+        RequestSizer(model, route),
+        replace(live, messages=(*live.messages, reply)),
+        100_000,
+        1_000,
+        mid_turn=True,
+    )
+    request, reason = prepare_fork_request(fork, summary_prompt="Summarize", summary_model_identity=model.identity)
+    assert request is None
+    assert reason == "authored_native_trigger"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["required", "large-prompt", "queued", "ephemeral", "live", "restart", "idle"])
 async def test_stored_text_compaction_reuses_a_native_frame(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2738,7 +2782,8 @@ async def test_stored_text_compaction_reuses_a_native_frame(
     elif entry == "idle":
         assert await compact_idle_scope(ctx, inputs, model, config, idle_threshold=8_000) is not None
     else:
-        turn = TurnMessages(prompt=_msg("user", "Next sample. " * (1_700 if entry == "required" else 1)))
+        repeats = {"required": 1_700, "large-prompt": 4_300}.get(entry, 1)
+        turn = TurnMessages(prompt=_msg("user", "Next sample. " * repeats))
         if entry == "ephemeral":
             turn = replace(turn, transient=(Message(role="user", content="Incoming goal", ephemeral=True),))
         system = (_msg("system", "New instructions."),) if entry in {"queued", "ephemeral"} else _SYS
@@ -2756,8 +2801,10 @@ async def test_stored_text_compaction_reuses_a_native_frame(
         assert prepared.compaction_reply_outcome == "success"
         assert prepared.native_history is not None
         assert prepared.native_history.native_compaction is None
-        if entry == "required":
+        if entry in {"required", "large-prompt"}:
             assert prepared.compaction_decision.reason == "request_exceeds_limit"
+        if entry == "large-prompt":
+            assert 12_000 < prepared.static_tokens < 25_000  # Only the combined request exceeds the hard limit.
     assert ctx.session.summary is not None
     if entry == "restart":
         assert len(bodies) == len(xml_calls.inputs) == 1

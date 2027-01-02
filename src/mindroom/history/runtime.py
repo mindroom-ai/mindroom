@@ -152,14 +152,13 @@ async def _build_scope_fork(
     runs: Sequence[AnyRunRecord],
     *,
     frame: tuple[ModelRequest, Sequence[Message]] | None = None,
-    prefer_previous_native: bool = False,
     fork_only: bool = False,
 ) -> SummaryFork | None:
     plan, session = inputs.execution_plan, context.session
     if session is None or not runs or plan.compaction_context_window is None:
         return None
     recorded_native = latest_native_settings(runs)
-    if frame is None or (prefer_previous_native and frame[0].native_compaction is None and recorded_native is not None):
+    if frame is None or (frame[0].native_compaction is None and recorded_native is not None):
         # An incoming turn that disabled native replay hasn't used the previous frame's cache.
         key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
         frame = lookup_fork_frame(key)
@@ -627,8 +626,7 @@ async def prepare_scope_history(
     mark_pipeline_timing(sizing_timing, "static_request_sizing_ready")
     persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
-    ephemeral = frame.request().has_ephemeral_messages
-    native_allowed = allow_native_compaction and whole_history_allowed and not ephemeral
+    native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages
     configure_native = partial(
         configure_native_history,
         model,
@@ -730,7 +728,6 @@ async def prepare_scope_history(
             scope_context,
             visible_runs,
             frame=(with_native_history(frame.template, native_history), frame.system_messages),
-            prefer_previous_native=state.force_compact_before_next_run or ephemeral,
         )
         # The portable text owner always receives canonical history and counts.
         if native_history is not None and native_history.native_compaction is not None:

@@ -88,6 +88,8 @@ class Capabilities:
     native_compaction_client_triggered: bool = False
     # The route can replay its cached native prefix without sending the automatic trigger.
     native_compaction_trigger_optional: bool = False
+    # Model config can send an automatic trigger even without typed native replay.
+    authored_native_compaction: bool = False
     explicitly_stored_continuation: bool = False
     provider_default_sampling: bool = False
     strict_tool_continuation: bool = False
