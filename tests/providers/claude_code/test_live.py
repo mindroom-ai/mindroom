@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +19,15 @@ import pytest
 from mindroom.agent_loop.model_loop import LoopEnded
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.history.summary_call import request_compaction_summary
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
 from mindroom.llm.runs import RunRecord
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.usage import MessageMetrics, RunMetrics
 from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.registry import build_model_provider
 from tests.agent_loop.helpers import run_loop, spec, toolkit
-from tests.providers.claude_code.support import CONVERSATION, MARKERS, lookup
+from tests.providers.claude_code.support import CONVERSATION, LOOKUP, MARKERS, lookup, result, user
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -98,3 +101,53 @@ async def test_a_tool_turn_runs_on_the_signed_in_subscription(tmp_path: Path, mo
     assert all(message.metrics.tokens.output_tokens > 0 for message in answers)
     # MindRoom's history is the only record of the conversation.
     assert _transcripts() == transcripts
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("mid_turn", [True, False], ids=["waiting-for-tool", "idle"])
+async def test_a_signed_in_process_writes_a_warm_summary_fork(tmp_path: Path, mid_turn: bool) -> None:
+    assert shutil.which("claude"), "the live test needs `claude` on PATH"
+    config = Config.model_validate({"models": {"default": {"provider": "claude_code", "id": "claude-haiku-5-5"}}})
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    model = build_model_provider(config, paths, execution_identity=CONVERSATION)
+    prompt = (
+        "Call lookup with key a now. After it returns, reply only with the word DONE."
+        if mid_turn
+        else "A marker is LILAC-HERON. Reply only with the word DONE."
+    )
+    # Make the prefix large enough for the provider to cache it even without any tool definitions.
+    inventory = "\n".join(f"Bay {i} holds a tray of paper samples." for i in range(600))
+    system = Message(role="system", content=f"Fictional lab inventory, not part of the conversation:\n{inventory}")
+    base = ModelRequest(messages=[system, user(prompt)], tools=[LOOKUP] if mid_turn else ())
+    first = await complete(model, base)
+    assert len(first.tool_calls) == int(mid_turn)
+    results = [result(first.tool_calls[0]["id"], MARKERS["a"])] if mid_turn else []
+    [parked] = session_module.SESSIONS.resting.values()
+    directive = user(
+        "SYSTEM DIRECTIVE — CONTEXT COMPACTION. Do not reply to the user or call any tools. "
+        "Summarize what happened, including the exact marker if present, and begin the summary with 'Progress:'.",
+    )
+    request = replace(
+        base,
+        messages=[*base.messages, first.message, *results, directive],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+    observed: list[MessageMetrics] = []
+
+    async def record(_identity: object, usage: MessageMetrics, **_kwargs: object) -> None:
+        observed.append(usage)
+
+    summary = await request_compaction_summary(
+        model=model,
+        request=request,
+        timeout_seconds=90,
+        on_usage=record,
+        reject_tool_calls=True,
+    )
+    assert summary.startswith("Progress:")
+    assert MARKERS["a"] in summary
+    [usage] = observed
+    assert usage.tokens.cache_read_tokens > 0
+    assert usage.tokens.output_tokens > 0
+    assert parked not in session_module.SESSIONS.live
+    assert session_module.SESSIONS._slots == 0

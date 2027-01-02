@@ -159,23 +159,27 @@ class SessionRegistry[Session: LiveProcess]:
         self._slots += 1
         return None
 
-    def claim(self, key: _RestKey) -> Session | None:
+    def claim(self, key: _RestKey, *, require_unexpired: bool = False) -> Session | None:
         """Take a resting process for exclusive use by one request."""
         session = self.resting.pop(key, None)
-        if session is not None and not session.reusable:
+        if session is not None and (not session.reusable or (require_unexpired and self._expired(key, session))):
             self.retire(session)
             return None
         return session
 
-    def rest(self, key: _RestKey, session: Session) -> None:
+    def rest(self, key: _RestKey, session: Session, *, restore: bool = False) -> None:
         """Keep a session for the next request; a key with pending calls is parked."""
         if session not in self.live or not session.reusable:
+            self.retire(session)
+            return
+        if restore and (key in self.resting or self._expired(key, session)):
             self.retire(session)
             return
         self._forget_rest(session)
         if (replaced := self.resting.get(key)) is not None:
             self.retire(replaced)
-        session.rested_at = monotonic()
+        if not restore:
+            session.rested_at = monotonic()
         self.resting[key] = session
         if self._sweep is None or self._sweep.done():
             self._sweep = create_background_task(self._sweep_expired(), name=f"{self._route}_sweep", context=Context())
@@ -227,14 +231,13 @@ class SessionRegistry[Session: LiveProcess]:
             )
         return asyncio.shield(session._closing)
 
+    def _expired(self, key: _RestKey, session: Session) -> bool:
+        ttl = self.parked_ttl_seconds if key[2] else self.idle_ttl_seconds
+        return monotonic() - session.rested_at >= ttl
+
     async def close_expired(self) -> None:
         """Close resting processes that reached their time to live."""
-        now = monotonic()
-        closing = [
-            self.retire(session)
-            for key, session in list(self.resting.items())
-            if now - session.rested_at >= (self.parked_ttl_seconds if key[2] else self.idle_ttl_seconds)
-        ]
+        closing = [self.retire(session) for key, session in list(self.resting.items()) if self._expired(key, session)]
         await asyncio.gather(*closing)
 
     async def close_all(self) -> None:

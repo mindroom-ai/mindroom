@@ -363,7 +363,11 @@ def _cache_part(request: ModelRequest, size: RequestSize) -> str:
     cache = size.cache
     if cache.reason == "no_history":
         return ""
-    part = f"cache {cache.status.value}"
+    policy = cache.policy
+    status = (
+        "possibly warm" if cache.is_warm and policy is not None and policy.live_session_only else cache.status.value
+    )
+    part = f"cache {status}"
     anchor = size.anchor_context
     if (
         cache.status in (PromptCacheStatus.WARM, PromptCacheStatus.EXPIRING)
@@ -374,7 +378,7 @@ def _cache_part(request: ModelRequest, size: RequestSize) -> str:
         and not any(message.role == "assistant" for message in request.messages[size.anchor_index + 1 :])
     ):
         part += f" {round(anchor.cache_read_input_tokens * 100 / anchor.tokens)}%"
-    if not cache.is_warm or (policy := cache.policy) is None:
+    if not cache.is_warm or policy is None or policy.live_session_only:
         return part
     if not policy.fixed_ttl:
         return part + " elastic"

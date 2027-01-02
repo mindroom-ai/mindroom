@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from claude_agent_sdk import (
     ClaudeAgentOptions,
@@ -105,6 +106,7 @@ class LiveSession(LiveProcess):
     ledger: dict[str, int] = field(default_factory=dict)
     rejected: RateLimitInfo | None = None
     answer: Answer | None = None
+    user_echo: str | None = None
 
     async def close(self) -> None:
         """Stop the CLI and disconnect its tool bridge."""
@@ -130,6 +132,8 @@ class LiveSession(LiveProcess):
             message = messages.get_nowait()
             if isinstance(message, RateLimitEvent):
                 self.record_rate_limit(message.rate_limit_info)
+            elif isinstance(message, UserMessage) and self.accept_user_echo(message):
+                continue
             elif isinstance(message, UserMessage) and (refused := _ignored_refusal(message, bridge)) is not None:
                 bridge.ignored -= refused
             elif not isinstance(message, SystemMessage):
@@ -142,8 +146,20 @@ class LiveSession(LiveProcess):
         """Send one user message, which starts a turn."""
         self.inventoried, self.counted = False, {}
         self.bridge.ignored.clear()
+        await self.write_user(blocks)
+
+    def accept_user_echo(self, message: UserMessage) -> bool:
+        """Recognize the replay of the user message written by this session."""
+        if self.user_echo is None or message.uuid != self.user_echo or message.parent_tool_use_id is not None:
+            return False
+        self.user_echo = None
+        return True
+
+    async def write_user(self, blocks: list[dict[str, Any]]) -> None:
+        """Write new user input without resetting the state of a turn waiting on tools."""
+        self.user_echo = str(uuid4())
         try:
-            await self.process.client.query(user_message(blocks))
+            await self.process.client.query(user_message(blocks, uuid=self.user_echo))
         except ClaudeSDKError as error:
             msg = f"Claude Code stopped: {self.target.redact(str(error))}"
             raise ProviderUnavailable(msg, provider=self.provider) from (None if self.target.profile else error)
@@ -320,7 +336,7 @@ async def _launch(
                 verbatim_prompts=True,
                 include_partial_messages=True,
                 env={**_ISOLATION_ENV, **target.child_env, CLI_ENV: target.cli_path, KEEP_ENV: " ".join(sorted(keep))},
-                extra_args={"no-session-persistence": None},
+                extra_args={"no-session-persistence": None, "replay-user-messages": None},
                 max_buffer_size=_MAX_MESSAGE_BYTES,
                 client_app=f"mindroom/{__version__}",
                 stderr=lambda line: logger.debug("claude_code_stderr", line=target.redact(line)),

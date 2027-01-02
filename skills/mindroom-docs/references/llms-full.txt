@@ -4171,6 +4171,8 @@ If either model explicitly selects a [Claude Code profile](https://docs.mindroom
 To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
 Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
+On Claude Code, a fork can write a text summary only through the matching live process, which is retired after it sees the compaction directive.
+If there is no matching process, foreground compaction uses XML as usual.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.
@@ -4190,6 +4192,7 @@ For team members, workflow participants, and scheduled tasks with a `history_lim
 With compaction disabled, or with a summary model too small to compact, nothing bounds the requests of a reply, and one that outgrows the model's window fails with a provider error.
 
 A compaction leaves the system prompt and tools unchanged, so provider prompt caching keeps working after it.
+A Claude Code fork closes its process, so the next reply request starts a new one with the summary.
 Agents, teams, subagents, workflow participants, and minimal-mode agents all compact the same way.
 Team members, workflow participants, and scheduled tasks with a `history_limit` of `0` compact only their own work, using their own compaction settings, and post no notice.
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
@@ -4199,6 +4202,7 @@ When automatic text compaction is available, the agent's system prompt explains 
 If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
 During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
+For Claude Code, the meter can report that the cache is possibly warm, but only a matching live process can reuse it.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
 On models with [long-context pricing](https://docs.mindroom.chat/configuration/models/#long-context-pricing), it can also show `near >100k (5x)` from 80% of a pricing threshold, or `tier >100k (5x)` after exceeding it.
 These are advisory estimates based on the primary model's sized request, not compaction triggers; as with compaction limits, the meter is skipped if its estimated tokens would cross the primary model's next pricing threshold.
@@ -4257,10 +4261,11 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 After a reply, MindRoom can summarize a large Matrix conversation in the background by reusing the reply's warm prompt cache on the same model.
 By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches or Ollama with its default or a positive `keep_alive`.
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
-Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
+Routes with elastic or implicit cache lifetimes, such as Claude Code, Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
 Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
 Idle compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 It has no cold-summary fallback.
+For Claude Code, choose an idle delay shorter than five minutes, and even then the process may already be gone.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
 Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
 It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.

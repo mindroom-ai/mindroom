@@ -23,6 +23,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import _resolve_history_execution_plan
@@ -100,6 +101,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import CODEX_DEFAULT_INSTRUCTIONS, COMPACTION_SUMMARY_PROMPT
+from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import guidance_retry_stream
@@ -125,6 +127,7 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.providers.anthropic_family_support import isolated_provider_environment, provider_for, sse_reply
+from tests.providers.claude_code.support import CONVERSATION, fake_cli, text_turn
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
@@ -515,7 +518,7 @@ async def test_request_compaction_summary_warns_on_usage_error_and_propagates_ti
             PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
         ("openai", "openai", "gpt-5", {"cache_system_prompt": False}, "responses", None),
-        ("claude_code", "claude_code", "claude-sonnet-5", {}, None, None),
+        ("claude_code", "claude_code", "claude-sonnet-5", {}, None, "live_session"),
     ],
 )
 def test_provider_capabilities_prompt_cache_policy(
@@ -525,7 +528,7 @@ def test_provider_capabilities_prompt_cache_policy(
     model_id: str,
     extra: dict[str, Any],
     api: str | None,
-    expected: PromptCachePolicy | None,
+    expected: PromptCachePolicy | str | None,
 ) -> None:
     from mindroom.config.models import ModelConfig  # noqa: PLC0415
     from mindroom.providers.claude_code.builder import build_provider as build_claude_code  # noqa: PLC0415
@@ -547,7 +550,14 @@ def test_provider_capabilities_prompt_cache_policy(
                 execution_identity=None,
                 auto_install=False,
             )
-    assert built.capabilities.prompt_cache == expected
+    policy = built.capabilities.prompt_cache
+    if expected == "live_session":
+        assert policy is not None
+        assert policy.live_session_only
+        assert not policy.fixed_ttl
+        assert policy.warm_ttl_seconds == policy.cold_ttl_seconds == CLAUDE_CODE_PARKED_TTL_SECONDS
+    else:
+        assert policy == expected
 
 
 def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path) -> None:
@@ -1321,6 +1331,55 @@ async def test_pre_reply_auto_compaction_fork_hit(tmp_path: Path, monkeypatch: p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+async def test_pre_reply_claude_code_uses_the_live_process_or_falls_back_to_xml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool,
+) -> None:
+    summary = formatted_summary("Summary from the parked process")
+    cli = fake_cli(
+        tmp_path / "fake",
+        {
+            "turns": [
+                text_turn("Stored answer", usage={"cache_creation_input_tokens": 6_000}),
+                text_turn(summary, usage={"cache_read_input_tokens": 6_000}),
+            ],
+        },
+    )
+    model = pipeline_provider(cli.provider(execution_identity=CONVERSATION))
+    base = ModelRequest(messages=(*_SYS, _msg("user", "First request")), tools=(_TOOL,))
+    xml = SummaryCalls(summary=formatted_summary("Cold XML result"))
+    async with temporary_storage_live_sessions(cli.storage_root):
+        if live:
+            prior = await complete(model, base)
+        else:
+            # Complete the identical request elsewhere so no matching process is available on this route.
+            other = pipeline_provider(cli.provider())
+            prior = await complete(other, base)
+        stamp_request_identity(prior.message, model, base)
+        run = _completed_run("r1", messages=[base.messages[-1], prior.message])
+        prepared, storage, logs = await _run_pre_reply(tmp_path, monkeypatch, model, run, "claude-pre-reply", xml)
+    rows = summary_rows_of(storage, TEST_AGENT_SCOPE.key, "claude-pre-reply")
+    assert prepared.compaction_reply_outcome == "success"
+    assert len(cli.events("spawn")) == 1
+    if live:
+        assert not xml.inputs
+        assert [row.summary for row in rows] == [summary]
+        assert any(log["event"] == "Compaction fork completed" and log["cache_read_tokens"] == 6_000 for log in logs)
+        directive = cli.events("user")[1]["content"][0]["text"]
+        assert "CONTEXT COMPACTION" in directive
+        assert "Turn 2" not in directive
+    else:
+        assert len(xml.inputs) == 1
+        assert [row.summary for row in rows] == [formatted_summary("Cold XML result")]
+        assert any(
+            log.get("fork_skip_reason") == "no_matching_live_session" and log.get("compaction_strategy") == "xml"
+            for log in logs
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("case", "expected"),
     [("stale", "cache_cold"), ("redacted", "prefix_not_anchored"), ("different_model", "different_model")],
@@ -1613,6 +1672,57 @@ async def _run_mid_turn(
     assert isinstance(finished, RunFinished)
     assert isinstance(finished.record, RunRecord)
     return finished.record
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_claude_code_fork_commits_the_process_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
+
+    def lookup_for_fold() -> str:
+        """Return a large marker inventory."""
+        return TOOL_RESULT
+
+    summary = formatted_summary("Summary of a completed lookup")
+    cli = fake_cli(
+        tmp_path / "fake",
+        {
+            "turns": [
+                [
+                    {
+                        "tools": [{"name": "lookup_for_fold", "id": "toolu_a", "input": {}}],
+                        "usage": {"cache_creation_input_tokens": 1_800},
+                    },
+                    {"text": summary, "usage": {"cache_read_input_tokens": 1_800}},
+                ],
+            ],
+        },
+        {"turns": [text_turn("All finished.")]},
+    )
+    active = pipeline_provider(cli.provider(execution_identity=CONVERSATION))
+    xml_calls = SummaryCalls()
+    async with temporary_storage_live_sessions(cli.storage_root):
+        with capture_logs() as logs:
+            record = await _run_mid_turn(
+                monkeypatch,
+                env,
+                active,
+                "claude-mid-turn",
+                scoped=True,
+                xml_calls=xml_calls,
+                tools=[lookup_for_fold],
+            )
+    assert record.content == "All finished."
+    assert xml_calls.inputs == []
+    rows = summary_rows_of(env[2], TEST_AGENT_SCOPE.key, "claude-mid-turn")
+    assert [row.summary for row in rows] == [summary]
+    assert any(log["event"] == "Compaction fork completed" and log["cache_read_tokens"] == 1_800 for log in logs)
+    _, directive, rebuilt = (entry["content"][0]["text"] for entry in cli.events("user"))
+    assert "CONTEXT COMPACTION" in directive
+    assert summary in rebuilt
+    assert len(cli.events("spawn")) == 2
 
 
 @pytest.mark.asyncio

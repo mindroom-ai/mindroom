@@ -344,6 +344,26 @@ async def test_a_stale_parked_process_is_retired_and_tool_results_are_replayed_c
         assert stale["result"]["textResultForLlm"] == "LILAC-HERON"
 
 
+async def test_a_user_message_after_waiting_results_rebuilds_instead_of_dropping_the_user_message(
+    tmp_path: Path,
+) -> None:
+    cli = fake_cli(tmp_path, {"calls": [["call_a", "a"]]}, {"text": ["Read the new instruction."]})
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    first = await complete(provider, ModelRequest(messages=[_user("Look up a.")], tools=[_LOOKUP]))
+    directive = "Summarize progress so far."
+    request = ModelRequest(
+        messages=[_user("Look up a."), first.message, _result("call_a", "LILAC-HERON"), _user(directive)],
+        tools=[_LOOKUP],
+    )
+
+    assert (await complete(provider, request)).content == "Read the new instruction."
+    assert not cli.rpc("session.tools.handlePendingToolCall")
+    original, rebuilt = cli.rpc("session.send")
+    assert original["sessionId"] != rebuilt["sessionId"]
+    assert "LILAC-HERON" in rebuilt["prompt"]
+    assert rebuilt["prompt"].endswith(directive)
+
+
 async def test_matching_history_reuses_an_idle_session_across_provider_instances(tmp_path: Path) -> None:
     cli = fake_cli(tmp_path, {"text": ["One."]}, {"text": ["Two."]})
     first_request = [_SYSTEM, _user("Count to one.")]
