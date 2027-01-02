@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import StreamEvent, ToolChoice
     from mindroom.llm.usage import ProviderCall
+    from mindroom.providers.claude_code.session import LiveSession
 
 
 pytestmark = pytest.mark.asyncio
@@ -1986,9 +1987,25 @@ async def test_a_warm_fork_sends_the_directive_before_releasing_results_and_reti
     assert len(cli.events("spawn")) == 2
 
 
-async def test_a_completed_warm_fork_does_not_wait_for_cli_exit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("other_parked", [False, True], ids=["only-slot", "other-parked"])
+async def test_a_completed_fork_returns_before_exit_and_its_next_reply_waits_for_the_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_parked: bool,
+) -> None:
+    capacity = 1 + int(other_parked)
+    monkeypatch.setattr(SESSIONS, "max_processes", capacity)
+    if other_parked:
+        other = fake_cli(tmp_path / "other", {"turns": [text_turn("Unrelated reply.")]})
+        await complete(other.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("Another task.")]))
+    parked = SESSIONS.resting.copy()
     release = tmp_path / "release-exit"
-    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready."), text_turn("Summary.")], "exit_after_file": str(release)})
+    cli = fake_cli(
+        tmp_path,
+        {"turns": [text_turn("Ready."), text_turn("Summary.")], "exit_after_file": str(release)},
+        {"turns": [text_turn("Next reply.")]},
+    )
     provider = cli.provider(execution_identity=CONVERSATION)
     base = ModelRequest(messages=[user("Get ready.")])
     prior = await complete(provider, base)
@@ -1998,17 +2015,39 @@ async def test_a_completed_warm_fork_does_not_wait_for_cli_exit(tmp_path: Path) 
         overrides=RequestOverrides(warm_cache_only=True),
     )
 
-    try:
-        summary = await request_compaction_summary(model=provider, request=fork, timeout_seconds=2, on_usage=None)
-        assert summary == "Summary."
-        assert not cli.events("exit")
-        assert (SESSIONS.resting, SESSIONS.live, SESSIONS._slots) == ({}, set(), 1)
-    finally:
-        release.touch()
-        await _closed()
+    starting = asyncio.Event()
+    start = SESSIONS.start
 
-    assert len(cli.events("spawn")) == len(cli.events("exit")) == 1
-    assert SESSIONS._slots == 0
+    async def observe_start(**kwargs: Any) -> LiveSession:  # noqa: ANN401 - forward SDK launch options
+        starting.set()
+        return await start(**kwargs)
+
+    monkeypatch.setattr(SESSIONS, "start", observe_start)
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            summary = await request_compaction_summary(model=provider, request=fork, timeout_seconds=2, on_usage=None)
+            assert summary == "Summary."
+            assert not cli.events("exit")
+            assert SESSIONS.resting == parked
+            assert SESSIONS.live == set(parked.values())
+            assert SESSIONS._slots == capacity
+
+            next_request = ModelRequest(messages=[user(summary), user("Continue the work.")], tool_choice="none")
+            reply = tasks.create_task(complete(provider, next_request))
+            await asyncio.wait_for(starting.wait(), timeout=2)
+            assert not reply.done()
+            assert len(cli.events("spawn")) == 1
+            assert SESSIONS.resting == parked
+            assert SESSIONS._slots == capacity
+        finally:
+            release.touch()
+
+    assert reply.result().content == "Next reply."
+    await _closed()
+    events = [json.loads(line)["event"] for line in cli.log.read_text().splitlines()]
+    assert [event for event in events if event in {"spawn", "exit"}] == ["spawn", "exit", "spawn", "exit"]
+    assert SESSIONS.resting == parked
+    assert SESSIONS._slots == len(parked)
 
 
 @pytest.mark.parametrize("case", ["missing", "late", "wrong_id", "undelivered", "offered_tool", "unoffered_tool"])

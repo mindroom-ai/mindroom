@@ -377,6 +377,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
         system: str = "",
         tools: Sequence[ToolSpec] = (),
         replaces: LiveSession | None = None,
+        conversation: str | None = None,
         check_dispatch: Callable[[], None] | None = None,
         **options: Any,  # noqa: ANN401 - fields of ``ClaudeAgentOptions``
     ) -> LiveSession:
@@ -389,6 +390,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
             partial(_launch, provider, storage_root, target, system, tools, options, check_dispatch),
             storage_root=storage_root,
             replaces=replaces,
+            conversation=conversation,
         )
         assert session is not None
         return session

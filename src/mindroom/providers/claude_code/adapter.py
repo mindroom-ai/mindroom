@@ -126,11 +126,12 @@ class ClaudeCodeProvider:
         no_tools = disables_tools(request.tool_choice)
         tools = () if no_tools else request.tools
         messages = request.messages
+        conversation = self._conversation
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
             if not is_one_off(request):
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
-                session = SESSIONS.supersede(self._conversation, held, session)
+                session = SESSIONS.supersede(conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
             session = await SESSIONS.start(
                 provider=self.identity.provider,
@@ -139,6 +140,7 @@ class ClaudeCodeProvider:
                 system=system,
                 tools=tools,
                 replaces=session,
+                conversation=conversation,
                 check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
@@ -205,7 +207,7 @@ class ClaudeCodeProvider:
                         owns_session = False
                     if fork and isinstance(event, TurnCompleted):
                         # A finished summary must not wait for CLI shutdown, which still holds the slot.
-                        SESSIONS.retire(session)
+                        SESSIONS.retire(session, conversation=self._conversation)
                         owns_session = False
                     yield event
             except ResultsOutrun as error:
