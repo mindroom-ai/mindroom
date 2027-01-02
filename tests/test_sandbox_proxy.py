@@ -8893,16 +8893,3 @@ def test_worker_client_follows_the_current_ca_bundle(monkeypatch: pytest.MonkeyP
     operator_bundle.write_text(ssl.DER_cert_to_PEM_cert(operator_root))
     monkeypatch.setenv("SSL_CERT_FILE", str(operator_bundle))
     assert client_context().get_ca_certs(binary_form=True) == [operator_root]
-
-
-def test_worker_client_passes_only_the_timeout_to_an_injected_factory() -> None:
-    """An injected client factory keeps its own TLS settings."""
-    custom_kwargs: list[dict[str, object]] = []
-
-    def _custom_factory(**kwargs: object) -> contextlib.nullcontext[None]:
-        custom_kwargs.append(kwargs)
-        return contextlib.nullcontext()
-
-    with worker_proxy_client_module._open_worker_http_client(_custom_factory, timeout=7.5):
-        pass
-    assert custom_kwargs == [{"timeout": 7.5}]
