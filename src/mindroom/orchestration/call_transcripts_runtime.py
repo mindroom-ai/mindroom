@@ -53,6 +53,7 @@ class CallTranscriptsRuntimeCoordinator:
     clock: Callable[[], float] = time.time
     """Wall-clock time, which calls are kept by."""
     entity_is_disabled: Callable[[str], bool] = lambda _: False
+    shutdown_pending: Callable[[], bool] = lambda: False
     _bound: bool = field(default=False, init=False)
     _service: CallTranscriptService | None = field(default=None, init=False)
     _agent_rooms: dict[str, CallRoom] = field(default_factory=dict, init=False)
@@ -65,15 +66,28 @@ class CallTranscriptsRuntimeCoordinator:
 
     def bind_if_ready(self, config: Config, bots: Mapping[str, AgentBot]) -> None:
         """Start the loop, and read and post through the running bots while call transcripts are on."""
-        self._loop.start()
-        if not config.calls.transcripts.enabled and self._service is not None:
-            # Writes under way stop now, and none is sent while call transcripts are off.
-            self._service.cancel_writes()
         self._bound = config.calls.transcripts.enabled and any(bot.running for bot in bots.values())
+        self.apply_published_config(config)
+        self._loop.start()
+
+    def apply_published_config(self, config: Config) -> None:
+        """Invalidate retained media and stop disabled writes as soon as the new config is published."""
+        if self._service is not None:
+            if config.calls.transcripts.enabled:
+                self._service.configure_remote_speakers(config if self._bound and not self.shutdown_pending() else None)
+            else:
+                # Writes under way stop now, and none is sent while call transcripts are off.
+                self._service.cancel_writes()
 
     def unbind(self) -> None:
         """Stop reading and posting through the bots, before any stops or is replaced; calls wait for the next bind."""
         self._bound = False
+        self.retire_remote_speakers()
+
+    def retire_remote_speakers(self) -> None:
+        """Stop optional speaker work without withdrawing ordinary Matrix settlement during API drain."""
+        if self._service is not None:
+            self._service.configure_remote_speakers(None)
 
     async def stop(self) -> None:
         """Unbind the bots, stop the loop and the service, cancelling a pass and the messages being posted.
@@ -148,6 +162,7 @@ class CallTranscriptsRuntimeCoordinator:
                 config_provider=self.config_provider,
                 clock=self.clock,
             )
+            self.apply_published_config(self.config_provider())
         return self._service
 
     async def _has_personal_record(self, room_id: str) -> bool:

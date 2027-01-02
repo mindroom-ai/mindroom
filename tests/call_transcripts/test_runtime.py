@@ -12,6 +12,8 @@ import nio
 import pytest
 
 from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.nemotron import Nemotron
+from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, TranscriptMessage
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
@@ -24,6 +26,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, publish_embedder_health_config
 from mindroom.matrix.personal_room_store import (
     PERSONAL_ROOM_OWNERSHIP_EVENT,
     PersonalRoomAdoption,
@@ -35,8 +38,10 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.startup_errors import PermanentStartupError
+from mindroom.voice.word_times import SpeechWord
 from tests.call_transcripts.test_service import FakeAgentCall, FakeClock, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -895,6 +900,343 @@ async def _stop_capture_with_speech(
 async def _settle_capture(service: CallTranscriptService) -> None:
     await service.tick()
     await asyncio.gather(*service._settling.values())
+
+
+async def _end_timed_capture(service: CallTranscriptService, clock: FakeClock, *, personal_only: bool = False) -> str:
+    """Leave a call with timed remote speech due to settle at the next tick."""
+    call = await service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+    await asyncio.gather(*service._settling.values())
+    clock.advance(5)
+    result = SpeechResult("Hello!", words=(SpeechWord(0, 6, 0.16, 0.9),))
+    with patch("mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe", return_value=result):
+        assert await service.speech(call.id, ANN, audio=_wav(4), started_at=call.started_at, speaker_role="remote")
+    await service.leave(call.id, ANN)
+    await asyncio.gather(*service._settling.values())
+    clock.advance(31)
+    return call.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unbound", "rebound", "enabled"])
+async def test_suspended_external_join_cannot_acquire_new_audio_eligibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A join may finish admission, but audio needs the binding that was eligible before its first await."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = None if change == "enabled" else "/model"
+    clock = FakeClock()
+    runtime = _capture_runtime(paths, config, {"assistant": agent}, clock)
+    runtime.config_provider = lambda: config
+    service = runtime.service()
+    assert service is not None
+    waiting, release = asyncio.Event(), asyncio.Event()
+    verify = service._external.verify
+
+    async def verify_then_wait(room_id: str, user_id: str, *, personal_only: bool | None = None) -> str | None:
+        assistant = await verify(room_id, user_id, personal_only=personal_only)
+        waiting.set()
+        await release.wait()
+        return assistant
+
+    # Pause after the actual Matrix checks, including the private consent check.
+    monkeypatch.setattr(service._external, "verify", verify_then_wait)
+    joining = asyncio.create_task(service.join(ROOM, ANN, source_kind="external", personal_only=True))
+    try:
+        async with asyncio.timeout(5):
+            await waiting.wait()
+            if change == "enabled":
+                config = config.model_copy(deep=True)
+                config.calls.transcripts.nemotron_model_dir = "/model"
+                runtime.apply_published_config(config)
+            else:
+                runtime.unbind()
+                if change == "rebound":
+                    _bind(runtime, config, {"assistant": agent})
+            release.set()
+            call = await joining
+        assert not service._remote_speech.collects(call.id, clock())
+    finally:
+        release.set()
+        joining.cancel()
+        await asyncio.gather(joining, return_exceptions=True)
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lazy", [False, True], ids=["existing", "lazy"])
+async def test_api_shutdown_fences_remote_speakers_without_unbinding_transcripts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lazy: bool,
+) -> None:
+    """API drain drops optional media immediately but leaves ordinary external transcripts available."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.running = True
+    monkeypatch.setattr(orchestrator.fleet, "bots", {"assistant": agent})
+    runtime = orchestrator._call_transcripts_runtime
+    clock = FakeClock()
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    orchestrator._bind_trigger_runtimes()
+    lent = orchestrator.embedded_runtime()
+
+    try:
+        call_id = None
+        if not lazy:
+            service = lent.call_transcripts()
+            assert service is not None
+            call_id = await _end_timed_capture(service, clock, personal_only=True)
+            assert service._remote_speech.collects(call_id, clock())
+        else:
+            assert runtime._service is None
+
+        orchestrator.begin_shutdown()
+        assert orchestrator.running  # The API is still draining, before stop().
+        service = lent.call_transcripts()
+        assert service is not None
+        assert service._remote_speech.lease is None
+
+        with patch.object(runtime, "bind_if_ready", wraps=runtime.bind_if_ready) as bind:
+            orchestrator._bind_trigger_runtimes()
+        bind.assert_not_called()
+        runtime.apply_published_config(config.model_copy(deep=True))
+        assert service._remote_speech.lease is None
+
+        if call_id is None:
+            call_id = await _end_timed_capture(service, clock, personal_only=True)
+        assert not service._remote_speech.collects(call_id, clock())
+        agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+        with patch.object(Nemotron, "__call__", return_value=[(1,)]) as detector:
+            await _settle_capture(service)
+        detector.assert_not_awaited()
+        _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call_id, agent)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_publishing_an_embedder_reload_immediately_discards_remote_audio(tmp_path: Path) -> None:
+    """The new config retires both remote audio and the previous embedder's health writer before any await."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    config.memory.backend = "none"
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    clock = FakeClock()
+    runtime = orchestrator._call_transcripts_runtime
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    _bind(runtime, config, {"assistant": agent})
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call_id = await _end_timed_capture(service, clock, personal_only=True)
+        _bind(runtime, config, {"assistant": agent})
+        assert service._remote_speech.collects(call_id, clock())
+        publish_embedder_health_config(config)
+        previous_writer = capture_embedder_health_recorder(config)
+        new_config = config.model_copy(deep=True)
+        new_config.memory.embedder.config.model = "replacement-model"
+
+        orchestrator._publish_config(ConfigUpdatePlan(new_config=new_config), None)
+
+        assert orchestrator.config is new_config
+        assert not service._remote_speech.collects(call_id, clock())
+        assert not previous_writer.record("stale embedding failure")
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["model-reload", "unavailable"])
+async def test_private_recheck_after_diarization_distinguishes_reload_from_failure(tmp_path: Path, change: str) -> None:
+    """Only a genuine private Matrix failure postpones settlement, not a model-only publication during the read."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    config.calls.transcripts.nemotron_model_dir = "/model"
+    clock = FakeClock()
+    runtime = _capture_runtime(paths, config, {"assistant": agent}, clock)
+    runtime.config_provider = lambda: config
+    checking, release = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def visibility(room_id: str) -> nio.RoomGetVisibilityResponse | nio.RoomGetVisibilityError:
+        nonlocal reads
+        reads += 1
+        if reads == 2:  # Preflight has succeeded; hold the post-inference private check.
+            checking.set()
+            await release.wait()
+            if change == "unavailable":
+                return nio.RoomGetVisibilityError("unavailable")
+        return nio.RoomGetVisibilityResponse(room_id, "private")
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call_id = await _end_timed_capture(service, clock, personal_only=True)
+        agent.client.room_get_visibility.side_effect = visibility
+        with patch.object(Nemotron, "__call__", return_value=[(1,)]) as detector:
+            async with asyncio.timeout(5):
+                await service.tick()
+                await checking.wait()
+                [settling] = service._settling.values()
+                if change == "model-reload":
+                    settings = config.calls.transcripts.model_copy(update={"nemotron_model_dir": None})
+                    config = config.model_copy(update={"calls": CallsConfig(transcripts=settings)})
+                    runtime.apply_published_config(config)
+                release.set()
+                await asyncio.wait([settling])
+            detector.assert_awaited_once()
+        store = CallTranscriptStore(paths.storage_root)
+        pending = store.call(call_id)
+        assert pending is not None
+        assert pending.retry_at == (clock() + 60 if change == "unavailable" else None)
+        assert pending.transcript_done_at is None
+        if pending.retry_at is not None:
+            clock.advance(pending.retry_at - clock())
+        agent.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+        await _settle_capture(service)
+        _assert_capture_posted_once(store, call_id, agent)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_dir", [None, "/model"])
+async def test_temporary_unbind_does_not_restart_native_notes(tmp_path: Path, model_dir: str | None) -> None:
+    """An unrelated bot restart does not abandon a paid notes request, with or without speaker estimates."""
+    paths, clock = test_runtime_paths(tmp_path), FakeClock()
+    config = Config.model_validate(
+        {
+            "models": {"notes": {"provider": "openai", "id": "notes-model"}},
+            "calls": {"transcripts": {"enabled": True, "notes_model": "notes", "nemotron_model_dir": model_dir}},
+        },
+    )
+    before, after = _router(), _router()
+    before.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+    after.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+    runtime = _capture_runtime(paths, config, _bots(before), clock)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write_notes(_transcript: CallTranscript) -> str:
+        started.set()
+        await release.wait()
+        return "Meeting notes"
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call = await service.join(ROOM, ANN)
+        await asyncio.gather(*service._settling.values())
+        clock.advance(5)
+        with patch(
+            "mindroom.call_transcripts.transcriber.SpeechTranscriber.transcribe",
+            return_value=SpeechResult("Hi"),
+        ):
+            assert await service.speech(call.id, ANN, audio=_wav(), started_at=call.started_at)
+        await service.leave(call.id, ANN)
+        clock.advance(31)
+        with patch("mindroom.call_transcripts.notes.ModelNotesWriter.write_notes", side_effect=write_notes) as notes:
+            async with asyncio.timeout(5):
+                await service.tick()
+                await started.wait()
+                [settling] = service._settling.values()
+                runtime.unbind()
+                _bind(runtime, config, _bots(after))
+                release.set()
+                await asyncio.wait([settling])
+                await _settle_capture(service)
+            notes.assert_awaited_once()
+        _assert_capture_posted_once(CallTranscriptStore(paths.storage_root), call.id, after)
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["preflight", "provider", "recheck"])
+async def test_unbinding_during_diarization_does_not_postpone_transcript(  # noqa: PLR0915
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    """A bot restart stops the optional attempt and the next bound check posts plain speech without backoff."""
+    paths, clock = test_runtime_paths(tmp_path), FakeClock()
+    config = Config(calls=CallsConfig(transcripts=CallTranscriptsConfig(enabled=True, nemotron_model_dir="/model")))
+    before, after = _router(), _router()
+    user_id = before.client.user_id
+    events = [
+        {"type": "m.room.create", "state_key": "", "sender": user_id, "content": {"room_version": "11"}},
+        *(
+            {"type": "m.room.member", "state_key": member, "sender": member, "content": {"membership": "join"}}
+            for member in (ANN, user_id)
+        ),
+    ]
+    before.client.room_get_state.side_effect = after.client.room_get_state.side_effect = lambda room_id: (
+        nio.RoomGetStateResponse(events=events, room_id=room_id)
+    )
+    before.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+    after.client.room_send.return_value = nio.RoomSendResponse("$sent", ROOM)
+    runtime = _capture_runtime(paths, config, _bots(before), clock)
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_unbind() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def detect(*_args: object) -> list[tuple[int]]:
+        if phase == "provider":
+            await wait_for_unbind()
+        return [(1,)]
+
+    checks = 0
+
+    async def room_state(room_id: str) -> nio.RoomGetStateResponse:
+        nonlocal checks
+        checks += 1
+        if (phase, checks) in {("preflight", 1), ("recheck", 2)}:
+            await wait_for_unbind()
+        return nio.RoomGetStateResponse(events=events, room_id=room_id)
+
+    try:
+        service = runtime.service()
+        assert service is not None
+        call_id = await _end_timed_capture(service, clock)
+        before.client.room_get_state.side_effect = room_state
+        with patch.object(Nemotron, "__call__", side_effect=detect) as infer:
+            async with asyncio.timeout(5):
+                await service.tick()
+                await started.wait()
+                [settling] = service._settling.values()
+                runtime.unbind()
+                if phase != "provider":
+                    _bind(runtime, config, _bots(after))  # Rebind before the old Matrix read unwinds.
+                await asyncio.wait([settling])
+            assert infer.await_count == (phase != "preflight")
+        assert stopped.is_set()
+        store = CallTranscriptStore(paths.storage_root)
+        assert (pending := store.call(call_id)) is not None
+        assert pending.retry_at is None
+        assert pending.transcript_done_at is None
+
+        if phase == "provider":
+            _bind(runtime, config, _bots(after))
+        await _settle_capture(service)
+        _assert_capture_posted_once(store, call_id, after)
+        after.client.room_get_state.assert_awaited()
+        [transcript] = [
+            send.kwargs["content"][CALL_TRANSCRIPT_CONTENT_KEY]
+            for send in after.client.room_send.await_args_list
+            if CALL_TRANSCRIPT_CONTENT_KEY in send.kwargs["content"]
+        ]
+        assert transcript["turns"] == [{"sender": ANN, "text": "Hello!", "speaker": "others", "offset_seconds": 0}]
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

@@ -1383,6 +1383,19 @@
           "description": "Send verified active native-call participant display names as speech-to-text vocabulary hints",
           "title": "Participant Name Hints",
           "type": "boolean"
+        },
+        "nemotron_model_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Absolute path to the local NVIDIA Nemotron 3 model for post-meeting remote speaker labels",
+          "title": "Nemotron Model Dir"
         }
       },
       "title": "CallTranscriptsConfig",
@@ -1457,7 +1470,8 @@
             "notes_model": null,
             "languages": [],
             "ogg_opus_uploads": false,
-            "participant_name_hints": false
+            "participant_name_hints": false,
+            "nemotron_model_dir": null
           },
           "description": "Transcripts of calls between people in rooms with a MindRoom account"
         }
@@ -8179,6 +8193,7 @@
         "transcripts": {
           "enabled": false,
           "languages": [],
+          "nemotron_model_dir": null,
           "notes_model": null,
           "ogg_opus_uploads": false,
           "participant_name_hints": false

@@ -535,6 +535,7 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             entity_is_disabled=self.fleet.is_disabled,
+            shutdown_pending=self._shutdown_pending,
         )
         self._runtime_binders = (
             self._external_trigger_runtime,
@@ -1090,7 +1091,7 @@ class _MultiAgentOrchestrator:
     def _bind_trigger_runtimes(self) -> None:
         """Bind external-trigger, computer, and call-transcript work once their targets run, never after shutdown began."""
         # The call-transcript binder starts a polling loop even with an empty fleet.
-        if self.no_matrix or not self.running:
+        if self.no_matrix or not self.running or self._shutdown_pending():
             return
         for binder in self._runtime_binders:
             binder.bind_if_ready(self.config, self.agent_bots)
@@ -1261,6 +1262,7 @@ class _MultiAgentOrchestrator:
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged, new_config)
+        self._call_transcripts_runtime.apply_published_config(new_config)
         handle_embedder_config_reload(current_config, new_config, self.runtime_paths)
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
@@ -2135,6 +2137,7 @@ class _MultiAgentOrchestrator:
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self._stopping = True
+        self._call_transcripts_runtime.retire_remote_speakers()
         for bot in self.agent_bots.values():
             bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()

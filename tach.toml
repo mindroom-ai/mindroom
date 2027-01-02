@@ -12146,8 +12146,13 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.voice.word_times"
+depends_on = []
+
+[[modules]]
 path = "mindroom.voice.handler"
 depends_on = [
+    "mindroom.voice.word_times",
     "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.constants",

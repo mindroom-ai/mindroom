@@ -445,11 +445,13 @@ calls:
 | `calls.transcripts.languages` | list of language codes | `[]` | Hints for speech-to-text; only the first is sent. |
 | `calls.transcripts.ogg_opus_uploads` | bool | `false` | Accept the mono Ogg/Opus upload profile as well as WAV. Enable only after verifying that your configured STT endpoint accepts it. |
 | `calls.transcripts.participant_name_hints` | bool | `false` | Send eligible native-call participant display names as vocabulary hints to the speech-to-text provider. |
+| `calls.transcripts.nemotron_model_dir` | absolute path | unset | Opt in to [local remote speaker estimates](#local-remote-speaker-estimates) for completed external meetings. |
 
 Speech-to-text uses the voice-message settings under [`voice.stt`](voice.md#configuration-reference), by default OpenAI's `gpt-transcribe` with the `openai` credential, whether or not `voice.enabled` is on.
 When name hints are enabled, MindRoom combines them with any operator vocabulary in `voice.stt.extra_kwargs.prompt` using the same voice STT prompt support. Models without prompt support, such as `gpt-4o-transcribe-diarize`, do not receive it.
 Changes to these settings apply to the next stretch of speech or call, without a restart.
-Turning `calls.transcripts.enabled` off stops all reading and posting in Matrix for calls at once and changes nothing else, except that a call not heard from for a day ends then, and a message still not posted a day after its call's end is dropped along with the call's lines.
+Turning `calls.transcripts.enabled` off stops all reading and posting in Matrix for calls at once.
+While disabled, a call not heard from for a day ends then, and a message still not posted a day after its call's end is dropped along with the call's lines.
 Turned back on within that day, calls carry on as usual: a call nobody checked in to for a minute, as nobody can while it is off, ends at its last check-in and posts its message.
 Configuration loading fails with `calls.transcripts.notes_model references unknown model: <name>` when the notes model is not in `models`.
 MindRoom Chat finds MindRoom as it does for [worker computers](tools/worker-computer.md) and signs in with a client session, so the homeserver must bind OpenID tokens to this deployment (see [Token Binding](connections-portal.md#token-binding)), and Chat's origin must be in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`; otherwise calls go on without transcripts.
@@ -541,9 +543,8 @@ The recording is transcribed in the selected Matrix room, so choose a private as
 The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
 External capture posts to unencrypted rooms only.
 Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
-Remote audio is labeled **Others** unless it carries an anonymous estimate such as **Speaker 2**.
-These labels apply only within that call and do not identify anyone, including the recorder or a named Matrix account.
-The built-in transcriber does not estimate speakers.
+Live remote audio from the built-in transcriber is labeled **Others**.
+A completed transcript can carry anonymous estimates such as **Speaker 2** with [local remote speaker estimates](#local-remote-speaker-estimates) enabled.
 Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
 Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
 
@@ -569,6 +570,77 @@ For clients:
 - Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 - A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
 - Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.
+
+### Local remote speaker estimates
+
+With the model configured when an external capture starts, MindRoom can label the remote track in its final transcript and notes after the usual 30-second upload grace, adding at most three minutes for speaker analysis.
+That is usually under a minute for a 15-minute meeting and about two and a half minutes for an hour on a desktop CPU.
+Labels apply only within one call and do not identify anyone; the microphone and native Matrix calls are unaffected.
+The pass uses up to four CPU threads without a model service or token, and never writes the remote audio to disk.
+The original STT provider still handles transcription and must already return compatible word times for the remote track.
+An endpoint that returns only text cannot produce speaker labels, even if the underlying speech model supports word timing.
+Every timed word gets its most likely speaker, including during overlap, so a label is a best guess and can be wrong when people talk at once.
+A word without a time stays with the speaker before it.
+Clips without any word times, unsupported audio, and an unavailable or busy analyzer leave the affected text under **Others** instead of dropping words or retrying transcription.
+If the analyzer cannot run, for example because a model file or package is missing, MindRoom logs `call_remote_speaker_worker_failed`.
+The pass is limited to 60 minutes of remote audio and 128 MiB per call, with 256 MiB shared across calls.
+Remote audio expires after two hours in a live call or four minutes after the call ends, even if delivery must be retried.
+Restart, reload, or disable clears retained audio without discarding the transcribed text.
+
+The exact CPU stack below was verified on arm64 macOS in a fresh, dedicated MindRoom environment with no MindRoom extras.
+Run this recipe from the root of a separate MindRoom source checkout with no existing `.venv`.
+The worker runs that interpreter in isolated mode (`-I`), so it cannot see packages installed with `--user` or exposed through `PYTHONPATH`.
+
+```bash
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+test ! -e .venv && test ! -L .venv &&
+  uv sync --frozen --no-dev &&
+  uv pip install --python .venv/bin/python --no-build \
+    'av==19.0.2' 'numpy==2.4.5' 'scipy==1.17.1' 'torch==2.12.1' 'transformers==5.27.1' &&
+  uv pip check --python .venv/bin/python
+```
+
+Do not apply these pins to an existing environment or downgrade its packages.
+For example, the `sentence-transformers` extra can install a version of `torchvision` that requires a newer PyTorch than this recipe pins.
+For a different platform or an install with extras, resolve MindRoom, all desired extras, and the worker dependencies together using a compatible CPU PyTorch wheel, then run `uv pip check --python .venv/bin/python` before starting MindRoom.
+
+Prepare the three public files from [NVIDIA Nemotron-3-Diarization revision `52a432672732425e4c19765b9fec9b5810e6f4ba`](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba), licensed under [OpenMDW 1.1](https://openmdw.ai/license/1-1/).
+The weights are 396,954,592 bytes (about 379 MiB); MindRoom never downloads them itself.
+Use a dedicated directory with only these three regular files, owned by a trusted operator and not writable by untrusted users.
+This download uses no Hugging Face account or token.
+
+```bash
+model_dir="$HOME/models/nemotron-3-diarization"
+mkdir -p "$model_dir" && cd "$model_dir" || exit 1
+base=https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba
+for file in config.json processor_config.json model.safetensors; do
+  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --output "$file" "$base/$file" || exit 1
+done
+shasum -a 256 -c <<'CHECKSUMS'
+dd795ec07ffa09acf18d231aa3fa8642aa5c521760953754e02559a7413b6873  config.json
+91726746788a024a2f0f2f699a6c3667f0d74e6a0e9288fc44fe3018e23af68e  processor_config.json
+c074d86335b3b794f8fa5edc25594558f128bdb3914d27806a3a5a2e44963cb6  model.safetensors
+CHECKSUMS
+```
+
+Set the absolute directory path and configure a Whisper-compatible STT endpoint that accepts the `verbose_json` word-timestamp request and returns `words` entries with `word`, `start`, and `end` in seconds.
+For example, add the following to a configuration already supplying credentials for `whisper-1`.
+The `voice.stt` settings also apply to regular voice messages.
+Enable [Ogg/Opus uploads](#speech-upload-formats) only if your STT endpoint accepts them.
+
+```yaml
+calls:
+  transcripts:
+    enabled: true
+    nemotron_model_dir: /home/mindroom/models/nemotron-3-diarization
+voice:
+  stt:
+    model: whisper-1
+    extra_kwargs:
+      response_format: verbose_json
+      "timestamp_granularities[]": [word]
+```
 
 ## Server requirements
 

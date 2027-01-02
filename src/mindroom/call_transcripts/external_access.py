@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.call_transcripts import access
@@ -91,27 +92,36 @@ class ExternalAccess:
         access.require_poster(evidence.poster_may_post, message="MindRoom cannot post messages in this room.")
         return None
 
-    async def require(self, call: StoredCall, *, viewer_id: str | None = None) -> StoredCall:
+    async def require(
+        self,
+        call: StoredCall,
+        *,
+        viewer_id: str | None = None,
+        deadline: float | None = None,
+    ) -> StoredCall:
         """Verify the pinned recorder and consent mode; confirmed loss ends capture, even after Stop."""
         assert call.owner_user_id is not None
-        if not call.privacy_revoked:
-            evidence = await self._room.external_room(call.room_id, call.owner_user_id, viewer_id=viewer_id)
-            # A viewer's departure refuses that read, not the recorder's capture.
-            if viewer_id is not None and evidence is not None and not evidence.viewer_joined:
-                raise CallRefusedError(code="not-found", message=access.NOT_IN_ROOM)
-            try:
-                await self._verify(
-                    call.room_id,
-                    call.owner_user_id,
-                    evidence,
-                    personal_only=call.private_assistant_user_id is not None,
-                    expected_assistant=call.private_assistant_user_id,
-                )
-            except CallRefusedError as refusal:
-                if refusal.code in {"forbidden", "not-found"}:
-                    await self._revoke(call)
-                raise
-        return await self.require_unrevoked(call)
+        async with asyncio.timeout_at(deadline) as budget:
+            if not call.privacy_revoked:
+                evidence = await self._room.external_room(call.room_id, call.owner_user_id, viewer_id=viewer_id)
+                # A viewer's departure refuses that read, not the recorder's capture.
+                if viewer_id is not None and evidence is not None and not evidence.viewer_joined:
+                    raise CallRefusedError(code="not-found", message=access.NOT_IN_ROOM)
+                try:
+                    await self._verify(
+                        call.room_id,
+                        call.owner_user_id,
+                        evidence,
+                        personal_only=call.private_assistant_user_id is not None,
+                        expected_assistant=call.private_assistant_user_id,
+                    )
+                except CallRefusedError as refusal:
+                    if refusal.code in {"forbidden", "not-found"}:
+                        # A known revocation is mandatory, not optional work that can time out into a send.
+                        budget.reschedule(None)
+                        await self._revoke(call)
+                    raise
+            return await self.require_unrevoked(call)
 
     async def require_unrevoked(self, call: StoredCall) -> StoredCall:
         """Recheck the durable external decision before handing off more content, without a Matrix read."""

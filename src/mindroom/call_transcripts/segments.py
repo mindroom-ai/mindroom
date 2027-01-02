@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mindroom.voice.word_times import SpeechWord
 
 __all__ = ["MAX_REMOTE_SPEAKER", "SpeechResult", "SpeechSegment", "validated_segments"]
 
@@ -28,6 +32,7 @@ class SpeechResult:
 
     text: str
     segments: tuple[SpeechSegment, ...] = ()
+    words: tuple[SpeechWord, ...] = ()
 
 
 def validated_segments(result: SpeechResult, *, seconds: float) -> tuple[SpeechSegment, ...]:

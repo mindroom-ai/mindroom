@@ -519,7 +519,15 @@ async def test_speech_keeps_opt_ins_bound_to_its_stt_endpoint_during_reload(
             published = replacement
             router.gate.set()
 
-        voice_stt.assert_awaited_once_with(audio, original, paths, mime_type=mime_type, language=None, prompt="Ann")
+        voice_stt.assert_awaited_once_with(
+            audio,
+            original,
+            paths,
+            mime_type=mime_type,
+            language=None,
+            prompt="Ann",
+            word_timing_seconds=None,
+        )
         assert not service.accepts_ogg_opus()
         voice_stt.reset_mock()
         with pytest.raises(CallRefusedError) as refused:
@@ -529,7 +537,15 @@ async def test_speech_keeps_opt_ins_bound_to_its_stt_endpoint_during_reload(
 
         wav = _wav()
         await service.speech(call.id, ANN, audio=wav, started_at=clock() - 3)
-        voice_stt.assert_awaited_once_with(wav, replacement, paths, mime_type="audio/wav", language=None, prompt=None)
+        voice_stt.assert_awaited_once_with(
+            wav,
+            replacement,
+            paths,
+            mime_type="audio/wav",
+            language=None,
+            prompt=None,
+            word_timing_seconds=None,
+        )
     finally:
         if router.gate is not None:
             router.gate.set()

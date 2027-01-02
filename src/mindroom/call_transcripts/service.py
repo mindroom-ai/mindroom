@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -19,9 +20,12 @@ from mindroom.ai_policy import retained_destination
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts import access
 from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.diarization import RemoteClip
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
 from mindroom.call_transcripts.hints import participant_prompt
+from mindroom.call_transcripts.nemotron import Nemotron
 from mindroom.call_transcripts.ogg_opus import InvalidOggOpusError, OggOpusTooLongError, ogg_opus_seconds
+from mindroom.call_transcripts.remote_speech import RemoteSpeech
 from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, validated_segments
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.logging_config import get_logger
@@ -29,6 +33,7 @@ from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from threading import Event
 
     from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.segments import SpeechResult
@@ -81,6 +86,8 @@ _SPEAKING_RETRY_AFTER_SECONDS = 3
 # written. A slot whose audio is still arriving stays held, so nobody has more than one upload's audio arriving at once.
 _UPLOAD_SLOT_SECONDS = 25.0
 _TRANSCRIBE_TIMEOUT_SECONDS = 60.0
+# Enough for an hour of remote audio on a desktop CPU; shorter meetings finish sooner.
+_REMOTE_PASS_SECONDS = 180.0
 # Notes not written in this long count as failed notes, so a model that never answers holds up no other call for long.
 _NOTES_TIMEOUT_SECONDS = 90.0
 _MIN_TICK_SECONDS = 1.0
@@ -367,6 +374,7 @@ class _Transcriber(Protocol):
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Return what was said in ``audio``, None when it could not be transcribed."""
         ...
@@ -415,6 +423,8 @@ class CallTranscriptService:
         self._settling: dict[str, asyncio.Task[None]] = {}
         """Each call's one task making its Matrix writes, by call, so no call's writes wait for another's."""
         self._written_notes: dict[str, str] = {}
+        self._remote_speech = RemoteSpeech(max_clips=Nemotron.MAX_CLIPS, max_media_seconds=Nemotron.MAX_MEDIA_SECONDS)
+        self._remote_speaker_passes: set[asyncio.Task[None]] = set()
 
     def accepts_ogg_opus(self) -> bool:
         """Whether the operator has enabled Ogg/Opus for the currently configured STT endpoint."""
@@ -441,6 +451,7 @@ class CallTranscriptService:
         check_in = live if live is not None and live.source_kind == "native" else None
         assert not personal_only or source_kind == "external"
         assistant = None
+        lease = self._remote_speech.lease
         if source_kind == "external":
             assistant = await self._external.verify(room_id, user_id, personal_only=personal_only)
             may_post = True  # External admission has already checked both writers.
@@ -469,6 +480,8 @@ class CallTranscriptService:
             )
             await asyncio.to_thread(self._store.record_presence, call.id, user_id, at=now)
             if started:
+                if source_kind == "external":
+                    self._remote_speech.begin(call.id, now, lease)
                 logger.info("call_transcript_call_started", room_id=room_id, call_id=call.id)
             self._settle(call, now)
             return _call_view(call, await self._present(call, now))
@@ -565,6 +578,7 @@ class CallTranscriptService:
                     user for user, checked_in_at in present.items() if now - checked_in_at <= _PRESENCE_SECONDS
                 )
                 prompt = participant_prompt(user_id, active, name_for)
+            word_times = speaker_role == "remote" and self._remote_speech.collects(call.id, now)
             self._speaking.append(call.id)
         try:
             result = await self._transcribe(
@@ -575,6 +589,7 @@ class CallTranscriptService:
                 seconds=seconds,
                 mime_type=mime_type,
                 prompt=prompt,
+                word_times=word_times,
             )
             if result is not None and result.text == "":
                 # Speech-to-text heard no words: nothing is missing from the transcript, so there is no gap either.
@@ -614,7 +629,14 @@ class CallTranscriptService:
                         text=result.text,
                         speaker_role=speaker_role,
                     )
-                line = await run_coroutine_until_complete(write)
+
+                async def commit_and_retain() -> StoredLine | None:
+                    line = await write
+                    if word_times and line is not None and result is not None and not segments:
+                        self._remote_speech.retain(RemoteClip(line, audio, result.words), self._clock())
+                    return line
+
+                line = await run_coroutine_until_complete(commit_and_retain())
         finally:
             # In flight through the whole commit, even if the upload request is cancelled during the write.
             self._speaking.remove(call.id)
@@ -694,8 +716,10 @@ class CallTranscriptService:
             people.add(view.paused_by)
         names = await self._room.display_names(room_id, people)
         if viewer_id is None:
-            await self._external.require_unrevoked(call)
-        elif (await self._external.require(call, viewer_id=viewer_id)).ended_at is not None:
+            fresh = await self._external.require_unrevoked(call)
+        else:
+            fresh = await self._external.require(call, viewer_id=viewer_id)
+        if fresh.ended_at is not None:
             return LiveCall(call=None, lines=(), names={})
         return LiveCall(call=view, lines=lines, names=dict.fromkeys(people) if names is None else names)
 
@@ -706,6 +730,7 @@ class CallTranscriptService:
         calls, and starts each call's writes in its one task, so no slow write holds up another call or the next check.
         Returns the seconds to wait before the next tick: at most 15, less when a transcript message falls due sooner.
         """
+        self._remote_speech.expire(self._clock())
         due: list[float] = []
         for call in await asyncio.to_thread(self._store.calls):
             try:
@@ -752,8 +777,19 @@ class CallTranscriptService:
             ended_before=now - _GIVE_UP_AFTER_SECONDS,
         )
 
+    def configure_remote_speakers(self, config: Config | None) -> None:
+        """Apply the runtime's effective binding; only it can grant eligibility, never the live config reader."""
+        settings = None if config is None else config.calls.transcripts
+        directory = settings.nemotron_model_dir if settings is not None and settings.enabled else None
+        provider = None if directory is None else Nemotron(directory)
+        if self._remote_speech.configure(config, provider):
+            # Only pre-notes work is optional. Paid notes and a confirmed revocation have their own lifetimes.
+            for task in self._remote_speaker_passes:
+                task.cancel()
+
     def cancel_writes(self) -> None:
         """Cancel the calls' Matrix writes in progress at once: each is made after the next start, and posted once."""
+        self._remote_speech.configure(None, None)
         for task in self._settling.values():
             task.cancel()
 
@@ -768,24 +804,25 @@ class CallTranscriptService:
 
         Returns the call as it is then, None if it is gone.
         """
-        async with self._room_lock(call.room_id):
-            now = self._clock()
-            fresh = await asyncio.to_thread(self._store.call, call.id)
-            if fresh is None:
-                return None
-            if fresh.ended_at is None:
-                fresh = await self._end_if_empty(fresh, now)
-            reason = self._lost_cause(fresh, now)
-            if (reason is not None or _past_a_day(fresh, now)) and (task := self._settling.get(fresh.id)) is not None:
-                # A write still under way, such as a stalled upload or row edit, is stopped before the message is given
-                # up, and at the day's end whatever it is.
+        while True:
+            async with self._room_lock(call.room_id):
+                now = self._clock()
+                fresh = await asyncio.to_thread(self._store.call, call.id)
+                if fresh is None:
+                    return None
+                if fresh.ended_at is None:
+                    fresh = await self._end_if_empty(fresh, now)
+                reason = self._lost_cause(fresh, now)
+                task = self._settling.get(fresh.id) if reason is not None or _past_a_day(fresh, now) else None
+                if task is None:
+                    if reason is not None:
+                        await self._finish(fresh, given_up=reason)
+                        fresh = await self._fresh(fresh.id)
+                    self._settle(fresh, now)
+                    return fresh
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            if reason is not None:
-                await self._finish(fresh, given_up=reason)
-                fresh = await self._fresh(fresh.id)
-            self._settle(fresh, now)
-            return fresh
+            # Stop the write before giving up, but let any accepted revocation take the lock while it drains.
+            await asyncio.gather(task, return_exceptions=True)
 
     def _lost_cause(self, call: StoredCall, now: float) -> str | None:
         """Return why the ended call's pending message can no longer be posted, None if it still can be."""
@@ -825,7 +862,10 @@ class CallTranscriptService:
 
     async def _end(self, call: StoredCall) -> StoredCall:
         """End a live call when it was last heard from; return it ended."""
-        await asyncio.to_thread(self._store.end_call, call.id, at=await self._last_heard(call))
+        ended_at = await self._last_heard(call)
+        # Fail closed for audio: the transaction can commit even if its await is cancelled.
+        self._remote_speech.end(call.id, ended_at)
+        await asyncio.to_thread(self._store.end_call, call.id, at=ended_at)
         logger.info("call_transcript_call_ended", room_id=call.room_id, call_id=call.id)
         return await self._fresh(call.id)
 
@@ -927,6 +967,7 @@ class CallTranscriptService:
         seconds: float,
         mime_type: str,
         prompt: str | None = None,
+        word_times: bool = False,
     ) -> SpeechResult | None:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
@@ -944,6 +985,7 @@ class CallTranscriptService:
                     seconds=seconds,
                     mime_type=mime_type,
                     prompt=prompt,
+                    word_times=word_times,
                 )
         except TimeoutError:
             logger.warning("call_transcript_transcription_timed_out", call_id=call_id, seconds=seconds)
@@ -992,12 +1034,14 @@ class CallTranscriptService:
                     return
                 await self._settle_step(call, attempt_at)
         except CallRefusedError as refusal:
+            self._remote_speech.discard(call_id)
             assert call is not None
             if refusal.code == "unavailable":
                 await self._postpone(call, reason="external-destination-unavailable", attempt_at=attempt_at)
             else:
                 self._written_notes.pop(call_id, None)
         except Exception:
+            self._remote_speech.discard(call_id)
             logger.exception("call_transcript_write_failed", call_id=call_id)
             if call is not None:
                 await self._postpone(call, reason="error", attempt_at=attempt_at)
@@ -1056,7 +1100,7 @@ class CallTranscriptService:
             lines = await asyncio.to_thread(self._store.lines, call.id)
         external = call.source_kind == "external"
         if external:
-            await self._external.require(call)
+            lines = await self._with_remote_speakers(call, lines)
         duration = round(call.ended_at - call.started_at)
         turns = _turns(lines, started_at=call.started_at if external else None, duration=duration)
         if not turns and all(line.reason != "not-transcribed" for line in lines):
@@ -1105,6 +1149,74 @@ class CallTranscriptService:
             transcript=transcript,
         )
         await self._post_message(call, message, with_notes=notes is not None)
+
+    async def _with_remote_speakers(self, call: StoredCall, lines: list[StoredLine]) -> list[StoredLine]:
+        """Authorize external settlement, scoping lifecycle cancellation to the optional pre-notes attempt."""
+        lease = self._remote_speech.lease
+        if lease is None or not self._remote_speech.prepare_settlement(call.id, self._clock()):
+            await self._external.require(call)
+            return lines
+        # Cover both Matrix checks, not just inference: invalidation is not a failed write.
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._remote_speaker_passes.add(owner)
+        try:
+            return await self._run_remote_speaker_pass(call, lines, lease)
+        finally:
+            self._remote_speaker_passes.discard(owner)
+
+    async def _run_remote_speaker_pass(
+        self,
+        call: StoredCall,
+        lines: list[StoredLine],
+        lease: Event,
+    ) -> list[StoredLine]:
+        """Authorize external settlement, with a bounded optional speaker pass outside the room lock."""
+        assert call.ended_at is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _REMOTE_PASS_SECONDS
+        splits = None
+        try:
+            await self._external.require(call, deadline=deadline)
+            async with asyncio.timeout_at(deadline):
+                splits = await self._remote_speech.infer(call.id, lines, self._clock)
+            if splits is None:
+                return lines  # No inference ran; the preflight already authorized ordinary publication.
+        except TimeoutError:
+            pass
+        finally:
+            self._remote_speech.discard(call.id)
+
+        # The ordinary pre-notes authorization also rechecks the audience after inference, even on fallback.
+        await self._external.require(call)
+        if not splits or loop.time() >= deadline:
+            return lines
+        try:
+            async with asyncio.timeout_at(deadline) as budget, self._room_lock(call.room_id):
+                fresh = await self._external.require_unrevoked(call)
+                if not self._transcript_due(fresh, self._clock()) or _past_a_day(fresh, self._clock()):
+                    return lines
+                # The bounded transaction owns its deadline once started, so a successful commit always supplies
+                # the lines used for the first send. Lifecycle cancellation still drains it without sending.
+                store_deadline = time.monotonic() + (deadline - loop.time())
+                budget.reschedule(None)
+                updated = await run_coroutine_until_complete(
+                    asyncio.to_thread(
+                        self._store.replace_remote_speech,
+                        call.id,
+                        ended_at=call.ended_at,
+                        originals=lines,
+                        splits=splits,
+                        deadline=store_deadline,
+                        retired=lease,
+                    ),
+                )
+                return lines if updated is None else updated
+        except TimeoutError:
+            pass
+        except sqlite3.Error:
+            logger.warning("call_remote_speaker_write_failed")
+        return lines
 
     async def _post_message(self, call: StoredCall, message: TranscriptMessage, *, with_notes: bool) -> None:
         """Post the call's message and finish it, or hold it a minute; notes then title the row's thread."""
@@ -1158,6 +1270,7 @@ class CallTranscriptService:
         ``event_id`` is the transcript linked from the row, if any; ``given_up`` explains a delivery abandoned.
         Once begun it is completed, its log included, though its task is cancelled meanwhile.
         """
+        self._remote_speech.discard(call.id)
 
         async def finish() -> None:
             speech_seconds = await asyncio.to_thread(
@@ -1180,8 +1293,15 @@ class CallTranscriptService:
 
     async def _revoke_external(self, call: StoredCall) -> None:
         """Finish a revoked capture durably under the room lock, even after Stop."""
-        async with self._room_lock(call.room_id):
-            await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
+        # Once loss of access is confirmed, recording that decision is no longer optional.
+        if (owner := asyncio.current_task()) is not None:
+            self._remote_speaker_passes.discard(owner)
+
+        async def revoke() -> None:
+            async with self._room_lock(call.room_id):
+                await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
+
+        await run_coroutine_until_complete(revoke())
 
     async def _call_for(
         self,

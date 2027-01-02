@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.schema_hints import dashboard_hint
@@ -174,6 +175,13 @@ class CascadedCallProfile(_CallProfileBase):
 CallProfile = Annotated[RealtimeCallProfile | LiveCallProfile | CascadedCallProfile, Field(discriminator="backend")]
 
 
+def _absolute_model_directory(value: str) -> str:
+    if not Path(value).is_absolute() or "\x00" in value:
+        msg = "Nemotron model directory must be an absolute path"
+        raise ValueError(msg)
+    return value
+
+
 class CallTranscriptsConfig(BaseModel):
     """Transcripts of calls between people, with notes when the call ends."""
 
@@ -196,6 +204,10 @@ class CallTranscriptsConfig(BaseModel):
     participant_name_hints: bool = Field(
         default=False,
         description="Send verified active native-call participant display names as speech-to-text vocabulary hints",
+    )
+    nemotron_model_dir: Annotated[str, AfterValidator(_absolute_model_directory)] | None = Field(
+        default=None,
+        description="Absolute path to the local NVIDIA Nemotron 3 model for post-meeting remote speaker labels",
     )
 
 
