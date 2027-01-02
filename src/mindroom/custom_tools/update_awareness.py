@@ -19,8 +19,6 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mindroom.constants import RuntimePaths
 
 __all__ = ["UpdateAwarenessTools"]
@@ -152,10 +150,9 @@ def _refresh_release_cache(
     previous: _ReleaseCacheRecord | None,
     *,
     now: float,
-    fetch_latest_version: Callable[[], str],
 ) -> _ReleaseCacheRecord:
     try:
-        latest_version = _normalize_version(fetch_latest_version())
+        latest_version = _fetch_latest_mindroom_version()
         record = _ReleaseCacheRecord(
             checked_at=now,
             latest_version=latest_version,
@@ -177,7 +174,6 @@ def _release_cache_record(
     runtime_paths: RuntimePaths,
     *,
     now: float,
-    fetch_latest_version: Callable[[], str],
 ) -> _ReleaseCacheRecord:
     path = _cache_path(runtime_paths)
     with _CACHE_LOCK:
@@ -191,12 +187,7 @@ def _release_cache_record(
             _MEMORY_CACHE[path] = record
         if record is not None and _cache_is_fresh(record, now):
             return record
-        return _refresh_release_cache(
-            path,
-            record,
-            now=now,
-            fetch_latest_version=fetch_latest_version,
-        )
+        return _refresh_release_cache(path, record, now=now)
 
 
 def _update_available(current_version: str, latest_version: str | None) -> bool | None:
@@ -205,18 +196,9 @@ def _update_available(current_version: str, latest_version: str | None) -> bool 
     return Version(current_version) < Version(latest_version)
 
 
-def _mindroom_release_status(
-    runtime_paths: RuntimePaths,
-    *,
-    now: float | None = None,
-    fetch_latest_version: Callable[[], str] = _fetch_latest_mindroom_version,
-) -> _MindRoomReleaseStatus:
+def _mindroom_release_status(runtime_paths: RuntimePaths) -> _MindRoomReleaseStatus:
     """Resolve installed and daily-cached published MindRoom versions."""
-    record = _release_cache_record(
-        runtime_paths,
-        now=time.time() if now is None else now,
-        fetch_latest_version=fetch_latest_version,
-    )
+    record = _release_cache_record(runtime_paths, now=time.time())
     current_version = _current_mindroom_version()
     return _MindRoomReleaseStatus(
         current_version=current_version,

@@ -7,14 +7,16 @@ from importlib.metadata import PackageNotFoundError
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import httpx
+
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools import update_awareness
 from mindroom.custom_tools.update_awareness import (
     _RELEASE_CACHE_TTL_SECONDS,
     UpdateAwarenessTools,
     _current_mindroom_version,
     _mindroom_release_status,
     _MindRoomReleaseStatus,
-    _ReleaseLookupError,
 )
 from mindroom.tool_system.toolkits import adapt_toolkit
 
@@ -41,19 +43,23 @@ def test_current_version_is_unknown_when_distribution_metadata_is_missing() -> N
         assert _current_mindroom_version() == "unknown"
 
 
+def _pypi_response(version: str) -> httpx.Response:
+    return httpx.Response(200, json={"info": {"version": version}}, request=httpx.Request("GET", "https://pypi.org"))
+
+
 def test_release_status_uses_persistent_cache_within_daily_ttl(tmp_path: Path) -> None:
     """A successful lookup should be reused until the daily TTL expires."""
     runtime_paths = _runtime_paths(tmp_path)
-    fetches: list[str] = []
 
-    def fetch_latest() -> str:
-        fetches.append("fetch")
-        return "2.0.0"
-
-    with patch("mindroom.custom_tools.update_awareness.installed_distribution_version", return_value="1.0.0"):
-        first = _mindroom_release_status(runtime_paths, now=1000, fetch_latest_version=fetch_latest)
-        with patch.dict("mindroom.custom_tools.update_awareness._MEMORY_CACHE", clear=True):
-            second = _mindroom_release_status(runtime_paths, now=2000, fetch_latest_version=fetch_latest)
+    with (
+        patch.object(update_awareness, "installed_distribution_version", return_value="1.0.0"),
+        patch.object(update_awareness, "time") as clock,
+        patch.object(httpx, "get", return_value=_pypi_response("  v2.0.0  ")) as fetch,
+    ):
+        clock.time.side_effect = [1000, 2000]
+        first = _mindroom_release_status(runtime_paths)
+        with patch.dict(update_awareness._MEMORY_CACHE, clear=True):
+            second = _mindroom_release_status(runtime_paths)
 
     assert (
         first
@@ -65,7 +71,7 @@ def test_release_status_uses_persistent_cache_within_daily_ttl(tmp_path: Path) -
             release_check_succeeded=True,
         )
     )
-    assert fetches == ["fetch"]
+    fetch.assert_called_once()
     cache_payload = json.loads((runtime_paths.storage_root / "cache" / "update_awareness.json").read_text())
     assert cache_payload == {
         "checked_at": 1000,
@@ -77,16 +83,17 @@ def test_release_status_uses_persistent_cache_within_daily_ttl(tmp_path: Path) -
 def test_release_status_refreshes_after_daily_ttl(tmp_path: Path) -> None:
     """An expired cached release should trigger one new lookup."""
     runtime_paths = _runtime_paths(tmp_path)
-    versions = iter(("1.0.0", "1.1.0"))
 
-    with patch("mindroom.custom_tools.update_awareness.installed_distribution_version", return_value="1.0.0"):
-        first = _mindroom_release_status(runtime_paths, now=1000, fetch_latest_version=lambda: next(versions))
-        refreshed = _mindroom_release_status(
-            runtime_paths,
-            now=1000 + _RELEASE_CACHE_TTL_SECONDS + 1,
-            fetch_latest_version=lambda: next(versions),
-        )
+    with (
+        patch.object(update_awareness, "installed_distribution_version", return_value="1.0.0"),
+        patch.object(update_awareness, "time") as clock,
+        patch.object(httpx, "get", side_effect=[_pypi_response("1.0.0"), _pypi_response("1.1.0")]) as fetch,
+    ):
+        clock.time.side_effect = [1000, 1000 + _RELEASE_CACHE_TTL_SECONDS + 1]
+        first = _mindroom_release_status(runtime_paths)
+        refreshed = _mindroom_release_status(runtime_paths)
 
+    assert fetch.call_count == 2
     assert first.update_available is False
     assert refreshed.latest_version == "1.1.0"
     assert refreshed.update_available is True
@@ -95,26 +102,16 @@ def test_release_status_refreshes_after_daily_ttl(tmp_path: Path) -> None:
 def test_failed_refresh_is_cached_and_preserves_last_known_release(tmp_path: Path) -> None:
     """A failed daily lookup should retain stale data without retrying every turn."""
     runtime_paths = _runtime_paths(tmp_path)
-    fetches = 0
 
-    def fail_fetch() -> str:
-        nonlocal fetches
-        fetches += 1
-        message = "offline"
-        raise _ReleaseLookupError(message)
-
-    with patch("mindroom.custom_tools.update_awareness.installed_distribution_version", return_value="1.0.0"):
-        _mindroom_release_status(runtime_paths, now=1000, fetch_latest_version=lambda: "2.0.0")
-        failed = _mindroom_release_status(
-            runtime_paths,
-            now=1000 + _RELEASE_CACHE_TTL_SECONDS + 1,
-            fetch_latest_version=fail_fetch,
-        )
-        cached_failure = _mindroom_release_status(
-            runtime_paths,
-            now=1000 + _RELEASE_CACHE_TTL_SECONDS + 2,
-            fetch_latest_version=fail_fetch,
-        )
+    with (
+        patch.object(update_awareness, "installed_distribution_version", return_value="1.0.0"),
+        patch.object(update_awareness, "time") as clock,
+        patch.object(httpx, "get", side_effect=[_pypi_response("2.0.0"), httpx.ConnectError("offline")]) as fetch,
+    ):
+        clock.time.side_effect = [1000, 1000 + _RELEASE_CACHE_TTL_SECONDS + 1, 1000 + _RELEASE_CACHE_TTL_SECONDS + 2]
+        _mindroom_release_status(runtime_paths)
+        failed = _mindroom_release_status(runtime_paths)
+        cached_failure = _mindroom_release_status(runtime_paths)
 
     assert (
         failed
@@ -126,7 +123,7 @@ def test_failed_refresh_is_cached_and_preserves_last_known_release(tmp_path: Pat
             release_check_succeeded=False,
         )
     )
-    assert fetches == 1
+    assert fetch.call_count == 2
 
 
 def test_tool_adds_release_awareness_to_system_prompt(tmp_path: Path) -> None:
