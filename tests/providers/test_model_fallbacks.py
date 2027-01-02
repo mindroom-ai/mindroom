@@ -42,6 +42,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -89,7 +90,7 @@ from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import live_config_context
@@ -1145,6 +1146,34 @@ async def test_a_fallback_cut_off_after_output_records_the_fallback(*, with_usag
 def _broken_build() -> _Model:
     msg = "the claude_code extra is not installed"
     raise RuntimeError(msg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ModelStageError("No inputs"), ProviderUnavailable("No inputs", provider="test")])
+async def test_an_answer_survives_if_its_request_cannot_be_identified(error: Exception) -> None:
+    """The fallback already answered, so a failing stage projection neither loses the reply nor asks another model."""
+
+    def inputs(_inner: ModelProvider, _request: ModelRequest) -> Never:
+        raise error
+
+    spare, unused = _Model("spare", [_answer("spare")]), _Model("unused", [_answer("unused")])
+    staged = WrappedProvider(
+        spare,
+        lambda inner, request: inner.stream(request),
+        RequestProjection(lambda _inner, request: request, inputs),
+    )
+    chain = [ChainModel("spare", None, lambda: staged, "spare"), *_chain(unused)]
+    provider = WrappedProvider(
+        _Model("primary", [[_quota()]]),
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="primary"),
+    )
+
+    events = await drain(provider, _request())
+
+    assert _text(events) == "answer"
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert (turn.message.meta.fallback_model, turn.message.meta.request_identity) == ("spare", None)
+    assert (len(spare.requests), len(unused.requests)) == (1, 0)
 
 
 @pytest.mark.asyncio
