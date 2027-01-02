@@ -134,8 +134,11 @@ class _Runtime:
                     logger.warning("github_copilot_runtime_stop_failed")
             finally:
                 # The session's config directory is inside scratch, so no SDK deletion is needed.
-                async with asyncio.timeout(_STOP_SECONDS):
-                    await asyncio.to_thread(_remove_scratch, self.scratch)
+                try:
+                    async with asyncio.timeout(_STOP_SECONDS):
+                        await asyncio.to_thread(_remove_scratch, self.scratch)
+                except TimeoutError:
+                    logger.warning("github_copilot_scratch_cleanup_timed_out")
 
 
 def _remove_scratch(scratch: Path) -> None:
