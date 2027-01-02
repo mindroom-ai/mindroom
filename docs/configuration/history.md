@@ -92,7 +92,8 @@ If either model explicitly selects a [Claude Code profile](models.md#use-more-th
 To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
 Each fallback sizes the XML history for its own window.
 A successful fallback handles the remaining chunks.
-Text compaction can reuse the conversation's warm prompt cache, when it can prove the request includes the history being summarized.
+Text compaction can reuse the conversation's warm prompt cache when the last request's prefix still matches and includes the history being summarized, even if the next reply will use different instructions or tools.
+Goal-mode replies can reuse the cache for mid-reply text compaction, but text compaction between replies after a goal-mode reply uses XML because the temporary goal context is not saved.
 A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.

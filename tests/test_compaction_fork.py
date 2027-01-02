@@ -2749,6 +2749,8 @@ async def test_goal_fork_refuses_authored_compaction_without_typed_replay(tmp_pa
     [
         "required",
         "required-canonical",
+        "required-new-system",
+        "required-new-tools",
         "large-prompt",
         "queued",
         "queued-canonical",
@@ -2792,7 +2794,7 @@ async def test_stored_text_compaction_on_native_capable_routes(
     assert ctx.session is not None
     if entry.startswith("queued") or entry in {"live", "restart"}:
         set_force_compaction(storage, session=ctx.session, forced=True)
-    if entry not in {"required", "required-canonical", "restart"}:
+    if entry not in {"required", "restart"}:
         remember_fork_frame(warm_frame_key(storage.identity_key, TEST_AGENT_SCOPE, sid), live)
     install_model_providers(monkeypatch, {"default": model})
     if entry == "live":
@@ -2800,19 +2802,17 @@ async def test_stored_text_compaction_on_native_capable_routes(
     elif entry == "idle":
         assert await compact_idle_scope(ctx, inputs, model, config, idle_threshold=8_000) is not None
     else:
-        repeats = {"required": 1_700, "required-canonical": 3_000, "large-prompt": 4_300}.get(entry, 1)
+        repeats = {"required": 1_700, "large-prompt": 4_300}.get(entry, 3_000 if entry.startswith("required") else 1)
         turn = TurnMessages(
             prompt=_msg("user", "Next sample. " * repeats),
             transient=(Message(role="user", content="Incoming goal", ephemeral=True),)
             if entry.startswith("ephemeral")
             else (),
         )
-        system = (
-            (_msg("system", "New instructions."),) if entry in {"queued", "queued-canonical", "ephemeral"} else _SYS
-        )
-        tools = (*live.tools, replace(_TOOL, name="check_goal")) if entry == "ephemeral-canonical" else live.tools
-        template = ModelRequest(messages=(), tools=tools)
+        system = (_msg("system", "New instructions."),) if entry == "required-new-system" else _SYS
+        tools = (*live.tools, replace(_TOOL, name="check_samples")) if entry == "required-new-tools" else live.tools
         restricted = entry == "queued-no-tools"
+        template = ModelRequest(messages=(), tools=tools)
         with detached_requester_context(
             DetachedRequesterContext(
                 "@reader:example.org",
@@ -2837,7 +2837,7 @@ async def test_stored_text_compaction_on_native_capable_routes(
                 pipeline_timing=None,
                 allow_native_compaction=True,
             )
-        if entry in {"required", "required-canonical", "large-prompt"}:
+        if entry.startswith("required") or entry == "large-prompt":
             assert prepared.compaction_decision.reason == "request_exceeds_limit"
             assert (prepared.static_tokens >= 12_000) is (entry == "large-prompt")
             assert prepared.static_tokens < 25_000  # Only the combined request exceeds the hard limit.
@@ -2853,5 +2853,5 @@ async def test_stored_text_compaction_on_native_capable_routes(
         assert not summary.get("tools")
     else:
         assert summary["input"][: len(previous["input"])] == previous["input"]
-        assert summary["tools"] == previous["tools"]
+        assert (summary["tools"], summary.get("instructions")) == (previous["tools"], previous.get("instructions"))
         assert all(text not in json.dumps(summary["input"]) for text in ("Next sample.", "Incoming goal"))

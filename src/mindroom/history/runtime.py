@@ -19,7 +19,6 @@ from mindroom.history.compaction import (
 )
 from mindroom.history.native import (
     configure_native_history,
-    latest_native_settings,
     native_history_route,
     warm_native_basis,
     with_native_history,
@@ -157,19 +156,13 @@ async def _build_scope_fork(
     plan, session = inputs.execution_plan, context.session
     if session is None or not runs or plan.compaction_context_window is None:
         return None
-    recorded_native = latest_native_settings(runs)
-    if frame is None or (frame[0].native_compaction is None and recorded_native is not None):
-        # An incoming turn that disabled native replay hasn't used the previous frame's cache.
-        key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
-        frame = lookup_fork_frame(key)
-    if frame is None:
+    # The remembered frame owns the cached prefix; the incoming frame is only a fallback.
+    key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
+    if (selected := lookup_fork_frame(key) or frame) is None:
         return None
-    template, system_messages = frame
+    template, system_messages = selected
     native_basis = None
-    if recorded_native is None:
-        # Match the cached answer's replay, not the incoming turn's compaction policy.
-        template = replace(template, native_compaction=None)
-    elif template.native_compaction is not None:
+    if template.native_compaction is not None:
         native_basis = await asyncio.to_thread(
             warm_native_basis,
             sizer.model,
@@ -179,7 +172,7 @@ async def _build_scope_fork(
             runs,
             inputs,
         )
-    if recorded_native is not None and not native_basis:
+    if template.native_compaction is not None and not native_basis:
         logger.info(
             "Compaction fork skipped",
             session_id=session.session_id,
@@ -725,17 +718,12 @@ async def prepare_scope_history(
         )
 
     if compaction_decision.mode == "required":
-        # Queued compaction and ephemeral turns need the remembered frame even after a canonical answer.
         fork = await _build_scope_fork(
             sizer,
             resolved_inputs,
             scope_context,
             visible_runs,
-            frame=(
-                None
-                if state.force_compact_before_next_run or sized.request.has_ephemeral_messages
-                else (with_native_history(frame.template, native_history), frame.system_messages)
-            ),
+            frame=(with_native_history(frame.template, native_history), frame.system_messages),
         )
         # The portable text owner always receives canonical history and counts.
         if native_history is not None and native_history.native_compaction is not None:
@@ -775,7 +763,7 @@ async def prepare_scope_history(
         if pipeline_timing is not None:
             pipeline_timing.mark("required_compaction_ready")
             pipeline_timing.note(compaction_reply_outcome=compaction_reply_outcome)
-    _remember_scope_frame(scope_context, frame, sized.native_history)
+    _remember_scope_frame(scope_context, frame, native_history)
     return PreparedScopeHistory(
         session=scope_context.session,
         resolved_inputs=resolved_inputs,

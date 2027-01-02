@@ -227,7 +227,7 @@ def native_history_route(native: NativeHistory | None) -> str | None:
     return native.native_compaction.route if native is not None and native.native_compaction is not None else None
 
 
-def latest_native_settings(runs: Sequence[AnyRunRecord]) -> NativeCompactionReplay | None:
+def _latest_native_settings(runs: Sequence[AnyRunRecord]) -> NativeCompactionReplay | None:
     """Read the newest replayed assistant answer's native policy, if it had one."""
     for run in reversed(runs):
         for message in reversed(run.messages):
@@ -246,7 +246,7 @@ def warm_native_basis(
 ) -> str | None:
     """Prove the warm frame still matches the current plan and replayed answer's native policy."""
     native = frame.native_compaction
-    recorded = latest_native_settings(runs)
+    recorded = _latest_native_settings(runs)
     if native is None or recorded is None:
         return None
     current = configure_native_history(
@@ -272,7 +272,6 @@ def warm_native_basis(
 
 __all__ = [
     "configure_native_history",
-    "latest_native_settings",
     "native_history_route",
     "rebase_resumed_native_history",
     "restore_native_history",
