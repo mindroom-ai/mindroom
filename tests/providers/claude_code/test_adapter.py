@@ -2044,6 +2044,29 @@ async def test_a_warm_fork_sends_the_directive_before_releasing_results_and_reti
     assert len(cli.events("spawn")) == 2
 
 
+async def test_a_warm_fork_of_a_process_whose_event_loop_ended_does_not_cancel_the_caller(tmp_path: Path) -> None:
+    """A second ``asyncio.run`` still finds the first one's process, whose owner that loop cancelled as it ended."""
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Ready.")]}, {"turns": [text_turn("New process.")]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    base = ModelRequest(messages=[user("Get ready.")])
+    prior = await complete(provider, base)
+    [resting] = SESSIONS.resting.values()
+    resting.process.owner.cancel()
+    await asyncio.wait({resting.process.owner})
+    fork = replace(
+        base,
+        messages=[*base.messages, prior.message, user(_DIRECTIVE)],
+        overrides=RequestOverrides(warm_cache_only=True),
+    )
+
+    with pytest.raises(WarmCacheUnavailableError, match="no_matching_live_session"):
+        await complete(provider, fork)
+
+    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
+    ordinary = replace(base, messages=[*base.messages, prior.message, user("Continue the work.")])
+    assert (await complete(provider, ordinary)).content == "New process."
+
+
 @pytest.mark.parametrize("other_parked", [False, True], ids=["other-active", "other-parked"])
 @pytest.mark.parametrize("expired", [False, True], ids=["completed-fork", "expired-claim"])
 async def test_a_start_at_capacity_waits_for_another_conversations_exiting_process(
