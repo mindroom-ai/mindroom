@@ -79,6 +79,7 @@ class SessionRegistry[Session: LiveProcess]:
         self._slots = 0
         self._sweep: asyncio.Task[None] | None = None
         self._shutting_down = False
+        self._shutdowns = 0
         close_at_process_shutdown(self.close_all)
 
     async def open(
@@ -91,12 +92,13 @@ class SessionRegistry[Session: LiveProcess]:
     ) -> Session | None:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
         owned = _OWNED_BY_ROOT.get(storage_root)
+        shutdowns = self._shutdowns
         # A process that is already exiting frees a slot soon, so wait for it before evicting or refusing.
         while not self._shutting_down and self._slots >= self.max_processes and self._exiting:
             if replaces in self.live:
                 break  # The start takes the slot of the process it replaces.
             await asyncio.wait(self._exiting, return_when=asyncio.FIRST_COMPLETED)
-        freed = self._reserve(provider, replaces)
+        freed = self._reserve(provider, replaces, shutdowns)
         task = create_background_task(
             self._launch(provider, launch, freed, owned),
             name=f"{self._route}_start",
@@ -149,8 +151,8 @@ class SessionRegistry[Session: LiveProcess]:
                 finally:
                     self._slots -= 1
 
-    def _reserve(self, provider: str, replaces: Session | None) -> asyncio.Future[None] | None:
-        if self._shutting_down:
+    def _reserve(self, provider: str, replaces: Session | None, shutdowns: int) -> asyncio.Future[None] | None:
+        if self._shutting_down or self._shutdowns != shutdowns:  # A start that waited must not outlive a shutdown.
             msg = f"MindRoom is shutting down its {self._label} processes."
             raise ProviderUnavailable(msg, provider=provider)
         if replaces is not None and replaces in self.live:
@@ -252,6 +254,7 @@ class SessionRegistry[Session: LiveProcess]:
     async def close_all(self) -> None:
         """Close live processes and finish cleaning up pending starts at process shutdown."""
         self._shutting_down = True
+        self._shutdowns += 1
         try:
             if self._sweep is not None:
                 self._sweep.cancel()

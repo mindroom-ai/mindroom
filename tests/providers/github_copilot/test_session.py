@@ -212,14 +212,14 @@ async def test_only_one_start_gets_the_slot_of_an_exiting_runtime(
     assert SESSIONS._slots == 1
 
 
-@pytest.mark.parametrize("arrives_first", [False, True])
+@pytest.mark.parametrize("shutdown", ["before-the-start", "while-it-waits", "as-it-gets-the-slot"])
 async def test_shutdown_refuses_a_start_that_would_wait_for_an_exiting_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     clients: _Clients,
-    arrives_first: bool,
+    shutdown: str,
 ) -> None:
-    """Neither a waiting start nor a new one may launch a runtime that shutdown no longer closes."""
+    """A start may not launch a runtime that shutdown no longer closes."""
     monkeypatch.setattr(SESSIONS, "max_processes", 1)
     old = await _start(tmp_path)
     close, release = session.LiveSession.close, asyncio.Event()
@@ -229,16 +229,23 @@ async def test_shutdown_refuses_a_start_that_would_wait_for_an_exiting_runtime(
         await close(process)
 
     monkeypatch.setattr(session.LiveSession, "close", hold_close)
-    SESSIONS.retire(old)
-    steps = [_start(tmp_path), SESSIONS.close_all()]
-    first, second = [asyncio.create_task(step) for step in (steps if arrives_first else reversed(steps))]
-    await asyncio.sleep(0)
-    release.set()
-    results = await asyncio.gather(first, second, return_exceptions=True)
-    refused = results[0 if arrives_first else 1]
-
-    assert isinstance(refused, ProviderUnavailable)
-    assert "shutting down" in str(refused)
+    retirement = SESSIONS.retire(old)
+    async with asyncio.TaskGroup() as tasks:
+        if shutdown == "before-the-start":
+            tasks.create_task(SESSIONS.close_all())
+            await asyncio.sleep(0)
+        start = asyncio.create_task(_start(tmp_path))
+        await asyncio.sleep(0)
+        if shutdown == "while-it-waits":
+            tasks.create_task(SESSIONS.close_all())
+            await asyncio.sleep(0)
+        release.set()
+        await retirement
+        if shutdown == "as-it-gets-the-slot":
+            # The exit is over but the start has not run again yet, so shutdown finds nothing to wait for.
+            await SESSIONS.close_all()
+        with pytest.raises(ProviderUnavailable, match="shutting down"):
+            await start
     assert clients.lifecycle == [("start", 0), ("stop", 0)]
     assert SESSIONS._slots == 0
 
