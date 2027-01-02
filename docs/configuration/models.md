@@ -362,6 +362,27 @@ models:
 Set an agent's `model: nodecode`, or select it for a thread with `!model nodecode`.
 Save `NODECODE_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so Nodecode and direct OpenAI models use separate keys.
 
+## AI API (aiapi.network) via the OpenAI-Compatible Endpoint
+
+[AI API (aiapi.network)](https://docs.aiapi.network/quickstart) works through the `openai` provider with its endpoint and an AI API key (create one under [Keys](https://aiapi.network/keys)):
+
+```yaml
+models:
+  aiapi:
+    provider: openai
+    id: deepseek-v4.1-flash
+    api: chat_completions
+    stream_idle_timeout_seconds: 300  # hosted service behind a custom endpoint; see Stalled Streams
+    extra_kwargs:
+      base_url: https://api.aiapi.network/v1
+      api_key: ${AI_API_KEY}
+```
+
+Keep `api: chat_completions`, and replace `deepseek-v4.1-flash` with an ID from the [model list](https://aiapi.network/models/text) to use another model.
+Set an agent's `model: aiapi`, or select it for a thread with `!model aiapi`.
+Save `AI_API_KEY` in the environment or `.env`, or omit `extra_kwargs.api_key` and save the key in this model's **API Key** field in the dashboard's **Models** editor, so AI API and direct OpenAI models use separate keys.
+Always set one of these two; without a key for this model, MindRoom sends your shared OpenAI key to AI API.
+
 ## Codex Models with ChatGPT Login
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
