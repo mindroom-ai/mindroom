@@ -13,7 +13,6 @@ from copilot import CopilotClient, CopilotSession, GetAuthStatusResponse, JsonRp
 from copilot._jsonrpc import JsonRpcClient
 from copilot.rpc import ServerRpc
 
-from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import ToolSpec
 from mindroom.providers import live_sessions
@@ -140,77 +139,17 @@ async def test_evicts_oldest_idle_before_parked_without_evicting_active(
     assert clients.lifecycle[-2:] == [("stop", 1), ("start", 4)]
 
 
-@pytest.mark.parametrize("outcome", ["launch-fails", "close-fails", "cancelled"])
-async def test_only_one_copilot_start_takes_an_exiting_slot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    clients: _Clients,
-    outcome: str,
-) -> None:
-    """A failed or abandoned successor releases its reservation exactly once."""
-    monkeypatch.setattr(SESSIONS, "max_processes", 1)
-    old = await _start(tmp_path)
-    close, release, reserving = session.LiveSession.close, asyncio.Event(), asyncio.Event()
-
-    async def successor_start() -> LiveSession:
-        reserving.set()
-        return await _start(tmp_path)
-
-    async def hold_close(process: LiveSession) -> None:
-        if process is old:
-            await release.wait()
-        await close(process)
-        if process is old and outcome == "close-fails":
-            msg = "Close failed after stopping the runtime."
-            raise RuntimeError(msg)
-
-    monkeypatch.setattr(session.LiveSession, "close", hold_close)
-    retirement = SESSIONS.retire(old)
-    successor = asyncio.create_task(successor_start())
-    try:
-        await asyncio.wait_for(reserving.wait(), timeout=2)
-        assert not successor.done()
-        assert SESSIONS._slots == 1
-        assert clients.lifecycle == [("start", 0)]
-        with pytest.raises(ProviderUnavailable, match="limit of 1"):
-            await _start(tmp_path)
-        if outcome == "cancelled":
-            successor.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await successor
-            assert SESSIONS._slots == 1
-        elif outcome == "launch-fails":
-            clients.auth = GetAuthStatusResponse(False)
-    finally:
-        release.set()
-        _, result = await asyncio.gather(retirement, successor, return_exceptions=True)
-    expected_error = {
-        "close-fails": RuntimeError,
-        "launch-fails": AuthenticationFailed,
-        "cancelled": asyncio.CancelledError,
-    }[outcome]
-    assert isinstance(result, expected_error)
-    await wait_for_background_tasks(owner=SESSIONS)
-    assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
-    # Only a launch that failed by itself got as far as starting a runtime.
-    started = [("start", 1), ("stop", 1)] if outcome == "launch-fails" else []
-    assert clients.lifecycle == [("start", 0), ("stop", 0), *started]
-    clients.auth = GetAuthStatusResponse(True)
-    assert await _start(tmp_path) in SESSIONS.live
-    assert SESSIONS._slots == 1
-
-
-@pytest.mark.parametrize("as_close_ends", [False, True])
+@pytest.mark.parametrize("cancel", ["while-closing", "as-close-ends", "after-close"])
 @pytest.mark.parametrize("one_shot", [False, True])
-async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelled(
+async def test_a_cancelled_start_that_waited_for_an_exiting_runtime_leaves_the_slot_to_the_next(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     clients: _Clients,
     *,
     one_shot: bool,
-    as_close_ends: bool,
+    cancel: str,
 ) -> None:
-    """The next request gets the slot, rather than a limit error caused by a request nobody waits for."""
+    """A start holds no slot while it waits, so cancelling it at any point leaves nothing behind."""
     monkeypatch.setattr(SESSIONS, "max_processes", 1)
     old = await _start(tmp_path / "old")
     close, release = session.LiveSession.close, asyncio.Event()
@@ -218,26 +157,90 @@ async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelle
     async def hold_close(process: LiveSession) -> None:
         await release.wait()
         await close(process)
-        if as_close_ends:
-            cancelled.cancel()
+        if cancel == "as-close-ends":
+            waiting.cancel()
 
     monkeypatch.setattr(session.LiveSession, "close", hold_close)
     retirement = SESSIONS.retire(old)
-    storage = temporary_storage_live_sessions(tmp_path) if one_shot else nullcontext()
-    async with storage:
-        cancelled = asyncio.create_task(_start(tmp_path))
+    if cancel == "after-close":
+        retirement.add_done_callback(lambda _: waiting.cancel())
+    async with temporary_storage_live_sessions(tmp_path) if one_shot else nullcontext():
+        waiting = asyncio.create_task(_start(tmp_path))
         await asyncio.sleep(0)
-        assert not SESSIONS._exiting
-        if not as_close_ends:
-            cancelled.cancel()
-            await asyncio.sleep(0)
+        assert clients.lifecycle == [("start", 0)]
+        if cancel == "while-closing":
+            waiting.cancel()
         release.set()
         await retirement
         following = await _start(tmp_path / "following")
         with pytest.raises(asyncio.CancelledError):
-            await cancelled
+            await waiting
     assert SESSIONS.live == {following}
     assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1)]
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_only_one_start_gets_the_slot_of_an_exiting_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    close_fails: bool,
+) -> None:
+    """Starts waiting for the same runtime never exceed the limit, even when its close raises."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+        if close_fails and process is old:
+            msg = "Close failed after stopping the runtime."
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    retirement = SESSIONS.retire(old)
+    starts = [asyncio.create_task(_start(tmp_path)) for _ in range(2)]
+    await asyncio.sleep(0)
+    assert clients.lifecycle == [("start", 0)]
+    release.set()
+    _, started, refused = await asyncio.gather(retirement, *starts, return_exceptions=True)
+
+    assert SESSIONS.live == {started}
+    assert isinstance(refused, ProviderUnavailable)
+    assert clients.lifecycle == [("start", 0), ("stop", 0), ("start", 1)]
+    assert SESSIONS._slots == 1
+
+
+@pytest.mark.parametrize("arrives_first", [False, True])
+async def test_shutdown_refuses_a_start_that_would_wait_for_an_exiting_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clients: _Clients,
+    arrives_first: bool,
+) -> None:
+    """Neither a waiting start nor a new one may launch a runtime that shutdown no longer closes."""
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    old = await _start(tmp_path)
+    close, release = session.LiveSession.close, asyncio.Event()
+
+    async def hold_close(process: LiveSession) -> None:
+        await release.wait()
+        await close(process)
+
+    monkeypatch.setattr(session.LiveSession, "close", hold_close)
+    SESSIONS.retire(old)
+    steps = [_start(tmp_path), SESSIONS.close_all()]
+    first, second = [asyncio.create_task(step) for step in (steps if arrives_first else reversed(steps))]
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    refused = results[0 if arrives_first else 1]
+
+    assert isinstance(refused, ProviderUnavailable)
+    assert "shutting down" in str(refused)
+    assert clients.lifecycle == [("start", 0), ("stop", 0)]
+    assert SESSIONS._slots == 0
 
 
 async def test_idle_and_parked_sessions_have_distinct_expiry(

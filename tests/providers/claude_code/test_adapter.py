@@ -935,7 +935,7 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
         await close(process)
 
     monkeypatch.setattr(ClaudeProcess, "close", slow_close)
-    cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]}, {"turns": [text_turn("Three.")]})
+    cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]})
     await complete(cli.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("First")]))
     # The second request takes the slot of the resting process, whose close does not end, and is cancelled.
     second = asyncio.create_task(complete(cli.provider(), ModelRequest(messages=[user("Second")])))
@@ -946,18 +946,11 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
     with pytest.raises(asyncio.CancelledError):
         await second
 
-    # The cancelled request started nothing and gave the slot back, so the third one waits for the same close.
-    await asyncio.sleep(0)
-    assert SESSIONS._exiting
-    third = asyncio.create_task(complete(cli.provider(), ModelRequest(messages=[user("Third")])))
-    async with asyncio.timeout(5):
-        while SESSIONS._exiting:  # noqa: ASYNC110 - the request digests its messages on a thread first
-            await asyncio.sleep(0.01)
-    assert not third.done()
-    assert len(cli.events("spawn")) == 1
+    with pytest.raises(ProviderUnavailable, match="limit of 1 Claude Code processes"):
+        await complete(cli.provider(), ModelRequest(messages=[user("Third")]))
 
+    assert len(cli.events("spawn")) == 1
     gone.set()
-    assert (await third).content == "Three."
     await _closed()
     assert (SESSIONS.live, SESSIONS._slots) == (set(), 0)
     assert len(cli.events("spawn")) == len(cli.events("exit")) == 2

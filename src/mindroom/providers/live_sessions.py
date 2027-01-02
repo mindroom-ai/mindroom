@@ -39,11 +39,6 @@ class LiveProcess:
         """Whether the registry may offer this process to a continuation."""
         return True
 
-    @property
-    def closed(self) -> bool:
-        """Whether teardown has ended, successfully or not."""
-        return self._closing is not None and self._closing.done()
-
     async def close(self) -> None:
         """Release the provider's process and its resources within a bounded time."""
         raise NotImplementedError
@@ -80,7 +75,7 @@ class SessionRegistry[Session: LiveProcess]:
         self.parked_ttl_seconds = parked_ttl_seconds
         self.live: set[Session] = set()
         self.resting: dict[_RestKey, Session] = {}
-        self._exiting: set[Session] = set()
+        self._exiting: set[asyncio.Task[None]] = set()
         self._slots = 0
         self._sweep: asyncio.Task[None] | None = None
         self._shutting_down = False
@@ -96,32 +91,24 @@ class SessionRegistry[Session: LiveProcess]:
     ) -> Session | None:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
         owned = _OWNED_BY_ROOT.get(storage_root)
-        exiting = self._reserve(provider, replaces)
-        launching = False
-
-        async def begin_launch() -> Session | None:
-            nonlocal launching
-            launching = True
-            return await launch()
-
+        # A process that is already exiting frees a slot soon, so wait for it before evicting or refusing.
+        while not self._shutting_down and self._slots >= self.max_processes and self._exiting:
+            if replaces in self.live:
+                break  # The start takes the slot of the process it replaces.
+            await asyncio.wait(self._exiting, return_when=asyncio.FIRST_COMPLETED)
+        freed = self._reserve(provider, replaces)
         task = create_background_task(
-            self._launch(provider, begin_launch, exiting, owned),
+            self._launch(provider, launch, freed, owned),
             name=f"{self._route}_start",
             owner=self,
             context=Context(),
             log_exceptions=False,
         )
-
-        def stop_waiting() -> None:
-            if exiting is not None and not launching:
-                task.cancel()
-
         try:
             if owned is not None:
-                return await wait_for_future_until_complete(task, on_cancel=stop_waiting)
+                return await wait_for_future_until_complete(task)
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            stop_waiting()
             # Provider startup may allocate a process on a worker thread and cannot be interrupted safely.
             if owned is None:
                 task.add_done_callback(self._abandon, context=Context())
@@ -137,13 +124,13 @@ class SessionRegistry[Session: LiveProcess]:
         self,
         provider: str,
         launch: Callable[[], Awaitable[Session | None]],
-        exiting: Session | None,
+        freed: asyncio.Future[None] | None,
         owned: _OwnedSessions | None,
     ) -> Session | None:
         session = None
         try:
-            if exiting is not None:
-                await asyncio.shield(self._retire(exiting, transfer=True))
+            if freed is not None:
+                await freed
             session = await launch()
             if session is not None:
                 if self._shutting_down:
@@ -160,31 +147,23 @@ class SessionRegistry[Session: LiveProcess]:
                     if session is not None:
                         await session.close()
                 finally:
-                    if exiting is None or exiting.closed:
-                        self._slots -= 1
-                    else:  # Cancelled while waiting, so the process that is still closing keeps its slot.
-                        self._exiting.add(exiting)
+                    self._slots -= 1
 
-    def _reserve(self, provider: str, replaces: Session | None) -> Session | None:
+    def _reserve(self, provider: str, replaces: Session | None) -> asyncio.Future[None] | None:
         if self._shutting_down:
             msg = f"MindRoom is shutting down its {self._label} processes."
             raise ProviderUnavailable(msg, provider=provider)
         if replaces is not None and replaces in self.live:
-            exiting = replaces
-        elif self._slots < self.max_processes:
-            self._slots += 1
-            return None
-        elif self._exiting:
-            exiting = self._exiting.pop()
-        elif self.resting:
+            return self._retire(replaces, transfer=True)
+        if self._slots >= self.max_processes:
+            if not self.resting:
+                msg = f"MindRoom reached its limit of {self.max_processes} {self._label} processes. Try again shortly."
+                raise ProviderUnavailable(msg, provider=provider)
             # Never evict a session in use. Prefer idle to parked, then the one resting longest.
             key = min(self.resting, key=lambda key: (bool(key[2]), self.resting[key].rested_at))
-            exiting = self.resting[key]
-        else:
-            msg = f"MindRoom reached its limit of {self.max_processes} {self._label} processes. Try again shortly."
-            raise ProviderUnavailable(msg, provider=provider)
-        self._retire(exiting, transfer=True)
-        return exiting
+            return self._retire(self.resting[key], transfer=True)
+        self._slots += 1
+        return None
 
     def claim(self, key: _RestKey, *, require_unexpired: bool = False) -> Session | None:
         """Take a resting process for exclusive use by one request."""
@@ -225,8 +204,8 @@ class SessionRegistry[Session: LiveProcess]:
         return session
 
     def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
-        """Close a process once; its slot can be reserved by a start waiting for the close."""
-        retirement = asyncio.shield(self._retire(session, transfer=False))
+        """Close a process once, even if the request waiting for teardown is cancelled."""
+        retirement = self._retire(session, transfer=False)
         if isinstance(error, ProviderError):
             error.session_retirement = retirement
         return retirement
@@ -235,12 +214,10 @@ class SessionRegistry[Session: LiveProcess]:
         for key in [key for key, resting in self.resting.items() if resting is session]:
             del self.resting[key]
 
-    def _retire(self, session: Session, *, transfer: bool) -> asyncio.Task[None]:
+    def _retire(self, session: Session, *, transfer: bool) -> asyncio.Future[None]:
         if session._closing is None:
             self._forget_rest(session)
             self.live.remove(session)
-            if not transfer:
-                self._exiting.add(session)
 
             async def close() -> None:
                 try:
@@ -249,18 +226,19 @@ class SessionRegistry[Session: LiveProcess]:
                     if session._owner is not None:
                         del session._owner[session]
                         session._owner = None
-                    # If a start took this slot, only that start can release it.
-                    if session in self._exiting:
-                        self._exiting.remove(session)
+                    if not transfer:
+                        self._exiting.discard(closing)
                         self._slots -= 1
 
-            session._closing = create_background_task(
+            session._closing = closing = create_background_task(
                 close(),
                 name=f"{self._route}_close",
                 owner=self,
                 context=Context(),
             )
-        return session._closing
+            if not transfer:
+                self._exiting.add(closing)
+        return asyncio.shield(session._closing)
 
     def _expired(self, key: _RestKey, session: Session) -> bool:
         ttl = self.parked_ttl_seconds if key[2] else self.idle_ttl_seconds
