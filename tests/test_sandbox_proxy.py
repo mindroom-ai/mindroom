@@ -625,7 +625,7 @@ def test_worker_proxy_client_records_worker_success() -> None:
         config=WorkerProxyClientConfig(
             proxy_url=None,
             proxy_token=None,
-            proxy_timeout_seconds=7.0,
+            proxy_timeout_seconds=7.5,
             credential_lease_ttl_seconds=60,
             credential_policy={},
             lease_tool_credentials=False,
@@ -641,7 +641,7 @@ def test_worker_proxy_client_records_worker_success() -> None:
     assert result == "sandbox-result"
     assert captured["url"] == "http://worker/api/sandbox-runner/execute"
     assert captured["headers"] == {"x-mindroom-sandbox-token": _TEST_AUTH_TOKEN}
-    assert captured["timeout"] == 7.0
+    assert captured["timeout"] == 7.5
     assert manager.touched == ["agent:test"]
     assert manager.failures == []
 

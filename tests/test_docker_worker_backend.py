@@ -1587,6 +1587,7 @@ def test_docker_worker_config_rejects_reserved_extra_labels_from_env(
         process_env={
             "MINDROOM_WORKER_BACKEND": "docker",
             "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
+            "MINDROOM_DOCKER_WORKER_USER": "1000:1000",
             "MINDROOM_DOCKER_WORKER_LABELS_JSON": json.dumps({label_name: "user-value"}),
         },
     )
@@ -1637,6 +1638,7 @@ def test_docker_worker_config_rejects_overlapping_config_mount_targets_from_env(
             "MINDROOM_WORKER_BACKEND": "docker",
             "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
             "MINDROOM_DOCKER_WORKER_STORAGE_MOUNT_PATH": storage_mount_path,
+            "MINDROOM_DOCKER_WORKER_USER": "1000:1000",
             "MINDROOM_DOCKER_WORKER_CONFIG_PATH": config_path,
         },
     )
