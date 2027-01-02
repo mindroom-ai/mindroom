@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -121,14 +122,50 @@ from tests.support.plugins import preserved_builtin_tools
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    import httpx
-
     from mindroom.constants import RuntimePaths
 
 SANDBOX_TOKEN = "secret-token"  # noqa: S105
 SANDBOX_HEADERS = {"x-mindroom-sandbox-token": SANDBOX_TOKEN}
 LINUX_LOCAL_WORKER_REASON = "local worker venv bootstrap is validated on Linux"
 LINUX_LOCAL_WORKER_TIMEOUT_SECONDS = 180
+
+
+def test_execute_response_json_preserves_result_after_stream_frames() -> None:
+    """Progress, keep-alives, and command stream frames precede a result delimited only by LF."""
+    result = {"ok": True, "result": "a\u2028b\u2029c\u0085d"}
+    frames = ({"progress": "working"}, {"keepalive": True}, {"t": "out", "b": "YWJj"}, result)
+    response = httpx.Response(
+        200,
+        headers={"content-type": "Application/X-NDJSON; charset=utf-8"},
+        content="\n".join(json.dumps(frame, ensure_ascii=False) for frame in frames).encode() + b"\n",
+    )
+
+    assert execute_response_json(response) == result
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (b'{"ok":true}\n{"ok":true}\n', "Unexpected intermediate execute frame"),
+        (b'[]\n{"ok":true}\n', "Expected an intermediate execute object"),
+        (b'{"progress":"working"}\n', "Expected a final execute result frame"),
+        (b"[]\n", "Expected an execute result object"),
+        (b"", "got an empty stream"),
+    ],
+)
+def test_execute_response_json_rejects_invalid_streams(content: bytes, message: str) -> None:
+    """An execute stream must end with one result object, with only intermediate frames before it."""
+    response = httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=content)
+
+    with pytest.raises(AssertionError, match=message):
+        execute_response_json(response)
+
+
+def test_execute_response_json_accepts_plain_json_error() -> None:
+    """Validation errors need not be streamed."""
+    response = httpx.Response(422, json={"detail": "bad request"})
+
+    assert execute_response_json(response) == {"detail": "bad request"}
 
 
 @pytest.fixture(autouse=True)
