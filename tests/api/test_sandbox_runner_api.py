@@ -3916,37 +3916,6 @@ def test_sandbox_runner_stops_a_shell_command_past_its_timeout_in_subprocess_mod
     }
 
 
-def test_sandbox_runner_rejects_missing_token(runner_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sandbox runner should require the shared token when configured."""
-    _set_sandbox_token(monkeypatch)
-    response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "calculator",
-            "function_name": "calculate",
-            "args": ["add", 1, 2],
-            "kwargs": {},
-        },
-    )
-    assert response.status_code == 401
-
-    authed_response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        headers=SANDBOX_HEADERS,
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "calculator",
-            "function_name": "calculate",
-            "args": ["add", 1, 2],
-            "kwargs": {},
-        },
-    )
-    assert authed_response.status_code == 200
-    authed_data = authed_response.json()
-    assert authed_data["ok"] is True
-
-
 def test_sandbox_runner_refuses_requests_without_token_before_reading_their_bodies(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

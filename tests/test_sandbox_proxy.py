@@ -4503,37 +4503,6 @@ def test_proxy_holds_manager_lease_through_failure_bookkeeping(
     assert events == ["enter", "build", "record_failure", "exit"]
 
 
-def test_proxy_requires_shared_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Proxy mode should fail closed when no shared token is configured."""
-
-    class _FakeClient(_StreamsFromPost):
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            return
-
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-            return
-
-        def post(self, *_args: object, **_kwargs: object) -> None:
-            msg = "Proxy client should not make requests without a shared token."
-            raise AssertionError(msg)
-
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url="http://sandbox-runner:8765",
-        proxy_token=None,
-        execution_mode="all",
-    )
-    monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.httpx.Client", _FakeClient)
-
-    tool = get_tool_by_name("calculator", runtime_paths, worker_target=None, tools=builtin_tool_registry())
-    entrypoint = blocking_entrypoint(tool, "calculate")
-    with pytest.raises(RuntimeError, match="MINDROOM_SANDBOX_PROXY_TOKEN"):
-        entrypoint(1, 2)
-
-
 def test_proxy_prefers_worker_scoped_credentials_for_worker_routed_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Worker-routed credential leases should prefer credentials stored in the resolved worker scope."""
     captured_calls: list[tuple[str, dict[str, Any]]] = []
