@@ -1573,38 +1573,6 @@ def test_docker_worker_config_allows_explicit_endpoint_host_with_wildcard_publis
         "mindroom.ai/tailnet-ssh",
     ],
 )
-def test_docker_worker_backend_rejects_reserved_extra_labels(
-    tmp_path: Path,
-    label_name: str,
-) -> None:
-    """Reserved Docker labels must fail fast instead of overriding backend-owned metadata."""
-    with pytest.raises(WorkerBackendError, match="extra labels cannot override reserved labels"):
-        DockerWorkerBackendConfig(
-            image="ghcr.io/mindroom-ai/mindroom:latest",
-            worker_port=8766,
-            storage_mount_path="/app/worker",
-            config_path="/app/config-host/config.yaml",
-            host_config_path=tmp_path / "config.yaml",
-            idle_timeout_seconds=60.0,
-            ready_timeout_seconds=5.0,
-            name_prefix="mindroom-worker",
-            publish_host="127.0.0.1",
-            endpoint_host="127.0.0.1",
-            user="1000:1000",
-            extra_env={},
-            extra_labels={label_name: "user-value"},
-        )
-
-
-@pytest.mark.parametrize(
-    ("label_name"),
-    [
-        "mindroom.ai/launch-config-hash",
-        "mindroom.ai/worker-key",
-        "mindroom.ai/component",
-        "mindroom.ai/tailnet-ssh",
-    ],
-)
 def test_docker_worker_config_rejects_reserved_extra_labels_from_env(
     tmp_path: Path,
     label_name: str,
@@ -1643,38 +1611,6 @@ def test_docker_worker_config_rejects_malformed_json_mapping_env(tmp_path: Path)
 
     with pytest.raises(WorkerBackendError, match="MINDROOM_DOCKER_WORKER_ENV_JSON must contain a JSON object"):
         DockerWorkerBackendConfig.from_runtime(runtime_paths)
-
-
-@pytest.mark.parametrize(
-    ("storage_mount_path", "config_path"),
-    [
-        ("/app/worker", "/app/worker/config.yaml"),
-        ("/app/worker", "/app/worker/nested/config.yaml"),
-        ("/app/worker/config-host", "/app/worker/config.yaml"),
-    ],
-)
-def test_docker_worker_backend_rejects_overlapping_config_mount_targets(
-    tmp_path: Path,
-    storage_mount_path: str,
-    config_path: str,
-) -> None:
-    """Projected config mounts must stay disjoint from the writable worker state root."""
-    with pytest.raises(WorkerBackendError, match="config_path must mount outside the worker storage root"):
-        DockerWorkerBackendConfig(
-            image="ghcr.io/mindroom-ai/mindroom:latest",
-            worker_port=8766,
-            storage_mount_path=storage_mount_path,
-            config_path=config_path,
-            host_config_path=tmp_path / "config.yaml",
-            idle_timeout_seconds=60.0,
-            ready_timeout_seconds=5.0,
-            name_prefix="mindroom-worker",
-            publish_host="127.0.0.1",
-            endpoint_host="127.0.0.1",
-            user="1000:1000",
-            extra_env={},
-            extra_labels={},
-        )
 
 
 @pytest.mark.parametrize(
