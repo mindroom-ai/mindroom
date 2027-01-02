@@ -65,9 +65,7 @@ export function RoomList() {
       selectedId={selectedRoomId || undefined}
       onCreateItem={handleCreateRoom}
       renderItem={renderRoom}
-      showSearch={true}
       searchPlaceholder="Search rooms..."
-      creationMode="inline-form"
       createButtonText="Add"
       createPlaceholder="Room name..."
       emptyIcon={Home}

@@ -3,7 +3,7 @@
  */
 
 export { ListPanel } from "./ListPanel";
-export type { ListPanelProps, ListItem, CreationMode } from "./ListPanel";
+export type { ListPanelProps, ListItem } from "./ListPanel";
 
 export { EmptyState } from "./EmptyState";
 export type { EmptyStateProps } from "./EmptyState";

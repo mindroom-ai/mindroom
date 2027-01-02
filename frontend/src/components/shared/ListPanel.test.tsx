@@ -11,7 +11,6 @@ const renderPanel = (
       items={[]}
       onCreateItem={onCreateItem}
       renderItem={() => null}
-      creationMode="inline-form"
       createButtonText="New"
       createPlaceholder="Skill name..."
     />,

@@ -591,9 +591,7 @@ export function Schedules() {
             items={scheduleItems}
             selectedId={selectedTaskId || undefined}
             renderItem={renderScheduleItem}
-            showSearch={true}
             searchPlaceholder="Search schedules..."
-            showCreateButton={false}
             emptyIcon={CalendarClock}
             emptyMessage={
               isLoading ? "Loading schedules..." : "No schedules found"
