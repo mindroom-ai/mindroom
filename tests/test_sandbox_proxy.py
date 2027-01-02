@@ -149,7 +149,6 @@ from mindroom.workers.protocol import (
     ExecuteRequest,
     LeaseRequest,
     SaveAttachmentRequest,
-    SaveAttachmentResponse,
     WorkerFailure,
     WorkerRoute,
 )
@@ -260,19 +259,6 @@ async def test_long_worker_proxy_calls_do_not_delay_another_call() -> None:
         await asyncio.gather(*long_calls)
 
 
-def test_attachment_save_protocol_decode_round_trip() -> None:
-    """A save-attachment payload decodes back to the bytes it carries."""
-    payload_bytes = b"attachment-bytes"
-    assert (
-        sandbox_proxy_module.decode_attachment_save_bytes(
-            bytes_b64=base64.b64encode(payload_bytes).decode("ascii"),
-            sha256=hashlib.sha256(payload_bytes).hexdigest(),
-            size_bytes=len(payload_bytes),
-        )
-        == payload_bytes
-    )
-
-
 @pytest.mark.parametrize(
     ("bytes_b64", "sha256", "size_bytes", "expected_error"),
     [
@@ -306,62 +292,6 @@ def test_attachment_save_protocol_decode_preserves_error_strings(
             size_bytes=size_bytes,
         )
         == expected_error
-    )
-
-
-@pytest.mark.parametrize(
-    ("response_payload", "expected_error"),
-    [
-        (
-            {"worker_path": "sample.bin", "sha256": "0" * 64},
-            "Sandbox save-attachment response is missing its receipt fields.",
-        ),
-        (
-            {"worker_path": "other.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "Sandbox save-attachment response path does not match the requested workspace path.",
-        ),
-        (
-            {"worker_path": "sample.bin", "size_bytes": 999, "sha256": "0" * 64},
-            "Sandbox save-attachment response size does not match the sent bytes.",
-        ),
-        (
-            {"worker_path": "sample.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "Sandbox save-attachment response SHA256 does not match the sent bytes.",
-        ),
-    ],
-)
-def test_attachment_save_protocol_receipt_validation_preserves_error_strings(
-    response_payload: dict[str, object],
-    expected_error: str,
-) -> None:
-    """Bad worker receipts should keep the current primary-side error text."""
-    payload_bytes = b"attachment-bytes"
-    result = sandbox_proxy_module._validate_attachment_save_receipt(
-        SaveAttachmentResponse(ok=True, **response_payload),
-        requested_path="sample.bin",
-        byte_count=len(payload_bytes),
-        sha256=hashlib.sha256(payload_bytes).hexdigest(),
-    )
-
-    assert result == expected_error
-
-
-def test_attachment_save_protocol_receipt_validation_returns_dataclass() -> None:
-    """Valid worker receipts should keep the current receipt field names."""
-    payload_bytes = b"attachment-bytes"
-    sha256 = hashlib.sha256(payload_bytes).hexdigest()
-
-    receipt = sandbox_proxy_module._validate_attachment_save_receipt(
-        SaveAttachmentResponse(ok=True, worker_path="sample.bin", size_bytes=len(payload_bytes), sha256=sha256),
-        requested_path="sample.bin",
-        byte_count=len(payload_bytes),
-        sha256=sha256,
-    )
-
-    assert receipt == sandbox_proxy_module.WorkerAttachmentSaveReceipt(
-        worker_path="sample.bin",
-        size_bytes=len(payload_bytes),
-        sha256=sha256,
     )
 
 
@@ -2530,8 +2460,11 @@ def test_save_attachment_to_worker_posts_with_worker_token_and_size_cap(
         payload_bytes=payload_bytes,
     )
 
-    assert receipt is not None
-    assert receipt.worker_path == "sample.bin"
+    assert receipt == sandbox_proxy_module.WorkerAttachmentSaveReceipt(
+        worker_path="sample.bin",
+        size_bytes=len(payload_bytes),
+        sha256=sha256,
+    )
     assert captured["url"] == "http://worker/api/sandbox-runner/save-attachment"
     assert captured["headers"] == {"x-mindroom-sandbox-token": _TEST_AUTH_TOKEN}
     request_json = captured["json"]
@@ -2735,24 +2668,32 @@ async def test_view_file_reports_malformed_worker_responses(
     ("response_payload", "expected_error"),
     [
         (
+            {"ok": True, "worker_path": "sample.bin", "sha256": "0" * 64},
+            "Sandbox save-attachment response is missing its receipt fields.",
+        ),
+        (
+            {"ok": True, "worker_path": "other.bin", "size_bytes": 16, "sha256": "0" * 64},
+            "Sandbox save-attachment response path does not match the requested workspace path.",
+        ),
+        (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 999, "sha256": "0" * 64},
-            "size does not match",
+            "Sandbox save-attachment response size does not match the sent bytes.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "SHA256 does not match",
+            "Sandbox save-attachment response SHA256 does not match the sent bytes.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": "sixteen", "sha256": "0" * 64},
-            "malformed response",
+            "Sandbox save-attachment returned a malformed response: 1 invalid field(s).",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 16},
-            "missing its receipt fields",
+            "Sandbox save-attachment response is missing its receipt fields.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": -1, "sha256": "0" * 64},
-            "missing its receipt fields",
+            "Sandbox save-attachment response is missing its receipt fields.",
         ),
     ],
 )
@@ -2792,7 +2733,7 @@ def test_save_attachment_to_worker_rejects_bad_receipts(
         _recording_client_class(responder=lambda _url, _json: response_payload),
     )
 
-    with pytest.raises(RuntimeError, match=expected_error):
+    with pytest.raises(RuntimeError) as raised:
         sandbox_proxy_module.save_attachment_to_worker(
             runtime_paths=runtime_paths,
             runtime_config=None,
@@ -2803,6 +2744,7 @@ def test_save_attachment_to_worker_rejects_bad_receipts(
             payload_bytes=b"attachment-bytes",
         )
 
+    assert str(raised.value) == expected_error
     assert manager.failures
     assert manager.touched == []
 
