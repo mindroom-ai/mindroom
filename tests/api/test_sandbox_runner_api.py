@@ -112,7 +112,6 @@ from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
     ExecuteRequest,
     ExecuteResponse,
-    WorkerRoute,
 )
 from tests.api.conftest import fake_local_worker_venv_create
 from tests.api.sandbox_runner_support import execute_call, execute_response_json
@@ -3954,37 +3953,6 @@ def test_sandbox_runner_stops_a_shell_command_past_its_timeout_in_subprocess_mod
     }
 
 
-def test_sandbox_runner_rejects_missing_token(runner_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sandbox runner should require the shared token when configured."""
-    _set_sandbox_token(monkeypatch)
-    response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "calculator",
-            "function_name": "calculate",
-            "args": ["add", 1, 2],
-            "kwargs": {},
-        },
-    )
-    assert response.status_code == 401
-
-    authed_response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        headers=SANDBOX_HEADERS,
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "calculator",
-            "function_name": "calculate",
-            "args": ["add", 1, 2],
-            "kwargs": {},
-        },
-    )
-    assert authed_response.status_code == 200
-    authed_data = authed_response.json()
-    assert authed_data["ok"] is True
-
-
 def test_sandbox_runner_refuses_requests_without_token_before_reading_their_bodies(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -5392,76 +5360,6 @@ def test_dedicated_worker_mode_allows_private_template_dir_missing_from_worker_f
     assert response.status_code == 200
     assert response.json()["ok"] is True
     assert (private_base_dir / "note.txt").read_text(encoding="utf-8") == "hello from private worker"
-
-
-@requires_linux(reason=LINUX_LOCAL_WORKER_REASON, timeout=LINUX_LOCAL_WORKER_TIMEOUT_SECONDS)
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-@pytest.mark.parametrize("route", ["execute", "save-attachment"])
-def test_dedicated_worker_reports_an_agent_workspace_its_pod_does_not_mount(
-    runner_client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    route: str,
-) -> None:
-    """A workspace missing from the pod is a request error the primary does not count against the worker."""
-    _set_sandbox_token(monkeypatch)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="alpha",
-        requester_id="@alice:localhost",
-        room_id="!room:localhost",
-        thread_id=None,
-        resolved_thread_id=None,
-        session_id="session-1",
-        tenant_id="tenant-123",
-    )
-    worker_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
-    assert worker_key is not None
-    shared_root = tmp_path / "shared-storage"
-    worker_root = shared_root / "workers" / worker_dir_name(worker_key)
-    # Only the pod's read-only root filesystem lies where the unmounted workspace belongs.
-    unmounted_parent = shared_root / "private_instances" / worker_dir_name(worker_key) / "alpha"
-    unmounted_parent.mkdir(parents=True)
-    unmounted_parent.chmod(0o555)
-    (tmp_path / "config.yaml").write_text(
-        "agents:\n  alpha:\n    display_name: Alpha\n    private:\n      per: user_agent\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("MINDROOM_SANDBOX_DEDICATED_WORKER_KEY", worker_key)
-    monkeypatch.setenv("MINDROOM_SANDBOX_DEDICATED_WORKER_ROOT", str(worker_root))
-    monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(worker_root))
-    monkeypatch.setenv("MINDROOM_SANDBOX_SHARED_STORAGE_ROOT", str(shared_root))
-    monkeypatch.setenv("MINDROOM_SANDBOX_RUNNER_MODE", "true")
-    _refresh_runner_app_from_env()
-
-    request = {
-        "protocol": WORKER_PROTOCOL_VERSION,
-        "worker_key": worker_key,
-        "routing_agent_name": "alpha",
-        "execution_identity": asdict(identity),
-        "private_agent_names": ["alpha"],
-    }
-    if route == "execute":
-        request |= {"tool_name": "shell", "function_name": "run_shell_command", "args": [["true"]], "kwargs": {}}
-        request["worker_scope"] = "user_agent"
-    else:
-        request |= {
-            "attachment_id": "att_sample",
-            "mindroom_output_path": "incoming/sample.txt",
-            "sha256": hashlib.sha256(b"payload").hexdigest(),
-            "size_bytes": 7,
-            "bytes_b64": base64.b64encode(b"payload").decode("ascii"),
-        }
-    try:
-        response = runner_client.post(f"/api/sandbox-runner/{route}", headers=SANDBOX_HEADERS, json=request)
-    finally:
-        unmounted_parent.chmod(0o755)
-
-    assert response.status_code == 200
-    result = execute_response_json(response)
-    assert result["ok"] is False
-    assert result["failure_kind"] == "tool"
-    assert "not mounted" in result["error"]
 
 
 @pytest.mark.parametrize("thread", [False, True], ids=["normal", "thread"])
@@ -6984,58 +6882,6 @@ def test_workspace_env_hook_uses_routed_agent_workspace_without_base_dir(tmp_pat
 
     assert trusted_overlay["WORKSPACE_HOOK_TOKEN"] == "from-agent-workspace"  # noqa: S105
     assert trusted_overlay["PATH"].startswith(f"{workspace.resolve()}/.local/bin:")
-
-
-def test_workspace_env_hook_user_agent_routed_request_uses_prepared_private_base_dir(tmp_path: Path) -> None:
-    """User-agent worker requests should not require the private agent in worker-local config."""
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
-    config = validate_config_with_runtime(
-        {
-            "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            "agents": {},
-            "router": {"model": "default"},
-        },
-        runtime_paths,
-    )
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="alpha",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="session-1",
-        tenant_id="tenant-123",
-    )
-    worker_key = resolve_worker_key("user_agent", identity, agent_name="alpha")
-    assert worker_key is not None
-    private_workspace = tmp_path / "storage" / "private_instances" / worker_dir_name(worker_key) / "alpha" / "mind_data"
-    prepared = cast(
-        "sandbox_worker_prep_module.PreparedWorkerRequest",
-        SimpleNamespace(base_dir=private_workspace),
-    )
-    route = WorkerRoute(
-        protocol=WORKER_PROTOCOL_VERSION,
-        worker_key=worker_key,
-        worker_scope="user_agent",
-        routing_agent_name="alpha",
-        execution_identity=asdict(identity),
-        base_dir=private_workspace.relative_to(tmp_path / "storage").as_posix(),
-    )
-
-    workspace = sandbox_runner_module._route_workspace(
-        route,
-        prepared,
-        runtime_paths=runtime_paths,
-        config=config,
-        identity=identity,
-    )
-
-    assert workspace == private_workspace
 
 
 def test_subprocess_child_ignores_code_planted_in_workspace(

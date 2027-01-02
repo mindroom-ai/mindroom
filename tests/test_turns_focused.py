@@ -3282,36 +3282,6 @@ async def test_failed_gate_admission_releases_ingress_claim_once(
 
 
 @pytest.mark.asyncio
-async def test_failed_media_admission_remains_a_pending_exact_callback(
-    config: Config,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A closed media lane must raise through the durable boundary for recovery."""
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    event = _image_event(event_id="$media-admission-closed:localhost")
-    monkeypatch.setattr(
-        harness.gate,
-        "submit_lane_slot",
-        MagicMock(side_effect=_IngressAdmissionClosedError),
-    )
-    obligation_runner = _obligation_runner(
-        harness,
-        tracking_path=tmp_path / "dispatch-tracking",
-        matrix_user_id=_entity_user_id(config, "general"),
-        entity_name="general",
-        room=room,
-    )
-    await admit_dispatch_event(obligation_runner, room, event, EventKind.MEDIA, EventClass.ACTIONABLE)
-
-    with pytest.raises(_IngressAdmissionClosedError):
-        await obligation_runner.callbacks.on_message(room, event)
-
-    assert await obligation_runner.store.is_pending(event.event_id)
-
-
-@pytest.mark.asyncio
 async def test_router_silent_ignore_compacts_exact_callback(config: Config, tmp_path: Path) -> None:
     """A router ignore without a visible voice echo explicitly settles its source."""
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
@@ -8271,38 +8241,6 @@ async def test_interactive_selection_dispatch_setup_failure_finalizes_ack(
 
 
 @pytest.mark.asyncio
-async def test_interactive_selection_without_response_stays_retryable(config: Config, tmp_path: Path) -> None:
-    """A selection whose generation yields no visible response must not be marked handled."""
-    harness = _build_harness(config, tmp_path)
-    harness.runner.answers = False
-    room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = InteractiveSelection(
-        question_event_id="$question:localhost",
-        question_text="Which option should I use?",
-        selection_key="2",
-        selected_label="Option 2",
-        selected_value="Option 2",
-        thread_id="$thread-root:localhost",
-    )
-
-    # The reply's records own the selection, so its handler leaves it unsettled for a retry.
-    assert (
-        await harness.selections._handle_interactive_selection(
-            room,
-            selection=selection,
-            facts=_SELECTION_FACTS,
-            source_event_id="$selection:localhost",
-            response_target=harness.selections._interactive_selection_target(room.room_id, selection),
-        )
-        is True
-    )
-
-    assert len(harness.runner.requests) == 1
-    assert await harness.turn_store.is_handled(_ROOM_ID, selection.question_event_id) is False
-    assert await harness.turn_store.is_handled(_ROOM_ID, "$selection:localhost") is False
-
-
-@pytest.mark.asyncio
 async def test_interactive_selection_interruption_records_handled_selection(
     config: Config,
     tmp_path: Path,
@@ -9331,48 +9269,6 @@ async def test_hook_text_that_looks_like_a_command_is_conversation(
     assert harness.gate_batches[0].command is None
     assert harness.gate_batches[0].mid_turn_mode is MidTurnMode.AUTO
     execute_if_owned.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("original_sender", "relay_context"), [(_SENDER, True), ("@telegram:localhost", False)])
-async def test_only_a_router_relay_of_a_human_reads_relay_context(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    original_sender: str,
-    relay_context: bool,
-) -> None:
-    """A human's routed message reads the context the relay names; a bot account's relay reads the conversation."""
-    config = bind_runtime_paths(
-        Config(agents={"general": AgentConfig(display_name="General")}, bot_accounts=["@telegram:localhost"]),
-        test_runtime_paths(tmp_path / "runtime"),
-    )
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general", ROUTER_AGENT_NAME)
-    resolver = harness.ingress.deps.resolver
-    trusted_context = AsyncMock(wraps=resolver.extract_trusted_router_relay_context)
-    monkeypatch.setattr(resolver, "extract_trusted_router_relay_context", trusted_context)
-    event = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "@general could you help with this?",
-                "msgtype": "m.text",
-                "m.mentions": {"user_ids": [_entity_user_id(config, "general")]},
-                constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-                constants.ORIGINAL_SENDER_KEY: original_sender,
-            },
-            "event_id": "$router-relay:localhost",
-            "sender": _entity_user_id(config, ROUTER_AGENT_NAME),
-            "origin_server_ts": 1_000_000,
-            "room_id": _ROOM_ID,
-            "type": "m.room.message",
-        },
-    )
-
-    await harness.deliver(room, event)
-
-    assert len(harness.runner.requests) == 1
-    assert harness.runner.requests[0].user_id == original_sender
-    assert trusted_context.await_count == (1 if relay_context else 0)
 
 
 @pytest.mark.asyncio

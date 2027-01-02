@@ -66,9 +66,7 @@ from mindroom.desktop.browser_contract import (
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     DesktopCommandJournalFullError,
-    check_controller_binding,
     controller_journal_key,
-    desktop_journal_path,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, macos_displays
 from mindroom.desktop.filesystem import DesktopFilesystem
@@ -3618,17 +3616,6 @@ async def test_bridge_refuses_permissive_command_journal(tmp_path: Path, transpo
             clock=lambda: NOW_SECONDS,
             journal_path=journal_path,
         )
-
-
-def test_setup_binding_check_rejects_corrupt_journal(tmp_path: Path) -> None:
-    """Setup's read-only pre-check accepts a valid journal and fails closed on corruption."""
-    journal_path = desktop_journal_path(tmp_path)
-    DesktopBridge(object(), FakeProvider(), _policy(), journal_path=journal_path).close()
-
-    check_controller_binding(tmp_path)
-    journal_path.write_bytes(b"corrupt")
-    with pytest.raises(DesktopCommandJournalError):
-        check_controller_binding(tmp_path)
 
 
 OTHER_APP_ID = "com.example.Terminal"

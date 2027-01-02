@@ -988,7 +988,7 @@ async def test_coalescing_still_fails_closed_when_the_repair_cannot_prove_the_ro
         tmp_path,
         client=_HomeserverRefusingTheRelationWalk(),
     ) as resolver:
-        with pytest.raises(ThreadMembershipLookupError):
+        with pytest.raises(ThreadMembershipLookupError, match="Could not resolve canonical coalescing thread"):
             await resolver.coalescing_thread_id(_room(), _reply_event())
 
 

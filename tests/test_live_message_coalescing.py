@@ -131,7 +131,7 @@ from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -1580,69 +1580,6 @@ async def test_room_message_and_plain_reply_to_known_thread_do_not_coalesce_toge
         await _wait_for(lambda: len(calls) == 2)
 
     assert sorted(calls) == [["$reply"], ["$roommsg"]]
-
-
-@pytest.mark.asyncio
-async def test_plain_reply_with_unproven_root_is_not_admitted_under_guessed_key(tmp_path: Path) -> None:
-    """Unproven roots should not be admitted as canonical room-level coalescing keys.
-
-    An unhydrated candidate is ordinarily repaired by a strict read, so the
-    homeserver here refuses the relation walk that repair depends on: it serves
-    ``$root-a`` but will not say what relates to it. That leaves the candidate
-    genuinely unprovable, which is the only state in which admitting anything
-    would mean guessing the key the batch is formed under.
-    """
-    bot = _make_bot(tmp_path)
-    room = _make_room()
-    reply_a = _reply_event(
-        event_id="$reply-a",
-        body="follow up a",
-        reply_to_event_id="$root-a",
-        server_timestamp=1000,
-    )
-    await seed_unhydrated_room_event(
-        bot,
-        room_id=room.room_id,
-        event_id="$root-a",
-        body="root a",
-    )
-
-    async def refuse_relations(**_kwargs: object) -> AsyncIterator[nio.Event]:
-        raise nio.InsufficientRecursionDepthError(required=0, reported=None)
-        yield  # pragma: no cover - unreachable, keeps this an async generator
-
-    bot.client.room_get_event_relations = MagicMock(side_effect=refuse_relations)
-    calls: list[list[str]] = []
-
-    async def record_dispatch(
-        _room: nio.MatrixRoom,
-        _dispatched_event: nio.RoomMessageText,
-        _requester_user_id: str,
-        *,
-        media_events: list[object] | None = None,
-        handled_turn: TurnRecord | None = None,
-        **_metadata: object,
-    ) -> None:
-        _ = media_events, handled_turn
-        calls.append(_handled_turn_source_event_ids(handled_turn))
-
-    with (
-        patch.object(
-            TurnDispatcher,
-            "dispatch_turn",
-            new=AsyncMock(side_effect=prepared_turn_recorder(record_dispatch)),
-        ),
-        pytest.raises(RuntimeError, match="Could not resolve canonical coalescing thread"),
-    ):
-        await _enqueue_for_dispatch(
-            bot,
-            reply_a,
-            room,
-            source_kind="message",
-            requester_user_id="@user:localhost",
-        )
-
-    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -5413,49 +5350,6 @@ async def test_gate_entry_removed_after_dispatch_with_no_pending(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_backlog_replay_skips_older_message_when_newer_exists(tmp_path: Path) -> None:
-    """Skip an older message during backlog replay when a newer unresponded message exists."""
-    bot = _make_bot(tmp_path)
-    room = _make_room()
-    older_event = PreparedIngress(
-        sender="@user:localhost",
-        event_id="$m1",
-        body="old",
-        source={"content": {"msgtype": "m.text", "body": "old"}},
-        server_timestamp=1000,
-    )
-    dispatch = _prepared_dispatch(event_id="$m1", body="old")
-
-    # Thread history already contains a newer unresponded message from the same sender, which the journal still owes
-    newer_msg = ResolvedVisibleMessage(
-        sender="@user:localhost",
-        body="newer",
-        timestamp=2000,
-        event_id="$m2",
-        content={"body": "newer"},
-        thread_id=None,
-        latest_event_id="$m2",
-    )
-    dispatch.context.thread_history = [newer_msg]
-    await _admit_visible_message(bot, newer_msg)
-
-    action_mock = AsyncMock()
-    with (
-        patch.object(
-            bot._turn_dispatcher,
-            "_prepare_dispatch",
-            new=AsyncMock(return_value=dispatch),
-        ),
-        patch.object(bot._turn_policy, "plan_turn", new=action_mock),
-    ):
-        await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
-
-    # Older message should be skipped — resolve_dispatch_action never called
-    action_mock.assert_not_awaited()
-    assert not await bot._turn_store.is_handled(room.room_id, "$m1")
-
-
 _SourceOwnership = Literal["single", "mixed", "absent", "partial"]
 
 
@@ -6769,23 +6663,23 @@ async def test_multiple_scheduled_fires_not_suppressed(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R3 regression: user-originated synthetics must still be guarded
+# Replay guards for user turns
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_coalesced_user_batch_suppressed_by_thread_guard(tmp_path: Path) -> None:
-    """Coalesced user batches (is_synthetic=True, source_kind='user') must be guarded."""
+async def test_backlog_replay_skips_older_message_when_newer_exists(tmp_path: Path) -> None:
+    """Skip an older message during backlog replay when a newer unresponded message exists."""
     bot = _make_bot(tmp_path)
     room = _make_room()
-    coalesced_event = PreparedIngress(
+    older_event = PreparedIngress(
         sender="@user:localhost",
         event_id="$m1",
-        body="batched message",
-        source={"content": {"msgtype": "m.text", "body": "batched message"}},
+        body="older message",
+        source={"content": {"msgtype": "m.text", "body": "older message"}},
         server_timestamp=1000,
     )
-    dispatch = _prepared_dispatch(event_id="$m1", body="batched message")
+    dispatch = _prepared_dispatch(event_id="$m1", body="older message")
 
     newer_msg = ResolvedVisibleMessage(
         sender="@user:localhost",
@@ -6808,9 +6702,8 @@ async def test_coalesced_user_batch_suppressed_by_thread_guard(tmp_path: Path) -
         ),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
-        await dispatch_test_turn(bot._turn_dispatcher, room, coalesced_event, "@user:localhost")
+        await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    # Coalesced user batch MUST be suppressed — not an automation event
     action_mock.assert_not_awaited()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 

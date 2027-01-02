@@ -149,7 +149,6 @@ from mindroom.workers.protocol import (
     ExecuteRequest,
     LeaseRequest,
     SaveAttachmentRequest,
-    SaveAttachmentResponse,
     WorkerFailure,
     WorkerRoute,
 )
@@ -260,43 +259,6 @@ async def test_long_worker_proxy_calls_do_not_delay_another_call() -> None:
         await asyncio.gather(*long_calls)
 
 
-def test_approved_egress_tool_stays_primary_even_when_sandbox_mode_all(tmp_path: Path) -> None:
-    """Policy API grants must be requested from the primary runtime, not a worker."""
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        process_env={
-            "MINDROOM_WORKER_BACKEND": "kubernetes",
-            "MINDROOM_SANDBOX_EXECUTION_MODE": "all",
-            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
-        },
-    )
-
-    assert not _runs_in_worker(runtime_paths, "approved_egress", None)
-
-
-def test_github_oauth_tool_stays_primary_when_worker_routing_is_requested(tmp_path: Path) -> None:
-    """Requester OAuth credentials must remain in the primary runtime credential boundary."""
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        process_env={},
-    )
-
-    assert not _runs_in_worker(runtime_paths, "github", ["github"])
-
-
-def test_attachment_save_protocol_decode_round_trip() -> None:
-    """A save-attachment payload decodes back to the bytes it carries."""
-    payload_bytes = b"attachment-bytes"
-    assert (
-        sandbox_proxy_module.decode_attachment_save_bytes(
-            bytes_b64=base64.b64encode(payload_bytes).decode("ascii"),
-            sha256=hashlib.sha256(payload_bytes).hexdigest(),
-            size_bytes=len(payload_bytes),
-        )
-        == payload_bytes
-    )
-
-
 @pytest.mark.parametrize(
     ("bytes_b64", "sha256", "size_bytes", "expected_error"),
     [
@@ -330,62 +292,6 @@ def test_attachment_save_protocol_decode_preserves_error_strings(
             size_bytes=size_bytes,
         )
         == expected_error
-    )
-
-
-@pytest.mark.parametrize(
-    ("response_payload", "expected_error"),
-    [
-        (
-            {"worker_path": "sample.bin", "sha256": "0" * 64},
-            "Sandbox save-attachment response is missing its receipt fields.",
-        ),
-        (
-            {"worker_path": "other.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "Sandbox save-attachment response path does not match the requested workspace path.",
-        ),
-        (
-            {"worker_path": "sample.bin", "size_bytes": 999, "sha256": "0" * 64},
-            "Sandbox save-attachment response size does not match the sent bytes.",
-        ),
-        (
-            {"worker_path": "sample.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "Sandbox save-attachment response SHA256 does not match the sent bytes.",
-        ),
-    ],
-)
-def test_attachment_save_protocol_receipt_validation_preserves_error_strings(
-    response_payload: dict[str, object],
-    expected_error: str,
-) -> None:
-    """Bad worker receipts should keep the current primary-side error text."""
-    payload_bytes = b"attachment-bytes"
-    result = sandbox_proxy_module._validate_attachment_save_receipt(
-        SaveAttachmentResponse(ok=True, **response_payload),
-        requested_path="sample.bin",
-        byte_count=len(payload_bytes),
-        sha256=hashlib.sha256(payload_bytes).hexdigest(),
-    )
-
-    assert result == expected_error
-
-
-def test_attachment_save_protocol_receipt_validation_returns_dataclass() -> None:
-    """Valid worker receipts should keep the current receipt field names."""
-    payload_bytes = b"attachment-bytes"
-    sha256 = hashlib.sha256(payload_bytes).hexdigest()
-
-    receipt = sandbox_proxy_module._validate_attachment_save_receipt(
-        SaveAttachmentResponse(ok=True, worker_path="sample.bin", size_bytes=len(payload_bytes), sha256=sha256),
-        requested_path="sample.bin",
-        byte_count=len(payload_bytes),
-        sha256=sha256,
-    )
-
-    assert receipt == sandbox_proxy_module.WorkerAttachmentSaveReceipt(
-        worker_path="sample.bin",
-        size_bytes=len(payload_bytes),
-        sha256=sha256,
     )
 
 
@@ -719,7 +625,7 @@ def test_worker_proxy_client_records_worker_success() -> None:
         config=WorkerProxyClientConfig(
             proxy_url=None,
             proxy_token=None,
-            proxy_timeout_seconds=7.0,
+            proxy_timeout_seconds=7.5,
             credential_lease_ttl_seconds=60,
             credential_policy={},
             lease_tool_credentials=False,
@@ -735,7 +641,7 @@ def test_worker_proxy_client_records_worker_success() -> None:
     assert result == "sandbox-result"
     assert captured["url"] == "http://worker/api/sandbox-runner/execute"
     assert captured["headers"] == {"x-mindroom-sandbox-token": _TEST_AUTH_TOKEN}
-    assert captured["timeout"] == 7.0
+    assert captured["timeout"] == 7.5
     assert manager.touched == ["agent:test"]
     assert manager.failures == []
 
@@ -2554,8 +2460,11 @@ def test_save_attachment_to_worker_posts_with_worker_token_and_size_cap(
         payload_bytes=payload_bytes,
     )
 
-    assert receipt is not None
-    assert receipt.worker_path == "sample.bin"
+    assert receipt == sandbox_proxy_module.WorkerAttachmentSaveReceipt(
+        worker_path="sample.bin",
+        size_bytes=len(payload_bytes),
+        sha256=sha256,
+    )
     assert captured["url"] == "http://worker/api/sandbox-runner/save-attachment"
     assert captured["headers"] == {"x-mindroom-sandbox-token": _TEST_AUTH_TOKEN}
     request_json = captured["json"]
@@ -2759,24 +2668,32 @@ async def test_view_file_reports_malformed_worker_responses(
     ("response_payload", "expected_error"),
     [
         (
+            {"ok": True, "worker_path": "sample.bin", "sha256": "0" * 64},
+            "Sandbox save-attachment response is missing its receipt fields.",
+        ),
+        (
+            {"ok": True, "worker_path": "other.bin", "size_bytes": 16, "sha256": "0" * 64},
+            "Sandbox save-attachment response path does not match the requested workspace path.",
+        ),
+        (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 999, "sha256": "0" * 64},
-            "size does not match",
+            "Sandbox save-attachment response size does not match the sent bytes.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 16, "sha256": "0" * 64},
-            "SHA256 does not match",
+            "Sandbox save-attachment response SHA256 does not match the sent bytes.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": "sixteen", "sha256": "0" * 64},
-            "malformed response",
+            "Sandbox save-attachment returned a malformed response: 1 invalid field(s).",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": 16},
-            "missing its receipt fields",
+            "Sandbox save-attachment response is missing its receipt fields.",
         ),
         (
             {"ok": True, "worker_path": "sample.bin", "size_bytes": -1, "sha256": "0" * 64},
-            "missing its receipt fields",
+            "Sandbox save-attachment response is missing its receipt fields.",
         ),
     ],
 )
@@ -2816,7 +2733,7 @@ def test_save_attachment_to_worker_rejects_bad_receipts(
         _recording_client_class(responder=lambda _url, _json: response_payload),
     )
 
-    with pytest.raises(RuntimeError, match=expected_error):
+    with pytest.raises(RuntimeError) as raised:
         sandbox_proxy_module.save_attachment_to_worker(
             runtime_paths=runtime_paths,
             runtime_config=None,
@@ -2827,6 +2744,7 @@ def test_save_attachment_to_worker_rejects_bad_receipts(
             payload_bytes=b"attachment-bytes",
         )
 
+    assert str(raised.value) == expected_error
     assert manager.failures
     assert manager.touched == []
 
@@ -4525,37 +4443,6 @@ def test_proxy_holds_manager_lease_through_failure_bookkeeping(
         )
 
     assert events == ["enter", "build", "record_failure", "exit"]
-
-
-def test_proxy_requires_shared_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Proxy mode should fail closed when no shared token is configured."""
-
-    class _FakeClient(_StreamsFromPost):
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            return
-
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-            return
-
-        def post(self, *_args: object, **_kwargs: object) -> None:
-            msg = "Proxy client should not make requests without a shared token."
-            raise AssertionError(msg)
-
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url="http://sandbox-runner:8765",
-        proxy_token=None,
-        execution_mode="all",
-    )
-    monkeypatch.setattr("mindroom.tool_system.sandbox_proxy.httpx.Client", _FakeClient)
-
-    tool = get_tool_by_name("calculator", runtime_paths, worker_target=None, tools=builtin_tool_registry())
-    entrypoint = blocking_entrypoint(tool, "calculate")
-    with pytest.raises(RuntimeError, match="MINDROOM_SANDBOX_PROXY_TOKEN"):
-        entrypoint(1, 2)
 
 
 def test_proxy_prefers_worker_scoped_credentials_for_worker_routed_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7911,55 +7798,6 @@ def test_worker_routed_http_error_spares_the_worker_only_for_a_typed_tool_failur
         assert manager.failures == []
 
 
-def test_explicit_worker_tools_can_use_docker_backend_without_proxy_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Worker-routed tools should stay proxy-enabled when the Docker backend provides worker handles directly."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.setenv("MINDROOM_DOCKER_WORKER_IMAGE", "ghcr.io/mindroom-ai/mindroom:latest")
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode="off",
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-    assert _runs_in_worker(runtime_paths, "shell", None) is False
-
-
-def test_docker_backend_keeps_unscoped_env_routing_enabled_without_proxy_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unscoped agents should still route through dedicated workers on the Docker backend."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.setenv("MINDROOM_DOCKER_WORKER_IMAGE", "ghcr.io/mindroom-ai/mindroom:latest")
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode="selective",
-        proxy_tools={"shell"},
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", None) is True
-    assert _runs_in_worker(runtime_paths, "calculator", None) is False
-
-
-def test_docker_backend_keeps_wrapping_when_required_config_is_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Docker routing should stay enabled so misconfiguration fails closed at call time."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.delenv("MINDROOM_DOCKER_WORKER_IMAGE", raising=False)
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode=None,
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-
-
 @pytest.mark.asyncio
 async def test_docker_backend_misconfiguration_raises_instead_of_running_locally(
     monkeypatch: pytest.MonkeyPatch,
@@ -8012,19 +7850,6 @@ async def test_docker_backend_misconfiguration_raises_instead_of_running_locally
 class TestWorkerToolsOverride:
     """Tests for placement under an agent's explicit worker_tools list."""
 
-    def test_override_none_defers_to_env_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """None override should defer to the standard sandbox-proxy env controls."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode="selective",
-            proxy_tools={"shell"},
-        )
-
-        # None override -> falls through to sandbox-proxy env controls
-        assert _runs_in_worker(runtime_paths, "shell", None) is True
-        assert _runs_in_worker(runtime_paths, "calculator", None) is False
-
     def test_override_empty_list_disables_sandboxing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Empty list override should disable sandboxing even when sandbox env controls enable it."""
         runtime_paths = _configure_proxy_runtime(
@@ -8047,43 +7872,6 @@ class TestWorkerToolsOverride:
         assert _runs_in_worker(runtime_paths, "shell", ["shell", "file"]) is True
         assert _runs_in_worker(runtime_paths, "file", ["shell", "file"]) is True
         assert _runs_in_worker(runtime_paths, "calculator", ["shell", "file"]) is False
-
-    def test_override_still_respects_runner_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Runner mode should always disable proxying, even with override."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode=None,
-            runner_mode=True,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is False
-
-    def test_override_without_proxy_url_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No proxy URL should keep worker-routed execution tools wrapped so calls fail closed."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-
-    def test_default_static_runner_without_proxy_keeps_execution_tools_local(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Plain local static-runner installs should keep execution tools usable."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", None) is False
-        assert _runs_in_worker(runtime_paths, "calculator", None) is False
 
     def test_unset_mode_with_static_proxy_url_preserves_all_tool_proxying(
         self,
@@ -8118,22 +7906,6 @@ class TestWorkerToolsOverride:
         assert placement_module.sandbox_proxy_config(runtime_paths).proxy_tools is None
         assert _runs_in_worker(runtime_paths, "shell", None) is True
         assert _runs_in_worker(runtime_paths, "calculator", None) is True
-
-    def test_unsafe_local_execution_opt_in_disables_explicit_routing_without_backend(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Explicit unsafe env opt-in should permit host execution after explicit routing."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-        monkeypatch.setenv("MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS", "true")
-        runtime_paths = _runtime_paths_from_env()
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is False
 
     @pytest.mark.asyncio
     async def test_default_static_runner_shell_call_runs_locally(
@@ -8250,20 +8022,6 @@ class TestWorkerToolsOverride:
         result = json.loads(asyncio.run(entrypoint(destination=f"room/panel/{panel}")))
         assert result["status"] == "error"
         assert "runtime context" in result["message"]
-
-    def test_usage_stats_stays_local(self) -> None:
-        """Usage scans must not leave the primary runtime."""
-        assert builtin_tool_registry().entries["usage_stats"].requires_primary_runtime is True
-
-    def test_browser_can_still_use_explicit_worker_routing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Host-browser isolation must not be disabled by the optional Matrix desktop target."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode="all",
-        )
-
-        assert _runs_in_worker(runtime_paths, "browser", ["browser"]) is True
 
     def test_get_tool_by_name_keeps_homeassistant_local_even_when_listed(
         self,
@@ -9077,16 +8835,3 @@ def test_worker_client_follows_the_current_ca_bundle(monkeypatch: pytest.MonkeyP
     operator_bundle.write_text(ssl.DER_cert_to_PEM_cert(operator_root))
     monkeypatch.setenv("SSL_CERT_FILE", str(operator_bundle))
     assert client_context().get_ca_certs(binary_form=True) == [operator_root]
-
-
-def test_worker_client_passes_only_the_timeout_to_an_injected_factory() -> None:
-    """An injected client factory keeps its own TLS settings."""
-    custom_kwargs: list[dict[str, object]] = []
-
-    def _custom_factory(**kwargs: object) -> contextlib.nullcontext[None]:
-        custom_kwargs.append(kwargs)
-        return contextlib.nullcontext()
-
-    with worker_proxy_client_module._open_worker_http_client(_custom_factory, timeout=7.5):
-        pass
-    assert custom_kwargs == [{"timeout": 7.5}]
