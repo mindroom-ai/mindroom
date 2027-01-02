@@ -26,6 +26,7 @@ from mindroom.agent_loop import run as loop_run
 from mindroom.ai import ai_response
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.approval.manager import get_approval_store
+from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
@@ -41,7 +42,7 @@ from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, INTERRUPTED_CALL_R
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError, RateLimited
-from mindroom.llm.media import Image
+from mindroom.llm.media import Image, Video
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -639,7 +640,7 @@ async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_pa
 
     def held_build(self: _DeskTools) -> None:
         loop.call_soon_threadsafe(building.set)
-        release.wait(_SETTLE_SECONDS)
+        assert release.wait(_SETTLE_SECONDS), "Timed out waiting to release the agent build"
         build(self)
 
     async with _chat(tmp_path, monkeypatch, _publish(), answer("Never sent.")) as chat:
@@ -649,10 +650,9 @@ async def test_a_stop_while_the_agent_is_built_again_leaves_the_run_stored_as_pa
         approval = asyncio.create_task(chat.decide(one=True))
         try:
             await asyncio.wait_for(building.wait(), _SETTLE_SECONDS)
-            stopping = await _stop(chat.bot, "$sent1", 5)
+            await chat.stop()
         finally:
             release.set()
-        await asyncio.wait_for(stopping, _SETTLE_SECONDS)
         await approval
 
         assert _DeskTools.ran == []
@@ -746,13 +746,30 @@ async def test_a_new_attempt_after_approval_keeps_the_request(
     photo = Image(url="https://example.test/photo.png", id="att_photo")
     async with _chat(tmp_path, monkeypatch, *before, *after, answer("Done.")) as chat:
         chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        target = _target()
+        clip = register_bytes_attachment(
+            chat.bot.storage_path,
+            b"original clip",
+            kind="video",
+            mime_type="video/mp4",
+            attachment_id="att_clip",
+            filename="clip.mp4",
+            room_id=target.room_id,
+            thread_id=target.resolved_thread_id,
+            sender=_USER,
+        )
+        assert clip is not None
+        video = Video(filepath=str(clip.local_path), id=clip.attachment_id)
         await chat.say(
             prompt="Describe this photo.",
             model_prompt="Describe this photo.\n\nAttachment: photo.png (att_photo)",
             member_display_names={_USER: "Riley"},
-            media=MediaInputs(images=(photo,)),
+            media=MediaInputs(images=(photo,), videos=(video,)),
+            attachment_ids=(clip.attachment_id,),
             transient_enrichment_items=(EnrichmentItem(key="room_note", text="Room: field notes."),),
         )
+        assert any(video in (message.videos or ()) for message in chat.model.requests[0].messages)
+        clip.local_path.write_bytes(b"replaced clip")
         await chat.decide(one=True)
 
         assert (await chat.shown()).state is ReplyState.COMPLETED
@@ -760,6 +777,7 @@ async def test_a_new_attempt_after_approval_keeps_the_request(
         current = [message for message in request.messages if message.role == "user" and not message.from_history]
         [prompt] = [message for message in current if "Describe this photo." in message.get_content_string()]
         assert [image.id for message in request.messages for image in message.images or ()] == [photo.id]
+        assert not any(message.videos for message in request.messages)
         text = prompt.get_content_string()
         assert text.count("<msg ") == text.count("</msg>") == 1
         assert 'display_name="Riley"' in text

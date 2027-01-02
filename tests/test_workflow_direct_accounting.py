@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.hooks.context import TurnLifecycleContext, TurnPlanContext
+    from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_sources import SourceFate
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -158,8 +159,9 @@ async def _start(
     stack: WorkflowStack,
     *,
     restrictions: TurnRestrictions | None = None,
+    request: ResponseRequest | None = None,
 ) -> asyncio.Task[SourceFate]:
-    request = _plain_request(_target())
+    request = request or _plain_request(_target())
     if restrictions is not None:
         envelope = request.response_envelope
         envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))

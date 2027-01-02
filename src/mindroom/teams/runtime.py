@@ -34,7 +34,7 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus, TeamRunRecord
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.teams.delegate_tools import DELEGATION_TOOLS, answer_delegation, delegate_functions
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
 
@@ -252,7 +252,7 @@ def _answer_delegation(
     pause notice, and a team that pauses again stores it. A provider may reuse a call id in a later request, so the
     call's message is the latest under its id.
     """
-    call = answer_delegation(record.tools or (), member, resumed)
+    call = answer_delegation(record.editable_tools(), member, resumed)
     if call is None:
         return
     for index in reversed(range(len(messages))):
@@ -332,7 +332,7 @@ class _MemberRuns:
                 team_id=self.record.team_id,
                 member_id=member.id,
                 run_id=ctx.run_id,
-                exc_info=True,
+                **exception_log_fields(error),
             )
             failed = await fail_unbuilt_run(
                 ctx,
@@ -411,7 +411,7 @@ class _MemberRuns:
                 team_id=self.record.team_id,
                 member_id=member.id,
                 run_id=run_id,
-                error=str(error),
+                error_type=type(error).__name__,
             )
         return next(run for run in self.record.ended_member_runs if run.run_id == run_id)
 
@@ -447,8 +447,12 @@ async def _drive_team(
             active_messages = messages if leader_messages is None else leader_messages
             try:
                 on_usage_updated(active_leader, active_messages)
-            except Exception:
-                logger.warning("team_usage_progress_hook_failed", team_id=record.team_id, exc_info=True)
+            except Exception as error:
+                logger.warning(
+                    "team_usage_progress_hook_failed",
+                    team_id=record.team_id,
+                    **exception_log_fields(error),
+                )
 
         def note_leader_usage(state: LoopState) -> None:
             if isinstance(state.record, TeamRunRecord):

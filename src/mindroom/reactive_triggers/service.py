@@ -21,8 +21,8 @@ from mindroom.agent_activity.recorder import ActivityContext, record_activity
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.event_journal.models import ConversationCursor
-from mindroom.event_sources import EventSourceDeliveryReceipts, EventSourceReceiptReadError, EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -38,6 +38,11 @@ from mindroom.reactive_triggers.dispatch import (
     dispatch_reactive_trigger,
     dispatch_reactive_trigger_health_notice,
     reactive_trigger_transaction_id,
+)
+from mindroom.reactive_triggers.event_sources import (
+    EventSourceDeliveryReceipts,
+    EventSourceReceiptReadError,
+    EventSourceRegistry,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
@@ -1767,14 +1772,17 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            with judgment_observation(
-                self._hook_bindings() if self._hook_bindings is not None else None,
-                live_config,
-                self.runtime_paths,
-                owner=self,
-                agent_name=rule.target.agent,
-                room_id=rule.target.room_id,
-                thread_id=rule.target.thread_id,
+            with (
+                bind_logging_config(self.config_provider),
+                judgment_observation(
+                    self._hook_bindings() if self._hook_bindings is not None else None,
+                    live_config,
+                    self.runtime_paths,
+                    owner=self,
+                    agent_name=rule.target.agent,
+                    room_id=rule.target.room_id,
+                    thread_id=rule.target.thread_id,
+                ),
             ):
                 outcome = await evaluate_triage(
                     rule,

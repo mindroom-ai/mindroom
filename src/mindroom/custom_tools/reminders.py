@@ -17,7 +17,7 @@ from mindroom.reminders.models import PublicStatus, ReminderCreateRequest, Remin
 from mindroom.reminders.store import QuotaExceededError, ReminderConflictError, ReminderNotFoundError, ReminderStore
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:

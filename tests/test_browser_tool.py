@@ -58,9 +58,9 @@ from mindroom.desktop.protocol import (
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.message_target import MessageTarget
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, validated_connect_addresses
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.scheduling.scheduled_tool_calls import _invalid_arguments
-from mindroom.server_fetch_url import ServerFetchUrlError, validated_connect_addresses
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolManagedInitArg
@@ -1468,7 +1468,7 @@ async def test_desktop_target_forwards_loopback_urls_while_blocking_private_and_
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 80)))]
         raise socket.gaierror
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", fake_getaddrinfo)
     forwarded_urls = [
         ("open", "http://localhost:3000/app"),
         ("open", "http://sub.localhost:5173/dev"),
@@ -1551,7 +1551,7 @@ async def test_desktop_legacy_bridge_cold_cache_probes_once_and_rejects_loopback
         dns_queries.append(host)
         raise socket.gaierror
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", fail_dns)
     status_resp = DesktopResponse(
         request_id="probe-legacy",
         session_id="session",
@@ -1606,7 +1606,7 @@ async def test_desktop_modern_bridge_cold_cache_probes_once_and_forwards_loopbac
         dns_queries.append(host)
         raise socket.gaierror
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", fail_dns)
     request = AsyncMock(
         side_effect=[
             DesktopResponse(

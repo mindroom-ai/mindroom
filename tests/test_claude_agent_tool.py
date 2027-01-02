@@ -29,8 +29,6 @@ from claude_agent_sdk import (
 )
 
 import mindroom.tools  # noqa: F401
-from mindroom import claude_sdk_process
-from mindroom import claude_sdk_process as process_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
@@ -40,6 +38,8 @@ from mindroom.custom_tools import claude_agent as claude_agent_module
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import load_scope_session
 from mindroom.message_target import MessageTarget
+from mindroom.providers import claude_sdk_process
+from mindroom.providers import claude_sdk_process as process_module
 from mindroom.runtime_shutdown import run_process_shutdown_closers
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call

@@ -656,7 +656,20 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
 
 
 @pytest.mark.asyncio
-async def test_tool_hook_bridge_preserves_original_error_when_failure_recording_breaks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("opt_out", [False, True])
+@pytest.mark.parametrize(
+    ("broken", "event"),
+    [
+        ("tool_hooks.record_tool_failure", "Failed to record tool failure"),
+        ("tool_calls._append_tool_call_record", "Failed to persist tool failure record"),
+    ],
+)
+async def test_tool_hook_bridge_preserves_original_error_when_failure_recording_breaks(
+    tmp_path: Path,
+    opt_out: bool,
+    broken: str,
+    event: str,
+) -> None:
     """Secondary logging failures should not mask the original tool exception."""
     seen_errors: list[BaseException | None] = []
 
@@ -666,6 +679,8 @@ async def test_tool_hook_bridge_preserves_original_error_when_failure_recording_
 
     registry = HookRegistry.from_plugins([_plugin("tool-policy", [after])])
     runtime_context = _tool_runtime_context(tmp_path, hook_registry=registry)
+    if opt_out:
+        runtime_context.config.agents["code"].log_llm_requests = False
     bridge = tool_policy(registry, runtime_paths=runtime_context.runtime_paths)
     error = ValueError("boom")
 
@@ -674,8 +689,8 @@ async def test_tool_hook_bridge_preserves_original_error_when_failure_recording_
         raise error
 
     with (
-        patch("mindroom.tool_system.tool_hooks.record_tool_failure", side_effect=RuntimeError("disk full")),
-        patch("mindroom.tool_system.tool_hooks.logger.exception") as mock_logger_exception,
+        patch(f"mindroom.tool_system.{broken}", side_effect=RuntimeError("disk full")),
+        capture_logs() as logs,
         tool_runtime_context(runtime_context),
         pytest.raises(ValueError, match="boom") as exc_info,
     ):
@@ -685,11 +700,9 @@ async def test_tool_hook_bridge_preserves_original_error_when_failure_recording_
     assert len(seen_errors) == 1
     assert isinstance(seen_errors[0], ValueError)
     assert str(seen_errors[0]) == "boom"
-    mock_logger_exception.assert_called_once_with(
-        "Failed to record tool failure",
-        tool_name="explode",
-        correlation_id="corr-runtime",
-    )
+    [record] = [entry for entry in logs if entry["event"] == event]
+    assert (record["tool_name"], record["correlation_id"]) == ("explode", "corr-runtime")
+    assert bool(record.get("exc_info")) is not opt_out
 
 
 @pytest.mark.asyncio
@@ -2757,3 +2770,73 @@ async def test_a_publication_after_a_turn_captured_its_plugins_leaves_its_agent_
     assert seen == [("hook", 1), ("tool", 1)]
     await reply()
     assert seen[2:] == [("hook", 2), ("tool", 2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("global_logging", "mode"),
+    [(True, "opt-out"), (False, "opt-out"), (True, "removed"), (True, "inherited")],
+)
+async def test_live_agent_opt_out_keeps_tool_diagnostics_and_unmodified_results(
+    tmp_path: Path,
+    global_logging: bool,
+    mode: str,
+) -> None:
+    """Only the operator diagnostics lose payloads; the caller and the normal recorder still see them."""
+    runtime = _tool_runtime_context(tmp_path, log_llm_requests=global_logging)
+    live = runtime.config.model_copy(deep=True)
+    if mode == "removed":
+        del live.agents["code"]
+    elif mode == "opt-out":
+        live.agents["code"].log_llm_requests = False
+    bridge = tool_policy(HookRegistry.empty())
+    finished: list[object] = []
+
+    class _Recorder:
+        async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
+            assert args == {"path": "payload argument"}
+            return tool_name
+
+        async def finished(self, _call_id: str, _tool_name: str, _args: Mapping[str, object], result: object) -> None:
+            finished.append(result)
+
+    refusal = ToolOutcome(content="payload outcome", is_error=True)
+    error = ValueError("payload exception")
+
+    async def succeed(**_kwargs: object) -> str:
+        return "payload result"
+
+    async def refuse(**_kwargs: object) -> ToolOutcome:
+        return refusal
+
+    async def fail(**_kwargs: object) -> None:
+        cause = RuntimeError("payload cause")
+        raise error from cause
+
+    args = {"path": "payload argument"}
+    with (
+        tool_runtime_context(replace(runtime, config_provider=lambda: live)),
+        recording_tool_calls(_Recorder()),
+        capture_logs() as logs,
+    ):
+        assert await bridge("read_file", succeed, args) == "payload result"
+        assert await bridge("read_file", refuse, args) is refusal
+        with pytest.raises(ValueError, match="payload exception") as raised:
+            await bridge("read_file", fail, args)
+    assert raised.value is error
+    assert finished == ["payload result", refusal, error]
+    [warning] = [record for record in logs if record["event"] == "tool_call_failed"]
+    assert warning["error_type"] == "ValueError"
+    assert "payload" not in str(warning)
+    assert not warning.get("exc_info")
+
+    flush_tool_call_logs()
+    log_path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    raw = log_path.read_text()
+    records = [json.loads(line) for line in raw.splitlines()]
+    assert ("payload" in raw) == (mode == "inherited")
+    assert [record["success"] for record in records] == ([True] if global_logging else []) + [False, False]
+    assert all(
+        record["arguments"] == (args if mode == "inherited" else {}) and record["duration_ms"] >= 0
+        for record in records
+    )

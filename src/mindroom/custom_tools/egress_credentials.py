@@ -6,38 +6,46 @@ calls this tool to tell the user which services the egress broker can inject
 credentials for, which of them have a key or a connected account Agent Keys
 may use in this agent's scope, and where to add the missing ones. Each service says whether
 the administrator defined it (``source: "config"``) or the user added it in
-this scope (``source: "user"``). The tool reports names and flags only; it
-never reads a secret, access token, or connect link into its output.
+this scope (``source: "user"``). It never reads a secret, access token, or connect
+link into its output. Managers can ask for ordered safe rule summaries.
 For a missing key the agent calls ``request_secret``, which posts a card in the
 conversation. MindRoom Chat sends the key to the backend over HTTPS or inline
 Matrix Olm for storage in Agent Keys, never through a room event, the tool, or the model.
-Use ``edit_egress_service`` to propose changing a personal API-key service's
-name, description, or restriction flag without touching its key or rules.
+Use ``edit_egress_service`` to propose one rule change, or edit a personal
+API-key service's labels or restriction flag, without touching its key.
 """
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
-from dataclasses import replace
+import stat
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
-from mindroom.config.egress_broker import EgressService
+from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.egress_broker import EGRESS_SERVICE_NAME_PATTERN, EgressService
 from mindroom.config.main import validation_issue_message
+from mindroom.config.personal_agents import live_generated_agent_owners, personal_agent_roster_lock_path
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import personal_page_served
 from mindroom.egress_broker.key_access import egress_key_access, service_key_refusal
 from mindroom.egress_broker.messages import CONNECTIONS_PAGE_NOT_SERVED
 from mindroom.egress_broker.oauth_source import oauth_status
+from mindroom.egress_broker.rule_edits import review_rule_edit
+from mindroom.egress_broker.rule_summaries import rule_summaries
 from mindroom.egress_broker.secrets import egress_key_path, is_personal_target, service_status
 from mindroom.egress_broker.service import manage_url
 from mindroom.egress_broker.user_services import (
     UserServiceConflictError,
     consistent_read,
+    edit_user_service,
     effective_config,
     load_authored_user_service,
     save_user_service,
@@ -45,7 +53,9 @@ from mindroom.egress_broker.user_services import (
     services_for_agent,
     user_service_hosts_error,
 )
+from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
+from mindroom.redaction import redact_sensitive_data
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.secret_request_cards import (
     LINK_REFUSAL,
@@ -59,13 +69,16 @@ from mindroom.secret_request_cards import (
 from mindroom.secret_requests import SECRET_REQUEST_TTL_SECONDS, KeyTarget, secret_request_hosts
 from mindroom.tool_jobs.approvals import ask_tool_call_review
 from mindroom.tool_jobs.control import job_checkpoint
+from mindroom.tool_jobs.execution_authority import current_execution_grant
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
+from mindroom.tool_system.sync_entrypoint import current_sync_tool_completion, run_sync_tool_entrypoint
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
+    from mindroom.config.egress_broker import EgressBrokerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
@@ -112,12 +125,12 @@ _ADD_ON_PAGE = (
 
 def _key_access_refusal(
     context: ToolRuntimeContext,
+    config: Config,
     requester_id: str,
     agent_name: str,
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Return why the requester may not set this agent's keys, or None when they may, as on the Agent Keys pages."""
-    config = context.current_config
     memberships = context.agent_reply_memberships
     if memberships is None:
         return "This turn cannot check who may set this agent's keys, so no card was posted."
@@ -230,76 +243,247 @@ def _review_value(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _edit_target(context: ToolRuntimeContext, config: Config, approver: str, agent: str) -> ResolvedWorkerTarget:
+def _edit_input_refusal(service: str, edit_service: dict[str, object]) -> str | None:
+    if not EGRESS_SERVICE_NAME_PATTERN.fullmatch(service):
+        return "Give a valid service ID from `list_egress_credentials`."
+    if "rule" in edit_service:
+        if edit_service.keys() != {"rule"}:
+            return "A rule edit cannot be mixed with other edits."
+    elif edit_service.keys() - set(_EDITABLE):
+        return f"Give a service ID and edit only `rule` or {', '.join(_EDITABLE)}."
+    if not isinstance(edit_service.get("restrict_to_rules", False), bool):
+        return "`restrict_to_rules` must be a boolean."
+    return None
+
+
+def _edit_target(
+    context: ToolRuntimeContext,
+    config: Config,
+    approver: str,
+    bound: ResolvedWorkerTarget,
+    *,
+    rule_edit: bool,
+) -> ResolvedWorkerTarget:
     paths = context.runtime_paths
-    if resolve_tool_approval_approver(config, paths, context.requester_id) != approver:
-        msg = "The requester changed."
-        raise ValueError(msg)
+    agent = bound.routing_agent_name
+    assert agent is not None
     identity = replace(context.execution_identity, requester_id=approver)
     target = resolve_agent_execution(agent, config, paths, execution_identity=identity).worker_target
-    if target is None or not is_personal_target(target):
-        msg = "Only services in a personal key store can be edited here."
+    if target is None or not (is_personal_target(target) or (rule_edit and target.worker_scope == "shared")):
+        msg = (
+            "Only services in a personal or named shared key store can have rules edited here."
+            if rule_edit
+            else ("Only services in a personal key store can be edited here.")
+        )
         raise ValueError(msg)
-    if refusal := _key_access_refusal(context, approver, agent, paths):
+    if target.worker_scope != bound.worker_scope or (
+        is_personal_target(target)
+        and (
+            bound.execution_identity is None
+            or resolve_tool_approval_approver(config, paths, bound.execution_identity.requester_id) != approver
+        )
+    ):
+        msg = "The agent's key store changed."
+        raise ValueError(msg)
+    if refusal := _key_access_refusal(context, config, approver, agent, paths):
         raise ValueError(refusal)
     return target
 
 
+def _key_identity(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        msg = "The stored key file could not be verified."
+        raise ValueError(msg)
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _EditSnapshot:
+    approver: str
+    target: ResolvedWorkerTarget
+    slot: Path
+    key: tuple[int, ...] | None
+    authored: str
+    effective: str
+    candidate: str
+    candidate_effective: str
+    review: str
+
+
+def _edit_labels(old: EgressService, name: str, patch: dict[str, object]) -> tuple[EgressService, dict[str, str]]:
+    previous = old.model_dump(include=set(_EDITABLE))
+    updates = {key: patch[key] for key in _EDITABLE if key in patch and patch[key] != previous[key]}
+    if not updates:
+        msg = "There are no changes to approve."
+        raise ValueError(msg)
+    candidate = EgressService.model_validate({**old.authored_model_dump(), **updates})
+    review = {
+        "service": name,
+        **{key: f"{_review_value(previous[key])} → {_review_value(value)}" for key, value in updates.items()},
+    }
+    if "restrict_to_rules" in updates:
+        review["effect"] = _EDIT_EFFECTS[candidate.restrict_to_rules]
+    if len(review) > 3:
+        msg = "The approval card cannot review that many fields. Propose fewer changes at a time."
+        raise ValueError(msg)
+    return candidate, review
+
+
+def _rule_review_target(target: ResolvedWorkerTarget, name: str) -> str:
+    assert target.worker_scope is not None
+    scope = {
+        "shared": "Shared key store (anyone using this agent)",
+        "user": "Personal key store (your user-scoped agents)",
+        "user_agent": "Personal key store (only you on this agent)",
+    }[target.worker_scope]
+    return f"{scope}; service {_review_value(name)} on agent {_review_value(target.routing_agent_name)}"
+
+
+@contextmanager
+def _current_edit_scope(
+    context: ToolRuntimeContext,
+    bound: ResolvedWorkerTarget,
+    *,
+    rule_edit: bool,
+) -> Iterator[tuple[Config, str, ResolvedWorkerTarget]]:
+    orchestrator = context.orchestrator
+    if orchestrator is None:
+        msg = "The published configuration is unavailable in this context."
+        raise ValueError(msg)
+    paths = context.runtime_paths
+    agent = bound.routing_agent_name
+    assert agent is not None
+    # Match the broker's store -> API order and the editor's API -> roster order.
+    with consistent_read(), orchestrator.hold_published_config(paths) as config:
+        # Use the bot's own config, not a provider that may reenter the publication lock.
+        applied = orchestrator.config
+        owners = config.generated_agent_owners(agent)
+        if applied.generated_agent_owners(agent) != owners:
+            msg = "The generated agent's ownership changed."
+            raise ValueError(msg)
+        roster = (
+            advisory_file_lock(personal_agent_roster_lock_path(paths), exclusive=False)
+            if owners is not None
+            else nullcontext()
+        )
+        with roster:
+            if owners is not None and tuple(live_generated_agent_owners(paths).get(agent, ())) != owners:
+                msg = "The generated agent's ownership changed."
+                raise ValueError(msg)
+            approver = resolve_tool_approval_approver(config, paths, context.requester_id)
+            if approver is None:
+                raise ValueError(_NO_PERSON_NOTE)
+            if resolve_tool_approval_approver(applied, paths, context.requester_id) != approver:
+                msg = "The canonical requester changed."
+                raise ValueError(msg)
+            target = _edit_target(context, config, approver, bound, rule_edit=rule_edit)
+            if applied is not config and _edit_target(context, applied, approver, bound, rule_edit=rule_edit) != target:
+                msg = "The agent's key store changed."
+                raise ValueError(msg)
+            if (grant := current_execution_grant()) is not None:
+                orchestrator.authorize_retained_tool_call(applied, *grant)
+                if config is not applied:
+                    orchestrator.authorize_retained_tool_call(config, *grant)
+            yield config, approver, target
+
+
 def _prepare_edit(
     context: ToolRuntimeContext,
-    approver: str,
-    agent: str,
+    bound: ResolvedWorkerTarget,
     name: str,
     patch: dict[str, object],
     *,
-    baseline: tuple[Path, str] | None = None,
-) -> tuple[tuple[Path, str], dict[str, object]]:
-    with consistent_read():
-        config = context.current_config
-        target = _edit_target(context, config, approver, agent)
+    baseline: _EditSnapshot | None = None,
+) -> _EditSnapshot:
+    rule_edit = "rule" in patch
+    with _current_edit_scope(context, bound, rule_edit=rule_edit) as (config, approver, target):
         manager = get_runtime_credentials_manager(context.runtime_paths)
         broker = config.egress_broker
-        if name in broker.services:
-            raise UserServiceConflictError(name)
-        stored = load_authored_user_service(manager, target, name)
-        slot = egress_key_path(manager, target, name)
-        if stored is None or slot is None or not _is_api_key_service(stored[1]):
-            msg = "Unknown service or not a personal API-key service."
+
+        def prepare(
+            authored: object,
+            old: EgressService,
+            effective: EgressBrokerConfig,
+        ) -> tuple[EgressService, _EditSnapshot]:
+            slot = egress_key_path(manager, target, name)
+            if slot is None or not _is_api_key_service(old):
+                msg = "Unknown service or not an editable API-key service."
+                raise ValueError(msg)
+            key = _key_identity(slot)
+            if rule_edit:
+                candidate, rule, effect = review_rule_edit(
+                    old,
+                    patch["rule"],
+                    key_present=key is not None,
+                    service_name=name,
+                    operator=broker,
+                    effective=effective,
+                )
+                review = {"target": _rule_review_target(target, name), "rule": rule, "effect": effect}
+            else:
+                candidate, review = _edit_labels(old, name, patch)
+            if refusal := user_service_hosts_error(broker, candidate):
+                # A rule proposal or an unrelated stored rule can contain private text in a host field.
+                msg = "The service destinations are not allowed by the administrator." if rule_edit else refusal
+                raise ValueError(msg)
+            snapshot = _EditSnapshot(
+                approver=approver,
+                target=target,
+                slot=slot,
+                key=key,
+                authored=json.dumps(authored, sort_keys=True),
+                effective=old.model_dump_json(),
+                candidate=json.dumps(candidate.authored_model_dump(), sort_keys=True),
+                candidate_effective=candidate.model_dump_json(),
+                review=json.dumps(review),
+            )
+            if baseline is not None:
+                if snapshot != baseline:
+                    msg = "The service, key store, or reviewed change changed while awaiting approval."
+                    raise ValueError(msg)
+                # A Stop can land while this worker waits for the store lock after the approval checkpoint.
+                job_checkpoint(approval=True)
+                if (grant := current_execution_grant()) is None or grant[1].tool.function.name != "edit_egress_service":
+                    msg = "This edit requires a live tool grant."
+                    raise ValueError(msg)
+            return candidate, snapshot
+
+        return edit_user_service(broker, manager, target, name, prepare=prepare, write=baseline is not None)
+
+
+def _list_rules(context: ToolRuntimeContext, bound: ResolvedWorkerTarget, name: str) -> str:
+    grant = current_execution_grant()
+    if (
+        grant is None
+        or not isinstance(grant[1].tool.toolkit, EgressCredentialsTools)
+        or grant[1].tool.function.name != "list_egress_credentials"
+        or grant[1].arguments.get("rules_for") != name
+    ):
+        msg = "Named rule discovery requires a live grant for this lookup."
+        raise ValueError(msg)
+    with _current_edit_scope(context, bound, rule_edit=True) as (config, _, target):
+        if not EGRESS_SERVICE_NAME_PATTERN.fullmatch(name) or name in config.egress_broker.services:
+            msg = "No editable API-key service is available for this requester."
             raise ValueError(msg)
-        authored, old = stored
-        before = (slot, json.dumps(authored, sort_keys=True))
-        if baseline is not None and before != baseline:
-            msg = "The service or its key store changed while awaiting approval."
+        stored = load_authored_user_service(get_runtime_credentials_manager(context.runtime_paths), target, name)
+        if stored is None or not _is_api_key_service(stored[1]):
+            msg = "Unknown service or not an editable API-key service."
             raise ValueError(msg)
-        updates = {key: patch[key] for key in _EDITABLE if key in patch and patch[key] != getattr(old, key)}
-        if not updates:
-            msg = "There are no changes to approve."
-            raise ValueError(msg)
-        candidate = EgressService.model_validate({**old.authored_model_dump(), **updates})
-        if refusal := user_service_hosts_error(broker, candidate):
-            raise ValueError(refusal)
-        review: dict[str, object] = {"service": name}
-        review.update(
-            {key: f"{_review_value(getattr(old, key))} → {_review_value(getattr(candidate, key))}" for key in updates},
-        )
-        if "restrict_to_rules" in updates:
-            review["effect"] = _EDIT_EFFECTS[candidate.restrict_to_rules]
-        if len(review) > 3:
-            msg = "The approval card cannot review that many fields. Propose fewer changes at a time."
-            raise ValueError(msg)
-        if baseline is not None:
-            # A Stop can land while this worker waits for the store lock after the approval checkpoint.
-            job_checkpoint(approval=True)
-        save_user_service(
-            manager,
-            target,
-            name,
-            candidate,
-            config_services=broker.services,
-            oauth_providers=(),
-            write=baseline is not None,
-        )
-        return before, review
+        rules = []
+        for number, summary in enumerate(rule_summaries(stored[1]), start=1):
+            data = summary.model_dump(exclude_none=True)
+            safe_text = all(
+                not isinstance(value, str) or (value.isascii() and value.isprintable()) for value in data.values()
+            )
+            if safe_text and redact_sensitive_data(data) == data:
+                rules.append({"number": number, **data})
+            else:
+                rules.append({"number": number, "editor_only": True})
+        return json.dumps({"service": name, "rules": rules})
 
 
 class EgressCredentialsTools(Toolkit):
@@ -328,16 +512,11 @@ class EgressCredentialsTools(Toolkit):
             return replace(function, direct_only=True, reviews_in_job=True)
         return function
 
-    def list_egress_credentials(self) -> str:
-        """List Agent Keys egress services available to this agent, credential status, and `manage_url`.
+    def list_egress_credentials(self, rules_for: str | None = None) -> str:
+        """List Agent Keys services, credential status and manage_url. Call with no arguments for status. For rule edits, managers can pass rules_for=<service ID> to read numbered rules.
 
-        Call after `credential_not_configured` or before asking for credentials. Each service reports `configured`,
-        `active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may
-        reuse the service's connected account), `oauth_access` (`read`|`read_write`|null),
-        `can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a
-        `github_app` service covers; takes no key), and `separate_account` (user account-only; selected via
-        `X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API
-        keys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.
+        After credential_not_configured, check status first. Never ask for a key in chat; use request_secret for missing API keys, manage_url as fallback.
+        source: config|user. active_source: key|oauth|github_app. oauth_reuse and oauth_access describe account permissions. If unconfigured see can_connect_account/provider. github_app_repositories limits GitHub Apps (no key). Select separate_account with X-Agent-Keys-Service. Personal API-key services report restrict_to_rules.
         """
         settable = self._settable()
         link = manage_url(self._runtime_paths) if settable else None
@@ -346,6 +525,8 @@ class EgressCredentialsTools(Toolkit):
         context = get_tool_runtime_context()
         if context is None:
             return self._payload([], link, _NO_CONFIG_NOTE)
+        if rules_for is not None:
+            return self._named_rules(context, self._worker_target, rules_for)
         config = context.current_config
         agent_name = self._worker_target.routing_agent_name
         manager = get_runtime_credentials_manager(self._runtime_paths)
@@ -364,38 +545,57 @@ class EgressCredentialsTools(Toolkit):
         note = self._note(link, settable=settable, shared=not is_personal_target(self._worker_target))
         return self._payload(entries, link, note)
 
-    async def edit_egress_service(self, service: str, edit_service: dict[str, object]) -> str:
-        """Propose an edit to a personal user-authored API-key service, keeping its key and rules.
+    def _named_rules(self, context: ToolRuntimeContext, target: ResolvedWorkerTarget, service: str) -> str:
+        if target.routing_agent_name is None:
+            return self._request_error(_NO_WORKER_NOTE)
+        try:
+            return _list_rules(context, target, service)
+        except (OSError, ValueError):
+            return self._request_error("No editable rules are available here. Use the Agent Keys page instead.")
 
-        Use a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),
-        `display_name`, and `description`. Propose at most two changes per card; changing the restriction needs
-        its own card so the warning fits. A managed conversation job asks the user to approve the exact changes.
+    async def edit_egress_service(self, service: str, edit_service: dict[str, object]) -> str:
+        """Propose one edit to a user-defined Agent Keys API-key service for human approval. Keep its key.
+
+        Use list_egress_credentials(rules_for=...) for 1-based rule numbers. Pass edit_service in one of these forms:
+        {"rule":{"action":"add","host":"api.example.test","path_prefix":"/v1","auth":{"type":"bearer"}}}
+        {"rule":{"action":"update","number":2,"auth":{"type":"header","name":"X-Key"}}}
+        {"rule":{"action":"remove","number":2}}
+        Update changed fields only (host, port, path_prefix, whole auth). Header/query require name.
+        Personal only: {"display_name":"...","description":"..."} (either or both), or {"restrict_to_rules":true}.
         """
 
         def error(reason: str) -> str:
             return self._request_error(f"{reason} Use the Agent Keys page instead (see `link` if available).")
 
         context, target = get_tool_runtime_context(), self._worker_target
-        if context is None or target is None or (agent := target.routing_agent_name) is None:
+        if context is None or target is None or target.routing_agent_name is None:
             return error(_NO_WORKER_NOTE if context is not None else "This edit needs a managed conversation job.")
-        if edit_service.keys() - set(_EDITABLE):
-            return error(f"Give a service ID and edit only {', '.join(_EDITABLE)}.")
-        if not isinstance(edit_service.get("restrict_to_rules", False), bool):
-            return error("`restrict_to_rules` must be a boolean.")
-        approver = resolve_tool_approval_approver(context.current_config, context.runtime_paths, context.requester_id)
-        if approver is None:
-            return error(_NO_PERSON_NOTE)
-        prepare = functools.partial(_prepare_edit, context, approver, agent, service, dict(edit_service))
+        if refusal := _edit_input_refusal(service, edit_service):
+            return error(refusal)
+        prepare = functools.partial(_prepare_edit, context, target, service, copy.deepcopy(edit_service))
         status = "error"
         try:
-            baseline, review = await run_sync_tool_entrypoint(prepare)
+            baseline = await run_sync_tool_entrypoint(prepare)
             status, reason = await ask_tool_call_review(
-                review,
-                approver=approver,
+                json.loads(baseline.review),
+                approver=baseline.approver,
                 timeout_seconds=SECRET_REQUEST_TTL_SECONDS,
             )
             if status == "approved":
-                await run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline))
+                orchestrator = context.orchestrator
+                assert orchestrator is not None
+                tracker = current_sync_tool_completion()
+
+                # Shield an accepted leaf, but preserve cancellation before it starts.
+                def cancel_queued_leaves() -> None:
+                    if tracker is not None:
+                        tracker.settle()
+
+                async with orchestrator.hold_agent_keys_edit_config():
+                    await run_coroutine_until_complete(
+                        run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline)),
+                        on_cancelled=cancel_queued_leaves,
+                    )
                 return json.dumps({"status": "saved", "service": service})
         except OSError:
             reason = "Could not save the service change."
@@ -489,10 +689,10 @@ class EgressCredentialsTools(Toolkit):
         shown_reason = card_reason(reason)
         if shown_reason is None:
             return "Give a reason: the card tells the user what you need the key for."
-        refusal = _key_access_refusal(context, requester_id, agent_name, self._runtime_paths)
+        config = context.current_config
+        refusal = _key_access_refusal(context, config, requester_id, agent_name, self._runtime_paths)
         if refusal is not None:
             return refusal
-        config = context.current_config
         if requester_id != context.requester_id:
             identity = replace(context.execution_identity, requester_id=requester_id)
             target = resolve_agent_execution(

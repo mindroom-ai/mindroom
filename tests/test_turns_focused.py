@@ -34,6 +34,7 @@ from mindroom import matrix_content_keys as content_keys
 from mindroom import timing as timing_module
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.approval.wait_notice import mark_waiting_for_approval
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState, RunPhase
@@ -50,8 +51,8 @@ from mindroom.coalescing.batch import (
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
-from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
+from mindroom.commands.turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -69,7 +70,6 @@ from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -98,7 +98,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.opening import open_event_journal
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.event_journal.turn_rows import TurnRecordStore
-from mindroom.execution_preparation import _build_unseen_context_messages, render_prepared_messages_text
+from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.hooks.context import HookContextSupport, MessageReceivedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.ingress import IngressHookRunner
@@ -143,10 +143,11 @@ from mindroom.response_payload_preparation import (
     ResponsePayloadPreparer,
 )
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
+from mindroom.router.judgment import ResponderSelection
 from mindroom.router.relay import execute_router_relay
-from mindroom.routing_judgment import ResponderSelection
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.scheduling.executor import _prepare_scheduled_trigger
+from mindroom.scheduling.runtime import _TaskRunner
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
 from mindroom.thread_models import resolve_thread_model_override
@@ -174,7 +175,6 @@ from mindroom.turns.interactive_selection import (
     InteractiveSelections,
     InteractiveSelectionsDeps,
 )
-from mindroom.turns.queued_notice import mark_waiting_for_approval
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler, VisibleResponseReconcilerDeps
 from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
@@ -207,11 +207,13 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.scheduling_helpers import persist_schedule_writer, scheduled_task_runtime, scheduling_bot
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts, make_pending_event, request_envelope
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
@@ -409,6 +411,8 @@ class _RecordingResponseRunner:
         *,
         member_names: object,  # noqa: ARG002
         team_mode: str,  # noqa: ARG002
+        configured_team: bool = False,  # noqa: ARG002
+        allow_text_logs: bool = True,  # noqa: ARG002
     ) -> SourceFate:
         if self.pre_lock_error is not None:
             raise self.pre_lock_error
@@ -1145,7 +1149,7 @@ def _managed_file_event(
 def _obligation_runner(
     harness: _Harness,
     *,
-    tracking_path: Path,
+    tracking_path: Path | None = None,
     matrix_user_id: str,
     entity_name: str,
     room: nio.MatrixRoom,
@@ -1153,9 +1157,12 @@ def _obligation_runner(
     async def noop(_room: nio.MatrixRoom, _event: nio.Event) -> None:
         pass
 
-    store = EventJournalStore.open_sqlite(tracking_path / "event_journal.db")
+    principal = harness.journal_principal
+    if tracking_path is not None:
+        store = EventJournalStore.open_sqlite(tracking_path / "event_journal.db")
+        principal = store.principal(journal_principal_id(entity_name, matrix_user_id))
     return JournalDispatcher(
-        store=store.principal(journal_principal_id(entity_name, matrix_user_id)),
+        store=principal,
         callbacks=JournalCallbacks(
             on_message=harness.ingress.handle_text_event,
             on_media=harness.ingress.handle_media_event,
@@ -6066,6 +6073,96 @@ async def test_router_relay_keeps_original_alias_unsettled_through_gate_handoff(
 
 
 @pytest.mark.asyncio
+async def test_same_thread_schedule_counts_its_queued_copy_before_dispatch(  # noqa: PLR0915
+    config: Config,
+    tmp_path: Path,
+) -> None:
+    """The posting agent's wake counts behind a human reply even with another agent in the room."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
+    owner = _entity_user_id(config, "general")
+    lifecycle = ResponseLifecycleCoordinator()
+    harness.runner.lifecycle_coordinator = lifecycle  # type: ignore[assignment]
+    waiting = asyncio.Event()
+
+    async def wait_until_idle(room_id: str, thread_id: str | None) -> None:
+        waiting.set()
+        await lifecycle.wait_for_thread_idle(room_id, thread_id)
+
+    harness.gate = CoalescingGate(
+        dispatch_turn=harness.dispatcher.handle_prepared_turn,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_until_idle,
+        active_thread_ids_for_room=lifecycle.active_thread_ids_for_room,
+    )
+    _replace_harness_deps(harness, coalescing_gate=harness.gate)
+    journal_dispatcher = _obligation_runner(
+        harness,
+        tracking_path=tmp_path / "tracking",
+        matrix_user_id=owner,
+        entity_name="general",
+        room=room,
+    )
+    client = make_matrix_client_mock(user_id=owner)
+    client.rooms = {room.room_id: room}
+    bot = scheduling_bot(client, agent_name="general")
+    bot.ingress_validator = harness.ingress.deps.ingress
+    scheduling = scheduled_task_runtime(runtime_paths_for(config), bot, config=config)
+    runner = _TaskRunner(scheduling, "general", room.room_id, "slot", legacy_id="daily")
+    wake = _scheduled_fire_event(
+        config,
+        extra_content={
+            "m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD_ROOT},
+            content_keys.SCHEDULED_TASK_ID_KEY: "daily",
+        },
+    )
+    reader = harness.ingress.deps.resolver.deps.conversation_reader
+    reader.read.side_effect = harness.journal_principal.read_conversation
+    await admit_dispatch_event(
+        journal_dispatcher,
+        room,
+        _text_event("Check the queue", event_id=_THREAD_ROOT),
+        EventKind.MESSAGE,
+        EventClass.CONTEXT_ONLY,
+    )
+    try:
+        async with asyncio.timeout(5), _hold_thread_response(lifecycle, sender=_SENDER):
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            await admit_dispatch_event(journal_dispatcher, room, wake, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            await journal_dispatcher.drain_once()
+            await waiting.wait()
+            assert await runner._has_pending_wake(harness.journal_store, sender=bot)
+            bot.running = False
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            bot.running = True
+            scheduling._fenced.add(bot)
+            assert not await runner._has_pending_wake(harness.journal_store, sender=bot)
+            replacement = scheduling_bot(client, agent_name="general")
+            replacement.ingress_validator = harness.ingress.deps.ingress
+            scheduling.bots = lambda: {"general": replacement}
+            assert await runner._has_pending_wake(harness.journal_store, sender=replacement)
+            new_login = make_matrix_client_mock(user_id="@replacement:localhost")
+            new_login.rooms = client.rooms
+            replacement.client = new_login
+            persist_schedule_writer(runtime_paths_for(config), new_login.user_id, entity_name="general")
+            assert not await runner._has_pending_wake(harness.journal_store, sender=replacement)
+            persist_schedule_writer(runtime_paths_for(config), owner, entity_name="general")
+            assert await harness.turn_store.get_turn_record(wake.event_id) is None
+            reader.read.assert_not_awaited()
+            assert harness.policy.plan_turn_calls == 0
+            assert harness.runner.requests == []
+        assert (await harness.gate.drain_all()).completed
+        await harness.runner.settle_inbox_responses()
+        [request] = harness.runner.requests
+        assert request.response_envelope.target.resolved_thread_id == _THREAD_ROOT
+        assert request.response_envelope.origin.intent is TurnIntent.SCHEDULED_FIRE
+    finally:
+        await journal_dispatcher.store._backend.close()
+        await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
 async def test_scheduled_new_thread_survives_router_handoff_in_room_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7284,7 +7381,7 @@ async def test_command_dispatch_failure_propagates_without_recording_terminal_ou
     event = _text_event("!help", event_id="$failed-command:localhost")
 
     with (
-        patch("mindroom.command_turn_executor.handle_command", side_effect=RuntimeError("command failed")),
+        patch("mindroom.commands.turn_executor.handle_command", side_effect=RuntimeError("command failed")),
         pytest.raises(RuntimeError, match="command failed"),
     ):
         await harness.deliver(room, event)
@@ -7714,8 +7811,7 @@ async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exe
     second = relay("$second", 1_000_004) if scenario == "race" else None
     if second is not None:
         await principal.admit(_inbound_event(room.room_id, second, EventKind.MESSAGE, EventClass.ACTIONABLE))
-    with turn_dispatch_recovery_scope(active=scenario == "replay"):
-        outcome = await harness.ingress.handle_text_event(room, answer)
+    outcome = await harness.ingress.handle_text_event(room, answer)
     if scenario == "edit-before-admission":
         assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
         await harness.gate.drain_all()
@@ -9725,22 +9821,17 @@ async def test_a_routed_responders_model_input_holds_the_persons_text_and_the_th
 
 def _model_input(config: Config, request: ResponseRequest, thread: ThreadHistoryResult) -> list[str]:
     """Return what the reply's own builder sends the model for a request: the context, then the current message."""
-    turn, _unseen = _build_unseen_context_messages(
+    turn, _unseen = build_unseen_context_messages_for_test(
         request.prompt,
         thread,
-        transient_context_messages=(),
         seen_event_ids=set(),
         current_event_id=request.reply_to_event_id,
         active_event_ids=(),
         response_sender_id=_entity_user_id(config, "general"),
         current_sender_id=request.user_id,
-        member_display_names={},
-        current_timestamp_ms=None,
         prompt_event_id=request.reply_to_event_id,
         current_prompt_is_structured=request.current_prompt_is_structured,
         config=config,
-        timezone="UTC",
-        attachment_context=None,
     )
     return render_prepared_messages_text([*turn.context, turn.prompt]).split("Current message:\n")
 
@@ -10043,8 +10134,12 @@ async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
             constants.ORIGINAL_SENDER_KEY: _SENDER,
         },
     )
-    with turn_dispatch_recovery_scope(active=True):
-        await harness.deliver(room, event)
+    dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    dispatcher.release_turn_replay()
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
 
     [request] = harness.runner.requests
     assert request.disposition is expected
@@ -10669,11 +10764,14 @@ async def test_a_persons_message_cannot_pose_as_a_route(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("original_sender", "relay_context"), [(_SENDER, True), ("@telegram:localhost", False)])
+@pytest.mark.parametrize("command_claimed", [False, True], ids=["prompt", "claimed-slash"])
 async def test_old_router_relay_event_still_answers_from_relay_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     original_sender: str,
     relay_context: bool,
+    *,
+    command_claimed: bool,
 ) -> None:
     """A visible router relay already in the room is still answered by the agent it mentions, for its original sender.
 
@@ -10688,10 +10786,11 @@ async def test_old_router_relay_event_still_answers_from_relay_context(
     resolver = harness.ingress.deps.resolver
     trusted_context = AsyncMock(wraps=resolver.extract_trusted_router_relay_context)
     monkeypatch.setattr(resolver, "extract_trusted_router_relay_context", trusted_context)
+    body = "@general /removed-plugin" if command_claimed else "@general could you help with this?"
     event = nio.RoomMessageText.from_dict(
         {
             "content": {
-                "body": "@general could you help with this?",
+                "body": body,
                 "msgtype": "m.text",
                 "m.mentions": {"user_ids": [_entity_user_id(config, "general")]},
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -10705,13 +10804,28 @@ async def test_old_router_relay_event_still_answers_from_relay_context(
         },
     )
 
-    await harness.deliver(room, event)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
+    if command_claimed:
+        assert await harness.journal_store.claim_room_event(room.room_id, event.event_id, "command", "general")
+    assert await harness.policy.has_command_claim(room.room_id, event.event_id) is command_claimed
+    claim_lookup = AsyncMock(wraps=harness.policy.has_command_claim)
+    monkeypatch.setattr(harness.policy, "has_command_claim", claim_lookup)
+    dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
 
-    assert len(harness.runner.requests) == 1
-    request = harness.runner.requests[0]
+    if command_claimed:
+        claim_lookup.assert_any_await(room.room_id, event.event_id)
+    assert not harness.gateway.sent
+    [request] = harness.runner.requests
+    assert request.prompt == body
     assert request.user_id == original_sender
+    assert request.response_envelope.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    assert request.response_envelope.origin.transport_sender_id == event.sender
     # The relay is a visible message, so the answer replies to it as before.
-    assert request.response_envelope.target.reply_to_event_id == "$router-relay:localhost"
+    assert request.response_envelope.target.reply_to_event_id == event.event_id
     assert trusted_context.await_count == (1 if relay_context else 0)
 
 

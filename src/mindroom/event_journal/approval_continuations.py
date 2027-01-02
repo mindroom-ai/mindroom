@@ -213,6 +213,7 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "source_kind": origin.source_kind,
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
+        **({"handoff_author_id": origin._handoff_author_id} if origin._handoff_author_id is not None else {}),
         **({"direct_human_authored": True} if origin._human_authored else {}),
         "automation_origin": origin.automation_origin,
         "silent": origin.silent,
@@ -261,6 +262,7 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
+        _handoff_author_id=author if isinstance(author := stored.get("handoff_author_id"), str) else None,
         # The earlier human_authored bit also covered relays and could describe only the latest event of a batch.
         _human_authored=stored.get("direct_human_authored") is True,
         silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
@@ -303,6 +305,8 @@ class ApprovalContinuation:
     # Raw envelope text for hooks and memory writes. The paused run owns the model-facing prompt.
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
+    # Exact validated grants from an incoming handoff, not attachment IDs found in the conversation history.
+    trusted_attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
     # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
     # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.

@@ -10,12 +10,13 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from time import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
 
+from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -26,15 +27,19 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.helper_usage import record_system_usage
 from mindroom.history.manual import scope_has_session
+from mindroom.history.redacted_messages import blank_redacted_messages
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
+from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, HelperUsage, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.media_delivery import video_result
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.postgres_utils import PostgresPoolSettings, close_all_postgres_pools
+from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, render_msg_tag
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
@@ -46,7 +51,12 @@ from mindroom.session_storage.agent_storage import (
 )
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.postgres_backend import PostgresSession
-from mindroom.session_storage.store import ConversationStore, delete_runs_in_transaction, save_compaction_usage
+from mindroom.session_storage.store import (
+    ConversationStore,
+    delete_runs_in_transaction,
+    persist_to,
+    save_compaction_usage,
+)
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import stats_storage
@@ -167,6 +177,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
         usage=MessageMetrics(tokens=TokenCounts(input_tokens=3)),
         initial_session=None,
     )
+    assert store.ledger_only_run_usage("s") == Decoded(({}, ()))
     deleted = store.write_transaction(
         "s",
         lambda db: delete_runs_in_transaction(db, store.names, ["first"], session_id="s"),
@@ -174,6 +185,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert deleted == {"first"}
     assert store.get_run("first") is None
     assert store.run_provider_calls("s", ["first"], include_members=False).value == (call,)
+    assert store.ledger_only_run_usage("s") == Decoded(({"first": RunMetrics()}, (call,)))
     if store.is_postgres:
         assert not store.path.exists()
 
@@ -988,7 +1000,11 @@ def test_debug_report_reads_postgres_runs_without_emitting_dsn(
     tmp_path: Path,
     pg_database: ResolvedStoreDatabase,
 ) -> None:
-    from mindroom.debug_report import DebugReportSources, _DebugReportIds, build_debug_report  # noqa: PLC0415
+    from mindroom.cli.debug_report_collection import (  # noqa: PLC0415
+        DebugReportSources,
+        _DebugReportIds,
+        build_debug_report,
+    )
 
     store = _store(tmp_path, pg_database)
     store.save_run(_session(), _run("report"), record_usage=False)
@@ -1004,3 +1020,140 @@ def test_debug_report_reads_postgres_runs_without_emitting_dsn(
     assert item["messages"][0]["data"]["content"] == "answer report\0"
     assert report["paths"][0].startswith("postgres host=")
     assert "postgresql://" not in str(report)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [RunStatus.paused, RunStatus.cancelled, RunStatus.error])
+async def test_completed_tool_video_views_leave_replay_when_the_checkpoint_settles(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    status: RunStatus,
+) -> None:
+    """A recovered checkpoint still has the snapshots; completion never encodes them, even on the keyed store."""
+    store, session = _store(tmp_path, conversation_database), _session()
+    local = video_result(b"local clip", filename="clip.mp4", metadata={"path": "clip.mp4"})
+    retained = video_result(
+        b"retained clip",
+        filename="upload.mp4",
+        metadata={"attachment_id": "att_clip"},
+        attachment_id="att_clip",
+    )
+    local_result, retained_result = [
+        tool_result_message(ToolExecution(tool_call_id=call, tool_name="view", result=value.content), value)
+        for call, value in (("local", local), ("retained", retained))
+    ]
+    local_media = media_follow_up([local_result])
+    mixed_media = media_follow_up([retained_result])
+    assert local_media is not None
+    assert mixed_media is not None
+    [view] = retained.videos
+    generated = Video(id=local.videos[0].id, content=b"generated clip", original_prompt="make a clip")
+    remote = replace(view, id="remote", content=None, url="https://example.org/clip.mp4")
+    path = replace(view, id="path", content=None, filepath="/media/clip.mp4")
+    mixed_media.videos = [generated, view, remote, path]
+    mixed_media.images = [Image(content=b"image")]
+    mixed_media.audio = [Audio(content=b"audio")]
+    mixed_media.files = [File(content=b"document")]
+    # Genuine user input has no tool marker, even when it shares the viewed attachment's ID.
+    user_video = Video(id=view.id, content=b"user clip", mime_type="video/mp4")
+    prompt = Message(role="user", content="Compare the clips", videos=[user_video, view])
+    run = _run("video", status=status, messages=[prompt, local_result, local_media, retained_result, mixed_media])
+    assert store.save_run(session, run, record_usage=False) == "written"
+    [checkpoint] = store.list_runs(session.session_id)
+    assert checkpoint.messages == run.messages
+    assert store.get_run(run.run_id) == checkpoint
+
+    encode = Video.to_dict
+
+    def encode_remaining(video: Video, *, include_content: bool = True) -> dict[str, Any]:
+        assert video.content not in (local.videos[0].content, view.content), "Completed view reached the storage codec"
+        return encode(video, include_content=include_content)
+
+    monkeypatch.setattr(Video, "to_dict", encode_remaining)
+    await persist_to(store, session)(replace(checkpoint, status=RunStatus.completed))
+
+    expected = [
+        replace(prompt, videos=[user_video]),
+        local_result,
+        replace(local_media, videos=None, content=PRUNED_MEDIA_FOLLOW_UP_TEXT),
+        retained_result,
+        replace(mixed_media, videos=[generated, remote, path]),
+    ]
+    loaded = store.load_session(session.session_id)
+    assert loaded is not None
+    [mirrored] = session.runs
+    [listed] = store.list_runs(session.session_id)
+    assert mirrored == listed == loaded.runs[0] == store.get_run(run.run_id)
+    assert listed.messages == expected
+    assert checkpoint.messages == run.messages
+
+    fork = _session("fork")
+    assert isinstance(checkpoint, RunRecord)
+    seed = replace(checkpoint, status=RunStatus.completed, run_id="forked", session_id=fork.session_id)
+    store.save_replay_seed(fork, [seed])
+    [forked] = store.list_runs(fork.session_id)
+    assert forked.messages == expected
+
+
+@pytest.mark.asyncio
+async def test_approval_redaction_keeps_unrelated_inline_video_bytes(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    store, session = _store(tmp_path, conversation_database), _session()
+    view = video_result(b"viewed clip", filename="clip.mp4", metadata={"path": "clip.mp4"})
+    result = tool_result_message(ToolExecution(tool_call_id="view", tool_name="view_file", result=view.content), view)
+    follow_up = media_follow_up([result])
+    assert follow_up is not None
+    tag = render_msg_tag(sender=_ALICE, event_id="$prior", body="Please view a clip")
+    prompt = Message(role="user", content=tag, videos=[Video(content=b"deleted input")])
+    other = Message(role="assistant", content="An unrelated video.", videos=[Video(content=b"keep exactly")])
+    prior = _run("prior", messages=[prompt, result, follow_up, other])
+    waiting = _run("waiting", status=RunStatus.paused, messages=[replace(follow_up)])
+    for run in (prior, waiting):
+        assert store.save_run(session, run, record_usage=False) == "written"
+
+    async def redacted(ids: tuple[str, ...]) -> dict[str, str | None]:
+        assert "$prior" in ids
+        return {"$prior": None}
+
+    deleted = await blank_redacted_messages(lambda: store, session.session_id, redacted, waiting_run_id="waiting")
+    assert deleted == ["$prior"]
+    completed, checkpoint = store.list_runs(session.session_id)
+    assert (completed.run_id, checkpoint.run_id) == ("prior", "waiting")
+    assert completed.messages == [
+        replace(
+            prompt,
+            content=render_msg_tag(sender=_ALICE, event_id="$prior", body=DELETED_MESSAGE_NOTE),
+            videos=None,
+        ),
+        result,
+        replace(follow_up, content=PRUNED_MEDIA_FOLLOW_UP_TEXT, videos=None),
+        other,
+    ]
+    assert checkpoint.messages == waiting.messages
+
+
+def test_summary_proof_accepts_the_completed_run_with_live_tool_video_views(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
+    store, session = _store(tmp_path, conversation_database), _session()
+    view = video_result(b"viewed clip", filename="clip.mp4", metadata={"path": "clip.mp4"})
+    result = tool_result_message(ToolExecution(tool_call_id="view", tool_name="view_file", result=view.content), view)
+    follow_up = media_follow_up([result])
+    assert follow_up is not None
+    run = _run("video", messages=[result, follow_up])
+    assert store.save_run(session, run, record_usage=False) == "written"
+    assert session.runs[0].messages[1].videos is None
+    proof = summary_rows.read_prefix_proof(store, session=session, runs=[run], previous_summary=None)
+    assert proof is not None
+    row = summary_rows.append_summary(
+        store,
+        session_id=session.session_id,
+        scope_key=_OWNER.key,
+        proof=proof,
+        summary="Clip viewed",
+    )
+    assert row is not None

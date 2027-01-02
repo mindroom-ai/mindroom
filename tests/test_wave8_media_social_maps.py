@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock
 
 import googlemaps.exceptions
@@ -406,6 +406,48 @@ def test_brandfetch_toggles_validation_and_lookup(monkeypatch: pytest.MonkeyPatc
     all_tool = brandfetch_tools()(api_key="bf_key", client_id="bf_cid", all=True)
     assert json.loads(all_tool.brandfetch_lookup("Nike", action="by_brand"))[0]["domain"] == "nike.com"
     assert "Invalid query" in json.loads(all_tool.brandfetch_lookup("../secret", action="by_identifier"))["error"]
+
+
+@pytest.mark.parametrize(("action", "route"), [("by_identifier", "brands"), ("by_brand", "search")])
+@pytest.mark.parametrize("status", [200, 404])
+def test_brandfetch_lookup_omits_query_path_from_httpx_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    action: Literal["by_identifier", "by_brand"],
+    route: str,
+    status: int,
+) -> None:
+    """Both Brandfetch actions hide the target only in the HTTPX diagnostic for that lookup."""
+    query = "invented search 雪"
+    base_url = "https://brand.example/custom"
+    target = f"{base_url}/{route}/invented%20search%20%E9%9B%AA"
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(status, json={"name": "Synthetic result"})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs))
+    tool = brandfetch_tools()(api_key="bf_key", client_id="bf_cid", base_url=base_url, all=True)
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        result = json.loads(tool.brandfetch_lookup(query, action=action))
+        [request] = sent
+        assert request.method == "GET"
+        assert str(request.url) == (f"{target}?c=bf_cid" if action == "by_brand" else target)
+        with httpx.Client() as client:
+            client.get(request.url)
+
+    if status == 200:
+        assert result == {"name": "Synthetic result"}
+    else:
+        expected = "Brand not found for identifier" if action == "by_identifier" else "No brands found for name"
+        assert result == {"error": f"{expected}: {query}"}
+    status_line = f'"HTTP/1.1 {status} {httpx.codes.get_reason_phrase(status)}"'
+    assert caplog.messages == [
+        f"HTTP Request: GET https://brand.example/ {status_line}",
+        f"HTTP Request: GET {target} {status_line}",
+    ]
 
 
 def test_reddit_app_only_isolation_ignores_ambient_praw_env(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.event_journal.tool_jobs import SOURCE_TURN_KEY
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
-    SOURCE_TURN_KEY,
     BackgroundJob,
     BackgroundOutcome,
     JobSpec,

@@ -17,7 +17,7 @@ from mindroom.egress_broker.dial import (
     DestinationBlockedError,
     DialPolicy,
 )
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from tests.egress_broker.conftest import (
     DEFAULT_CLAIMS,
     connect_request,

@@ -25,7 +25,7 @@ from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.state import STEER_SUBAGENT
 from mindroom.llm.provider import ToolSpec
 from mindroom.llm.runs import RunStatus
-from mindroom.participation import ParticipationGate
+from mindroom.participation.gate import ParticipationGate
 from mindroom.shell import policy as shell_policy
 from mindroom.tool_jobs.approvals import ToolJobApproval
 from mindroom.tool_jobs.background_after import background_after_schema, service_schema

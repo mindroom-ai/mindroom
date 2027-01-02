@@ -17,7 +17,7 @@ from trafilatura import spider
 from trafilatura.downloads import USER_AGENT
 
 import mindroom.tools.trafilatura as trafilatura_module
-from mindroom import public_fetch
+from mindroom.outbound_http import public_fetch
 from mindroom.tools.trafilatura import trafilatura_tools
 from mindroom.trafilatura_call_limit import CALL_SECONDS
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve, serve_routes
@@ -170,7 +170,7 @@ def test_trafilatura_refuses_a_hostname_that_resolves_to_loopback(
     def loopback_getaddrinfo(_host: str | bytes, dns_port: int, *_args: object, **_kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", dns_port))]
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", loopback_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", loopback_getaddrinfo)
 
     result = trafilatura_tools()().trafilatura_extract("text", url=f"http://rebind.test:{port}/api/config/raw")
 
@@ -202,6 +202,33 @@ def test_trafilatura_extracts_public_page(monkeypatch: pytest.MonkeyPatch) -> No
     assert "Bridges connect Matrix rooms" in batch["results"][article_url]
     assert [str(request.url) for request in requests[:2]] == [start_url, article_url]
     assert {request.headers["user-agent"] for request in requests} == {USER_AGENT}
+
+
+def test_trafilatura_batch_counts_successful_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count duplicate successes and articles beginning with Error: as successful attempts."""
+    article_url = "https://example.com/article"
+    error_heading_url = "https://example.com/error-heading"
+    missing_url = "https://example.com/missing"
+    refused_url = "http://127.0.0.1/"
+    error_heading_html = _ARTICLE_HTML.replace("Matrix bridges", "Error: Matrix bridges")
+    serve_routes(
+        monkeypatch,
+        {
+            article_url: httpx.Response(200, text=_ARTICLE_HTML),
+            error_heading_url: httpx.Response(200, text=error_heading_html),
+        },
+    )
+    urls = [article_url, missing_url, error_heading_url, article_url, refused_url]
+    batch = json.loads(trafilatura_tools()().trafilatura_extract("batch", urls=urls))
+
+    assert batch["failed_urls"] == [missing_url, refused_url]
+    assert set(batch["results"]) == {article_url, error_heading_url, refused_url}
+    assert "Bridges connect Matrix rooms" in batch["results"][article_url]
+    assert batch["results"][error_heading_url].startswith("Error: Matrix bridges")
+    assert batch["results"][refused_url].startswith(f"Error: {_DENIED}")
+    assert batch["total_urls"] == 5
+    assert batch["failed_extractions"] == 2
+    assert batch["successful_extractions"] == 3
 
 
 def test_trafilatura_rejects_oversized_download(monkeypatch: pytest.MonkeyPatch) -> None:

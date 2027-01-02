@@ -46,7 +46,13 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
-from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
+from tests.access_schema_support import (
+    OBSERVER_USER_ID,
+    member_event,
+    membership_index,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
@@ -225,6 +231,87 @@ async def test_mention_of_other_agent_is_ignored(config: Config) -> None:
     plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
     assert plan.kind == "ignore"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_a_joined_authorized_other_mention_needs_no_candidate_scan(config: Config) -> None:
+    """A proven observer leaves the response to the other tagged agent without planning room candidates."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", users=[_SENDER])
+    general, research = (_entity_id(config, name) for name in config.agents)
+    room = _room_with_members(_SENDER, general.full_id, research.full_id)
+    room.members_synced = True
+    policy = _policy_for(config, "general")
+    dispatch = _dispatch(_context(mentioned=[research]), agent_name="general")
+
+    with patch.object(
+        TurnPolicy,
+        "_classify_candidates",
+        autospec=True,
+        side_effect=TurnPolicy._classify_candidates,
+    ) as classify:
+        assert (await _plan(policy, room, dispatch)).kind == "ignore"
+        assert classify.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_other_mention_rechecks_a_departure_after_context_preparation(config: Config) -> None:
+    """A once-visible mention does not prevent the surviving sole responder from answering."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", users=[_SENDER])
+    general, research = (_entity_id(config, name) for name in config.agents)
+    room = _room_with_members(_SENDER, general.full_id, research.full_id)
+    room.members_synced = True
+    dispatch = _dispatch(_context(mentioned=[research]), agent_name="general")
+    room.remove_member(research.full_id)
+
+    plan = await _plan(_policy_for(config, "general"), room, dispatch)
+
+    assert plan.kind == "respond"
+    assert plan.response_action.kind == "individual"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_other_mention_does_not_mask_candidate_join_lag(config: Config) -> None:
+    """An observer maintains the same join grace as the candidate scan would."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", users=[_SENDER])
+    config.agents["third"] = AgentConfig(
+        display_name="Third",
+        access=ResponderAccessConfig(members_of_rooms=["grant"]),
+    )
+    persist_entity_accounts(config, runtime_paths_for(config))
+    now = [1_000.0]
+    index = await membership_index(config, {"grant": set()}, clock=lambda: now[0])
+    general, research, third = (_entity_id(config, name) for name in config.agents)
+    room = _room_with_members(_SENDER, general.full_id, research.full_id, third.full_id, room_id="!grant:example.com")
+    room.members_synced = True
+    policy = _policy_for(config, "general")
+    policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
+    observe_other = _dispatch(_context(mentioned=[research]), agent_name="general", room_id=room.room_id)
+    observe_third = _dispatch(_context(mentioned=[third]), agent_name="general", room_id=room.room_id)
+
+    assert (await _plan(policy, room, observe_other)).kind == "ignore"
+    now[0] += 20  # The earlier observer turn must have started the grace wait, despite ignoring the turn.
+    assert (await _plan(policy, room, observe_third)).kind == "ignore"
+
+    # A local leave cannot clear the wait while the authoritative roster still grants access.
+    index.apply_member_event(config, room.room_id, member_event(_SENDER, "join"), control_user_id=OBSERVER_USER_ID)
+    room.remove_member(_SENDER)
+    assert (await _plan(policy, room, observe_other)).kind == "ignore"
+    index.apply_member_event(config, room.room_id, member_event(_SENDER, "leave"), control_user_id=OBSERVER_USER_ID)
+    room.add_member(_SENDER, None, None)
+    assert (await _plan(policy, room, observe_third)).kind == "ignore"
+
+    # When the grant room also lacks the sender, a local leave restarts the grace on the next join.
+    room.remove_member(_SENDER)
+    assert (await _plan(policy, room, observe_other)).kind == "ignore"
+    room.add_member(_SENDER, None, None)
+    with pytest.raises(ReplyMembershipPendingError):
+        await _plan(policy, room, observe_third)
 
 
 @pytest.mark.asyncio
@@ -541,6 +628,7 @@ async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) ->
         [make_visible_message(sender=_SENDER, content=tagged), make_visible_message(sender=general_id, body="agreed")],
         entity_name_for_sender={general_id: "general"}.get,
         is_historical_sender=lambda _sender: False,
+        is_human_requester=lambda requester: requester == _SENDER,
         mover_id=general_id,
         display_names={},
         mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths_for(config)),
@@ -972,7 +1060,10 @@ def test_prepared_dispatch_rejects_mismatched_envelope_target() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("scenario", ["explicit", "unmentioned", "router", "thread", "members", "configured_team"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["explicit", "other-explicit", "unmentioned", "router", "thread", "members", "configured_team"],
+)
 async def test_planning_preserves_relevant_pending_candidates(config: Config, scenario: str) -> None:
     """Unknown target or competing membership cannot become a completed plan."""
     config.agents["general"].access = ResponderAccessConfig(users=[_SENDER])
@@ -1006,12 +1097,14 @@ async def test_planning_preserves_relevant_pending_candidates(config: Config, sc
     mentioned = []
     if scenario in {"explicit", "configured_team"}:
         mentioned = [_entity_id(config, agent_name)]
+    elif scenario == "other-explicit":
+        mentioned = [_entity_id(config, "research")]
     elif scenario == "members":
         mentioned = ids
     history = [make_visible_message(sender=_entity_id(config, "research").full_id, body="Earlier answer")]
     context = _context(
         mentioned=mentioned,
-        am_i_mentioned=bool(mentioned),
+        am_i_mentioned=_entity_id(config, agent_name) in mentioned,
         thread_id="$root" if scenario == "thread" else None,
         thread_history=history if scenario == "thread" else [],
     )

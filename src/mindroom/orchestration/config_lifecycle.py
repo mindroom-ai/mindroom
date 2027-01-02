@@ -21,6 +21,7 @@ from mindroom.startup_pinned_settings import has_pending_restart
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
 
-__all__ = ["ConfigReloadLifecycle", "load_published_config", "load_startup_config"]
+__all__ = ["ConfigReloadLifecycle", "hold_published_config", "load_published_config", "load_startup_config"]
 
 logger = get_logger(__name__)
 
@@ -108,6 +109,17 @@ def load_published_config(
     from mindroom.api.config_lifecycle import load_config_into_app  # noqa: PLC0415
 
     return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending)
+
+
+def hold_published_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> AbstractContextManager[Config]:
+    """Return the embedded API's config guard without importing the API in runtime-only mode."""
+    if not api_enabled:
+        msg = "The published configuration is unavailable without the API."
+        raise ValueError(msg)
+    from mindroom.api import main as api_main  # noqa: PLC0415
+    from mindroom.api.config_lifecycle import hold_committed_runtime_config  # noqa: PLC0415
+
+    return hold_committed_runtime_config(api_main.app, runtime_paths)
 
 
 async def load_startup_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> Config:

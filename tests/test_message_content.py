@@ -33,7 +33,12 @@ from mindroom.matrix.visible_body import (
     visible_body_from_event_source,
     visible_content_from_content,
 )
-from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_WARMUP_SUFFIX_KEY
+from mindroom.matrix_content_keys import (
+    ROUTE_REVISION_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_WARMUP_SUFFIX_KEY,
+)
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
@@ -146,7 +151,11 @@ async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> 
     """Reusing a sidecar cannot lose wire denials or give an event an old acting requester."""
     denial = {"denied": ["slack:write"]}
     forged = {ACTING_REQUESTER_KEY: "@forged:server", TURN_RESTRICTIONS_KEY: {"denied": []}}
-    full = {"msgtype": "m.text", "body": "full", **(forged if placement != "message" else {})}
+    full = {
+        "msgtype": "m.text",
+        "body": "full",
+        **(forged | {SENDER_AUTHORED_HANDOFF_KEY: True} if placement != "message" else {}),
+    }
     preview = {
         "msgtype": "m.file",
         "body": "preview",
@@ -156,8 +165,8 @@ async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> 
     expected: dict[str, object] = {}
     if placement == "message":
         # A forwarded preview can carry stricter provenance than its original upload.
-        preview[TURN_RESTRICTIONS_KEY] = denial
-        expected = {TURN_RESTRICTIONS_KEY: denial}
+        expected = {TURN_RESTRICTIONS_KEY: denial, SENDER_AUTHORED_HANDOFF_KEY: True}
+        preview.update(expected)
     elif placement.endswith("edit"):
         relation = {"rel_type": "m.replace", "event_id": "$root"}
         full = {**full, "m.relates_to": relation, "m.new_content": full}
@@ -175,7 +184,7 @@ async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> 
     client.download.assert_awaited_once()
     for layer in [resolved, resolved["m.new_content"]] if "m.new_content" in full else [resolved]:
         assert layer["body"] == "full"
-        assert {key: layer[key] for key in forged if key in layer} == expected
+        assert {key: layer[key] for key in (*forged, SENDER_AUTHORED_HANDOFF_KEY) if key in layer} == expected
 
 
 class TestResolvedMessageExtraction:

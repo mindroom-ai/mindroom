@@ -34,8 +34,8 @@ from mindroom.desktop.browser_contract import (
 )
 from mindroom.desktop.local_browser_page_guard import install_or_verify_worker_guard
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -145,19 +145,15 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
     """Return the Playwright async entrypoint lazily so non-local modes never require Playwright."""
     if override is not None:
         return override
+    msg = (
+        "Playwright is not installed on this computer. "
+        "Install it (`uv pip install 'mindroom[browser]' && uv run playwright install chromium`)."
+    )
     if "playwright" in sys.modules and sys.modules["playwright"] is None:
-        msg = (
-            "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
-        )
         raise PlaywrightBrowserError(msg)
     try:
         from playwright.async_api import async_playwright as pw_async_playwright  # noqa: PLC0415
     except ImportError as exc:
-        msg = (
-            "Playwright is not installed on this computer. "
-            "Install it (`uv pip install playwright && uv run playwright install chromium`)."
-        )
         raise PlaywrightBrowserError(msg) from exc
     return pw_async_playwright
 

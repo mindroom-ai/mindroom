@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
-from mindroom.public_fetch import PublicFetchError, fetch_public_url_sync
+from mindroom.outbound_http.public_fetch import PublicFetchError, fetch_public_url_sync
 from mindroom.tool_system import media_transport
 from mindroom.tool_system.tool_function import read_tool_value
 from mindroom.tool_system.worker_proxy_client import to_json_compatible

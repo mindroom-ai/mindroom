@@ -7,11 +7,22 @@ import math
 
 from mindroom.json_utils import object_with_unique_keys
 
-__all__ = ["MAX_ENVELOPE_BYTES", "MAX_LONG_POLL_SECONDS", "MAX_RAW_RESULT_BYTES", "canonical_json", "read_json"]
+__all__ = [
+    "MAX_ENVELOPE_BYTES",
+    "MAX_LONG_POLL_SECONDS",
+    "MAX_RAW_RESULT_BYTES",
+    "STREAM_SHUTDOWN_LINE",
+    "STREAM_SHUTDOWN_QUERY",
+    "canonical_json",
+    "read_json",
+]
 
 MAX_ENVELOPE_BYTES = 64 * 1024
 MAX_LONG_POLL_SECONDS = 25
 MAX_RAW_RESULT_BYTES = 8 * 1024 * 1024
+# The listener alone writes this non-object line; even an old listener only relays worker objects.
+STREAM_SHUTDOWN_LINE = b'"shutdown-drain"\n'
+STREAM_SHUTDOWN_QUERY = "shutdown_drain"
 
 
 def canonical_json(value: object) -> str:

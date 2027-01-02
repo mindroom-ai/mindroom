@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.store import PrincipalStore
+    from tests.runtime_fakes import ReadyRuntime
 
 
 def _room(room_id: str = "!lobby:localhost") -> MagicMock:
@@ -141,9 +142,14 @@ def _other_bot(steward: AgentBot) -> AgentBot:
     return _connect(make_test_agent_bot(_user(name), orchestrator=steward.orchestrator))
 
 
+async def _admit_member(bot: AgentBot, room: nio.MatrixRoom, event: nio.RoomMemberEvent) -> None:
+    """Persist a live membership event for one principal."""
+    await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.ROOM_LIFECYCLE, EventClass.ACTIONABLE)
+
+
 async def _dispatch_member(bot: AgentBot, room: nio.MatrixRoom, event: nio.RoomMemberEvent) -> None:
     """Provide the durable source that production callbacks always receive."""
-    await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.ROOM_LIFECYCLE, EventClass.ACTIONABLE)
+    await _admit_member(bot, room, event)
     await bot._on_room_member(room, event)
 
 
@@ -538,6 +544,14 @@ def _recording(bot: AgentBot, event_name: str) -> list[str]:
     return seen
 
 
+async def _close_journal(bot: AgentBot) -> None:
+    """Close the runtime's journal and release its shared lease."""
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    journal, runtime._open_journal = runtime._open_journal, None
+    if journal is not None:
+        await journal.close()
+
+
 @pytest.mark.asyncio
 @_CHANGES
 async def test_member_joined_runs_once_when_steward_changes(
@@ -582,6 +596,53 @@ async def test_hook_runs_on_the_steward_elected_when_the_event_was_first_dispatc
     await _dispatch_member(other, room, event)
 
     assert seen == [_STEWARD]
+
+
+@pytest.mark.asyncio
+@_CHANGES
+async def test_saved_claim_owner_replays_its_membership_event_after_restart(
+    tmp_path: Path,
+    event_name: str,
+    membership: str,
+    prev_membership: str,
+) -> None:
+    """Only the saved claim owner replays a pending membership hook after the journal reopens."""
+    steward = _steward_bot(tmp_path)
+    other = _other_bot(steward)
+    seen = _recording(steward, event_name)
+    room = cast("nio.MatrixRoom", _room())
+    event = _room_member_event(event_id="$change", membership=membership, prev_membership=prev_membership)
+    try:
+        await _admit_member(steward, room, event)
+        await _admit_member(other, room, event)
+        assert await other._journal_dispatcher.drain_once() == 1
+        assert seen == []
+        journal = steward.orchestrator.event_journal_store()
+        assert await journal.room_event_owner(room.room_id, event.event_id, f"hook:{event_name}") == steward.agent_name
+        assert await steward.journal_principal().is_pending(event.event_id)
+    finally:
+        await _close_journal(steward)
+
+    restarted = _connect(
+        make_test_agent_bot(
+            steward.agent_user,
+            config=steward.config,
+            runtime_paths=steward.runtime_paths,
+        ),
+    )
+    try:
+        replacement_steward = _other_bot(restarted)
+        restarted.orchestrator.steward = replacement_steward.agent_name
+        restarted.orchestrator.hook_registry_state.registry = steward.orchestrator.hook_registry
+        assert await replacement_steward._journal_dispatcher.drain_once() == 0
+        assert seen == []
+        assert await restarted._journal_dispatcher.drain_once() == 1
+        assert await restarted._journal_dispatcher.drain_once() == 0
+        assert seen == [steward.agent_name]
+        assert await restarted.journal_principal().is_settled(event.event_id)
+        assert await replacement_steward.journal_principal().is_settled(event.event_id)
+    finally:
+        await _close_journal(restarted)
 
 
 @pytest.mark.asyncio

@@ -32,9 +32,9 @@ from mindroom.matrix.account_oauth import (
 )
 from mindroom.matrix.client_session import matrix_client_config
 from mindroom.matrix.marked_client import MarkedMatrixClient
+from mindroom.outbound_http.tls_trust import verifying_ssl_context
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV, SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.runtime_shutdown import close_at_process_shutdown
-from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

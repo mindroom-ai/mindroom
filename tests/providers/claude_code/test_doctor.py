@@ -10,6 +10,7 @@ import pytest
 from mindroom.cli.doctor import _check_providers
 from mindroom.config.main import Config
 from mindroom.tool_system import dependencies
+from tests.providers.claude_code.fake_claude import option_value
 from tests.providers.claude_code.support import fake_cli, left_behind, text_turn
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ def test_doctor_uses_reasoning_instead_of_authored_effort(tmp_path: Path) -> Non
 
     [spawn] = cli.events("spawn")
     args = spawn["args"]
-    assert args[args.index("--effort") + 1] == "low"
+    assert option_value(args, "--effort") == "low"
     assert not cli.events("user")
 
 

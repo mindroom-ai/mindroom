@@ -16,8 +16,9 @@ from mindroom.thread_tags import (
     remove_thread_tag,
     set_thread_tag,
 )
+from mindroom.thread_workflow import configured_thread_automations
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -123,12 +124,21 @@ class ThreadResolutionTools(Toolkit):
         context.resolved_thread_ids.add(thread_id)
         if state is not None and SNOOZED_THREAD_TAG in state.tags:
             await self._end_snooze(context, thread_id)
+        automations = await configured_thread_automations(
+            context.client,
+            context.room_id,
+            thread_id,
+            context.current_config,
+            context.runtime_paths,
+        )
+        notice = {"note": "Resolving does not cancel these automations.", **automations}
         return self._payload(
             "ok",
             action="resolve",
             room_id=context.room_id,
             thread_id=thread_id,
             resolved=True,
+            **({"configured_automations": notice} if automations else {}),
         )
 
     async def _reopen(self, context: ToolRuntimeContext, thread_id: str) -> str:

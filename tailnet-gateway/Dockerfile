@@ -1,6 +1,6 @@
 # The tailnet SSH gateway: one static binary on an image without a shell.
 # Build from the repository root: docker build -f tailnet-gateway/Dockerfile .
-FROM mirror.gcr.io/library/golang:1.27.4 AS build
+FROM mirror.gcr.io/library/golang:1.27.5 AS build
 
 WORKDIR /src
 COPY tailnet-gateway/go.mod tailnet-gateway/go.sum ./

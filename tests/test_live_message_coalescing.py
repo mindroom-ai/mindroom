@@ -56,7 +56,6 @@ from mindroom.dispatch_handoff import (
     PreparedIngress,
     prepare_media_ingress,
 )
-from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -101,6 +100,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
+from mindroom.turns.replay_guard import has_newer_unresponded_in_thread
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
 from tests.journal_helpers import admit_dispatch_event

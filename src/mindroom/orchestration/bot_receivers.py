@@ -5,12 +5,12 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.command_catalog_receiver import register_command_catalog_receiver
 from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
 from mindroom.email_invites.receiver import register_email_invite_receiver
 from mindroom.matrix.http_protocol import matrix_http_enabled
 from mindroom.matrix.http_receiver import MatrixHttpReceiver
-from mindroom.model_catalog_receiver import register_model_catalog_receiver
+from mindroom.orchestration.catalogs.command_receiver import register_command_catalog_receiver
+from mindroom.orchestration.catalogs.model_receiver import register_model_catalog_receiver
 from mindroom.room_steward import can_answer_room_hello
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
 

@@ -6,31 +6,54 @@ import asyncio
 import hashlib
 import time
 from contextlib import aclosing
+from dataclasses import replace
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from mindroom import detached_run
 from mindroom.api.app_state import app_state
 from mindroom.api.response_activity import router as activity_router
 from mindroom.api.run_service import RunService
 from mindroom.api.runs import _follow, router
 from mindroom.approval import manager
 from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta, TurnCompleted
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import ProviderCall, RunMetrics
+from mindroom.providers import registry
 from mindroom.redaction import REDACTION_FAILED
+from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.types import ConversationSession
 from tests.api.conftest import publish_api_config
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import PERSON, api_run_runtime, gated_run_config, run_config, wait_approvals, wait_ended
+from tests.test_api_run_service import (
+    IDENTITY,
+    PERSON,
+    api_run_runtime,
+    api_run_storage,
+    gated_run_config,
+    run_config,
+    wait_approvals,
+    wait_ended,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.api_runs import ApiRun
 
 
 @pytest.mark.asyncio
@@ -117,23 +140,98 @@ async def test_followers_get_unfinished_text_then_the_numbered_message(
             assert remaining[-1].startswith("id: 2\nevent: ended\n")
 
 
+async def _seed_empty_attempt(row: ApiRun, config: Config, paths: RuntimePaths, mode: str) -> None:
+    storage = api_run_storage(row, config, paths)
+    metrics = RunMetrics()
+    metrics.add(usage(100, 20), model_id=IDENTITY.id, provider=IDENTITY.provider)
+    call = ProviderCall(
+        provider_attempt_id="empty-dispatch",
+        provider=IDENTITY.provider,
+        model_id=IDENTITY.id,
+        run_id="empty",
+        started_at=1,
+        duration_ms=10,
+        outcome="completed",
+        tokens=metrics.tokens,
+        cost_usd=None if mode.endswith("tariff-added") else 0.00014,
+    )
+    if mode == "malformed":
+        metrics.tokens = replace(metrics.tokens, input_tokens=-1)
+    await persist_to(
+        storage,
+        ConversationSession(kind="agent", session_id=row.session_id, owner_id=row.agent),
+        replays=lambda _: False,
+    )(
+        RunRecord(
+            run_id="empty",
+            parent_run_id=cast("Any", ["damaged"]) if mode == "malformed-parent" else None,
+            status=RunStatus.completed,
+            metrics=metrics,
+            provider_calls=[call],
+        ),
+    )
+
+
+def _resolved_run_config(config: Config, mode: str) -> Config:
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents["general"].access = ResponderAccessConfig(
+        users=["@other:example.org" if mode.startswith("access-") else PERSON],
+    )
+    if mode == "tariff-removed":
+        reloaded.models["default"].pricing = None
+    elif mode.endswith("tariff-added"):
+        reloaded.models["default"].pricing = run_config().models["default"].pricing
+    elif mode == "policy-refused":
+        reloaded.ai_policy = AIPolicyConfig(default=[])
+    elif mode == "agent-removed":
+        del reloaded.agents["general"]
+    return reloaded
+
+
+_ACCESS_REFUSAL = "Requester is no longer authorized for the agent"
+_AGENT_REFUSAL = "Agent is no longer offered on /v1"
+_POLICY_REFUSAL = "models.default is blocked for chat"
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("mode", "requests", "error", "cost"),
+    [
+        pytest.param("priced", 1, None, 0.00040, id="priced"),
+        pytest.param("tariff-added", 1, None, 0.00040, id="tariff-added"),
+        pytest.param("tariff-removed", 1, None, None, id="tariff-removed"),
+        pytest.param("access-refused", 0, _ACCESS_REFUSAL, 0.00014, id="access-refused"),
+        pytest.param("access-tariff-added", 0, _ACCESS_REFUSAL, 0.00014, id="access-tariff-added"),
+        pytest.param("agent-removed", 0, _AGENT_REFUSAL, 0.00014, id="agent-removed"),
+        pytest.param("policy-refused", 0, _POLICY_REFUSAL, 0.00014, id="policy-refused"),
+        pytest.param("retry-refused", 1, _POLICY_REFUSAL, 0.00040, id="retry-refused"),
+        pytest.param("retry-unreadable", 1, _POLICY_REFUSAL, None, id="retry-unreadable"),
+        pytest.param("retry-unmetered", 1, _POLICY_REFUSAL, None, id="retry-unmetered"),
+        pytest.param("malformed", 1, None, None, id="malformed"),
+        pytest.param("malformed-parent", 1, None, None, id="malformed-parent"),
+    ],
+)
 async def test_pending_room_access_retries_only_the_already_admitted_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    requests: int,
+    error: str | None,
+    cost: float | None,
 ) -> None:
     """A fresh request gets 503; a run taken over from a previous server waits for authoritative access."""
-    person = "@caller:example.org"
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
         process_env={
             "OPENAI_COMPAT_API_KEYS": "key",
-            "OPENAI_COMPAT_API_KEY_REQUESTERS": '{"key":"@caller:example.org"}',
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": f'{{"key":"{PERSON}"}}',
         },
     )
     config = run_config()
+    if mode.endswith("tariff-added"):
+        config.models["default"].pricing = None
     config.agents["general"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
     waiting, refresh, asked_again = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -146,14 +244,29 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
 
     app = openai_compat_app(paths, refresh_agent_reply_memberships_when_needed=refresh_when_needed)
     app.include_router(router)
-    publish_api_config(app, config)
-    model = ScriptedModel([answer("Allowed")])
-    install_model_providers(monkeypatch, {"default": model})
-    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths, store.api_runs)
-    app_state(app).run_service = service
-    try:
-        row, _ = await store.api_runs.submit("previous", person, person, None, "general", "Continue this")
+
+    async def revoke_policy() -> None:
+        revoked = config.model_copy(deep=True, update={"ai_policy": AIPolicyConfig(default=[])})
+        publish_api_config(app, revoked)
+
+    retry = mode.startswith("retry-")
+    empty = (
+        [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
+        if mode == "retry-unmetered"
+        else answer("", usage(200, 30))
+    )
+    model = ScriptedModel(
+        [[Await(revoke_policy), *empty]] if retry else [answer("Allowed", usage(200, 30))],
+        identity=IDENTITY,
+    )
+    if retry or mode == "policy-refused":
+        monkeypatch.setattr(registry, "_build_adapter", lambda *_a, **_kw: model)
+    else:
+        install_model_providers(monkeypatch, {"default": pipeline_provider(model)})
+    async with api_run_runtime(tmp_path, paths, app=app, config=config) as (_, store, service):
+        app_state(app).run_service = service
+        row, _ = await store.api_runs.submit("previous", PERSON, PERSON, None, "general", "Continue this")
+        await _seed_empty_attempt(row, config, paths, mode)
         await service.start()
         await asyncio.wait_for(waiting.wait(), 8)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -165,13 +278,26 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
             assert response.status_code == 503
             assert asked_again.is_set()
         assert not model.requests
-        config.agents["general"].access = ResponderAccessConfig(users=[person])
+        read = AsyncMock(
+            wraps=detached_run.with_agent_store,
+            side_effect=OSError("Unreadable session") if mode == "retry-unreadable" else None,
+        )
+        monkeypatch.setattr(detached_run, "with_agent_store", read)
+        reloaded = _resolved_run_config(config, mode)
+        publish_api_config(app, reloaded)
         refresh.set()
         ended = await wait_ended(store.api_runs, row)
-        assert ended.output == "Allowed"
-    finally:
-        await service.close()
-        await store.close()
+        assert (ended.state, ended.output, len(model.requests)) == (
+            ("failed", None, requests) if error else ("completed", "Allowed", requests)
+        )
+        if error == _POLICY_REFUSAL:
+            assert error in (ended.error or "")
+        else:
+            assert ended.error == error
+        assert ended.cost_usd == (None if cost is None else pytest.approx(cost))
+        assert read.await_count == int(retry)
+        if read.await_args is not None:
+            assert read.await_args.args[1] is reloaded
 
 
 @pytest.mark.asyncio

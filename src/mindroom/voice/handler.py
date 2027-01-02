@@ -504,7 +504,7 @@ async def _handle_voice_message(
                 logger.warning("Failed to transcribe audio or empty transcription")
                 return None
 
-            logger.info("voice_transcription_received", transcription=transcription)
+            logger.info("voice_transcription_received", length=len(transcription))
 
             # Normalize mentions and light ASR errors without inventing commands
             formatted_message = await _process_transcription(
@@ -515,7 +515,7 @@ async def _handle_voice_message(
                 available_team_names=available_team_names,
             )
 
-        logger.info("voice_message_formatted", formatted_message=formatted_message)
+        logger.info("voice_message_formatted", length=len(formatted_message or ""))
 
         if formatted_message:
             # Add a note that this was transcribed from voice

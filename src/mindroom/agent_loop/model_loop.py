@@ -37,7 +37,7 @@ from mindroom.agent_loop.tools import (
     skip_later_stages,
     tool_result_message,
 )
-from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -57,20 +57,30 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
+    SteerableCommit,
     StreamProgress,
     StreamTracker,
     TextDelta,
     TurnCompleted,
     UsageReported,
+    VideoReadBudget,
     answering_identity,
     commits_attempt,
 )
-from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
+from mindroom.llm.request_identity import RequestDigestMemo, request_prefixes
+from mindroom.llm.runs import (
+    RUN_LOOP_STOP_DETAIL,
+    RUN_LOOP_STOP_REASON,
+    RunRecord,
+    RunRequirement,
+    SettledTool,
+    joined_texts,
+)
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
+from mindroom.tool_system.video_snapshots import VideoSnapshotBudget
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
 from mindroom.usage.storage import carry_request_usage
 
@@ -154,6 +164,11 @@ class LoopState:
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
     last_request_rewritten: bool = False
+    video_snapshots: VideoSnapshotBudget = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Bound the snapshots in the live run, including any carried over from a pause."""
+        self.video_snapshots = VideoSnapshotBudget(self.messages)
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -432,6 +447,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     no_tools = turn_disallows_tools()
     if no_tools:
         tools = PreparedTools(functions={})
+    digest_memo = RequestDigestMemo()
     state = LoopState(
         messages=messages,
         offered=tools,
@@ -442,7 +458,9 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         no_tools=no_tools,
         request_template=replace(
             request_template,
+            _request_digest_memo=digest_memo,
             rejected_inline_files={},
+            _video_budget=VideoReadBudget(),
             provider_call_sink=ProviderCallSink(
                 record=record.provider_calls.append,
                 run_id=record.run_id,
@@ -605,21 +623,36 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             state.model_call_budget.stop_reason = stop_reason
         completed = True
     finally:
+        digest_memo.close()
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
         # A dispatched request can end without appending an assistant message (for example after Steer).
         results_unsent = record.model_calls == calls_at_last_answer
         if results_unsent and continuation is not None and continuation.notice is not None:
             messages[:] = [message for message in messages if message is not continuation.notice]
-        if hooks.on_loop_end is not None:
-            hooks.on_loop_end(
-                messages,
-                record,
-                run,
-                paused=completed and progress.paused,
-                interrupted=not completed or stop_reason == "interrupted",
-                results_unsent=results_unsent,
-            )
+        try:
+            if any(isinstance(tool, SettledTool) for tool in record.tools or ()):
+                await run_coroutine_until_complete(_restore_tool_executions(record))
+        except asyncio.CancelledError:
+            # Restoration drains before propagating Stop, but the run will no longer be saved as paused.
+            completed = False
+            raise
+        finally:
+            if hooks.on_loop_end is not None:
+                hooks.on_loop_end(
+                    messages,
+                    record,
+                    run,
+                    paused=completed and progress.paused,
+                    interrupted=not completed or stop_reason == "interrupted",
+                    results_unsent=results_unsent,
+                )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
+
+
+async def _restore_tool_executions(record: AnyRunRecord) -> None:
+    tools = record.tools
+    assert tools is not None
+    tools[:] = await asyncio.to_thread(record.editable_tools)
 
 
 async def _accept_response(
@@ -976,7 +1009,12 @@ async def _dispatch_waves(
         for stage, wave in sorted(waves.items()):
             current_stage = stage
             remaining = sum(not call.execution.is_paused for call in wave)
-            finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
+            finished = dispatch_tool_calls(
+                wave,
+                run=state.run,
+                middleware=hooks.tool_middleware,
+                video_snapshots=state.video_snapshots,
+            )
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):
@@ -1064,7 +1102,12 @@ async def _answer_resumed(
                 # results of those before it.
                 await hooks.before_dispatch(state, [planned])
             yield ToolStarted(execution.call)
-            finished = dispatch_tool_calls([planned], run=state.run, middleware=hooks.tool_middleware)
+            finished = dispatch_tool_calls(
+                [planned],
+                run=state.run,
+                middleware=hooks.tool_middleware,
+                video_snapshots=state.video_snapshots,
+            )
             async with closing_async_stream(finished):
                 async for item in finished:
                     if isinstance(item, ToolProgress):
@@ -1256,7 +1299,8 @@ async def _request_events(  # noqa: C901, PLR0912
                     raise item
                 if isinstance(item, _StoppedBeforeOutput):
                     break
-                if waiter is not None and (isinstance(item, TurnCompleted) or commits_attempt(item)):
+                commit_barrier = commits_attempt(item) and not isinstance(item, SteerableCommit)
+                if waiter is not None and (isinstance(item, TurnCompleted) or commit_barrier):
                     await _cancel_stream_tasks(waiter)
                     waiter = None
                 yield item
@@ -1309,7 +1353,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     handed_off = False
     stamped_model = False
     committed = False
-    committed_hosted_work = False
+    committed_work = False
     shown: list[str] = []
     try:
         interrupted = control.is_interrupted if control is not None else None
@@ -1333,9 +1377,9 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, ModelSelected):
                     # A new route can follow reasoning that a refused attempt rolled back.
                     committed = False
-                    committed_hosted_work = False
+                    committed_work = False
                 elif isinstance(event, StreamProgress) and event.commits:
-                    committed_hosted_work = True
+                    committed_work = True
                 elif isinstance(event, TurnCompleted):
                     turn = event
         if steered is not None:
@@ -1354,7 +1398,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         except ModelOutputLimitError:
             state.request_index += 1
             if (
-                committed_hosted_work
+                committed_work
                 or not state.can_request
                 or hooks.retry_empty_output is None
                 or (notice := hooks.retry_empty_output(state.messages)) is None

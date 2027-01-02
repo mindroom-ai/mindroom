@@ -45,6 +45,7 @@ from mindroom.tool_system.context_scope import (
     get_tool_runtime_context,
 )
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.tool_system.output_files import active_tool_output_file_request, current_tool_output_file_request
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
@@ -55,7 +56,6 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
 from mindroom.tool_system.worker_routing import durable_conversation_scope, parse_tool_execution_identity_payload
-from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
@@ -408,7 +408,9 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         if action == "cancel":
             return await self._cancel(run_id)
         if action in ("steer", "amend", "skip"):
-            return await _live_control(action, run_id, arguments)
+            engine, context = _runtime()
+            with engine.store_admission():
+                return await _live_control(engine, context, action, run_id, arguments)
         assert name is not None
         async with _storage() as (store, owner):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
@@ -919,8 +921,13 @@ def _control_reason(reason: str, *, subject: str) -> str:
     return reason
 
 
-async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
-    engine, context = _runtime()
+async def _live_control(
+    engine: WorkflowEngine,
+    context: ToolRuntimeContext,
+    action: str,
+    run_id: str,
+    arguments: dict[str, Any],
+) -> str:
     run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
     _require_live_owner(context, run)
     op_id = f"owner:{_inline_origin(context)}"

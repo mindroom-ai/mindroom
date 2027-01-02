@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 from mindroom.ai_policy import (
     check_tags_allowed,
     current_ai_policy_scope,
-    model_tags,
+    payload_logging_opted_out,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
+    retained_model_tags,
 )
 from mindroom.config.models import (
     fallback_references,
@@ -27,6 +28,7 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -73,7 +75,7 @@ from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 from mindroom.tool_system.plugins import model_stage_binding
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config, logging_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -82,7 +84,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
+    from mindroom.config.models import DebugConfig, ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
@@ -167,6 +169,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
+            media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
             codex_requester_id=codex_requester_id,
         )
         return build_openai_provider(model_config, runtime)
@@ -221,44 +224,38 @@ def _model_denial(
     consequence: str = "refused",
     live: Config | None = None,
 ) -> AIPolicyError | None:
-    tags = model_tags(config.models, model_name)
-    if live is not None and live is not config:
-        base_name, _ = split_model_reference(model_name)
-        pinned, current = config.models.get(base_name), live.models.get(base_name)
-        # New tags or tags on a replacement route cannot authorize the retained provider.
-        tags = (
-            tuple(tag for tag in tags if tag in current.tags)
-            if pinned is not None
-            and current is not None
-            and pinned.configured_destination() == current.configured_destination()
-            else ()
-        )
     return check_tags_allowed(
         (live or config).ai_policy,
         purpose=purpose,
         destination=f"models.{model_name}",
-        tags=tags,
+        tags=retained_model_tags(config, live or config, model_name),
         site=site,
         consequence=consequence,
     )
 
 
-def _policy_guard_stage(
+def _check_model_policy(
     config: Config,
     model_name: str,
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
-) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
-    """Build a stream stage that refuses a request under the model's live policy and bound scope."""
+) -> None:
+    live = live_runtime_config() or config
+    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+            raise denial
 
-    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-                raise denial
+
+def _policy_guard_stage(
+    check_policy: Callable[[], None],
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
+    """Refuse a request under the model's live policy and bound scope."""
+
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        check_policy()
         return inner.stream(request)
 
-    return stream_in_scope
+    return guard
 
 
 def build_model_provider(
@@ -433,7 +430,7 @@ def _build_model_provider(
             ),
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
-        policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
+        policy_guard = _policy_guard_stage(partial(_check_model_policy, config, model_name, purpose, bound_scope))
         provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
@@ -596,22 +593,45 @@ def _guard_stage(
     config: Config,
     paths: RuntimePaths,
     binding: StageBinding | None,
+    check_policy: Callable[[], None],
 ) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
-    def check() -> None:
+    def check_publication() -> None:
         current = model_stage_binding(config, paths)
         if (current[0] if current else None) != (binding[0] if binding else None):
             msg = "The model stage publication changed; rebuild the model provider"
             raise ModelStageError(msg)
 
+    def check_admission() -> None:
+        check_policy()
+        check_publication()
+
     def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         async def on_send(body: Mapping[str, Any]) -> None:
             await request.on_send(body)
-            check()
+            check_publication()
 
-        check()
-        return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
+        check_admission()
+        # Video exchanges have multiple model POSTs beneath one logical send.
+        check_dispatch = check_admission if inner.capabilities.native_client_video else check_publication
+        return inner.stream(replace(request, on_send=on_send, check_dispatch=check_dispatch))
 
     return guard
+
+
+def _debug_config(
+    config: Config,
+    execution_identity: ToolExecutionIdentity | None,
+    bound_scope: AIPolicyScope | None,
+) -> DebugConfig | None:
+    live = logging_runtime_config() or config
+    if not live.debug.log_llm_requests:
+        return None
+    identity = execution_identity or current_execution_identity()
+    attributed = (
+        current_llm_request_log_context().get("agent_id") if identity is None or not identity.agent_name else None
+    )
+    name = (identity.agent_name if identity else None) or (attributed if isinstance(attributed, str) else None)
+    return None if payload_logging_opted_out(config, live, name, bound=bound_scope) else live.debug
 
 
 def _build_single_provider(
@@ -626,10 +646,8 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    live = live_runtime_config() or config
-    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-            raise denial
+    check_policy = partial(_check_model_policy, config, model_name, purpose, bound_scope)
+    check_policy()
     model_config = configured_model(config, runtime_paths, model_name)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
@@ -657,7 +675,7 @@ def _build_single_provider(
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
-        debug=config.debug,
+        debug_config=partial(_debug_config, config, execution_identity, bound_scope),
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
         claude_explicit_profile=(
@@ -666,16 +684,15 @@ def _build_single_provider(
         ),
     )
 
-    guard = _guard_stage(config, runtime_paths, binding)
-    policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
+    guard = _guard_stage(config, runtime_paths, binding, check_policy)
     provider = wrap_provider(
-        WrappedProvider(WrappedProvider(adapter, guard), policy_guard),
+        WrappedProvider(adapter, guard),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
         model_stage=model_stage,
     )
-    return WrappedProvider(provider, policy_guard)
+    return WrappedProvider(provider, _policy_guard_stage(check_policy))
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:

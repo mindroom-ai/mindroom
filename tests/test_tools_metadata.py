@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -30,21 +31,22 @@ from aiohttp import web
 from crawl4ai.models import CrawlResult, MarkdownGenerationResult
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
+from structlog.testing import capture_logs
 
 import mindroom.tool_system.plugins as plugins_module
 
 # Import tools to trigger tool registration
 import mindroom.tools  # noqa: F401
 import mindroom.tools.custom_api as custom_api_module
-from mindroom import public_fetch
 from mindroom.browser.destination_proxy import BrowserDestinationProxy, BrowserEgress, _UpstreamProxy
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.public_fetch import PublicFetchError
+from mindroom.outbound_http import public_fetch
+from mindroom.outbound_http.public_fetch import PublicFetchError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from mindroom.redaction import REDACTED
-from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import (
     ConfigField,
@@ -783,6 +785,20 @@ def test_crawl4ai_tool_rejects_private_url_before_crawl(monkeypatch: pytest.Monk
         tool.crawl4ai_crawl("http://127.0.0.1:8000/private")
 
     assert exc_info.value.reason == "private_address"
+
+
+def test_crawl4ai_logs_the_unavailable_content_filter_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing optional filter names the import but does not prevent a crawl without it."""
+    module = "crawl4ai.content_filter_strategy"
+    monkeypatch.setitem(sys.modules, module, None)
+    tool = crawl4ai_tools()(runtime_paths=_CRAWL4AI_RUNTIME_PATHS)
+
+    with capture_logs() as logs:
+        assert "markdown_generator" not in tool._build_config("invented search")
+
+    [warning] = [log for log in logs if log["event"] == "crawl4ai_content_filter_unavailable"]
+    assert (warning["error_type"], warning["import_name"]) == ("ModuleNotFoundError", module)
+    assert {"error_message", "exc_info"}.isdisjoint(warning)
 
 
 def _crawl_result(raw_markdown: str, *, fit_markdown: str | None = None) -> CrawlResult:

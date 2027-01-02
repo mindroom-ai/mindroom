@@ -16,8 +16,8 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from mindroom.config.worker_backend import worker_backend_kind
-from mindroom.http_error_detail import error_detail_from_response
 from mindroom.logging_config import get_logger
+from mindroom.outbound_http.error_detail import error_detail_from_response
 from mindroom.tool_system.placement import sandbox_proxy_config
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.sandbox_proxy import lease_worker_manager, worker_proxy_client_config, worker_route

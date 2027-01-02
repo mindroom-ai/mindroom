@@ -18,12 +18,12 @@ from openai.types.images_response import ImagesResponse
 from rich.console import Console
 
 import mindroom.constants as constants_mod
-from mindroom import avatar_generation as generate_avatars
-from mindroom import managed_avatars
+from mindroom.cli import avatar_generation as generate_avatars
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.matrix import avatar as avatar_module
+from mindroom.matrix import managed_avatars
 from mindroom.model_defaults import OPENAI_AVATAR_IMAGE, OPENAI_AVATAR_PROMPT
 from mindroom.prompts import (
     AVATAR_AGENT_SYSTEM_PROMPT,

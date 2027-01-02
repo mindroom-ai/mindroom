@@ -19,9 +19,9 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.plugin_origins import _PluginOrigins, plugin_origin_url, serve_plugin_origins
 from mindroom.api.plugin_routes import mount_plugin_routes
+from mindroom.cli.plugin_check import check_plugin
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.plugin_check import check_plugin
 from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.plugin_testing import load_plugin

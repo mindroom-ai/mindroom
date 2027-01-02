@@ -1,29 +1,31 @@
 """A thread's workflow group as MindRoom Chat's Threads page computes it (`threadWorkflow.ts`).
 
 Both repositories run `tests/fixtures/thread-workflow-cases.json` against their implementation.
+The resolution receipt also uses the room-visible automation selectors.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.event_sources import EventSourceContext, delivery_pause_reason
 from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.event_sources import EventSourceContext, delivery_pause_reason
 from mindroom.reactive_triggers.management import can_view_reactive_trigger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
-from mindroom.scheduling.tasks import task_records
+from mindroom.scheduling.tasks import get_scheduled_tasks_for_room, task_records
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
@@ -35,20 +37,21 @@ from mindroom.thread_tags import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Awaitable, Collection, Sequence
     from datetime import datetime
 
     import nio
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.event_sources import EventSourceRegistry
     from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
 
 __all__ = [
     "QUESTION_WAITS_MS",
     "active_room_thread_trigger_counts",
+    "configured_thread_automations",
     "latest_reply_question_ts",
     "room_thread_facts",
     "suppressed_lifecycle_thread_ids",
@@ -158,16 +161,18 @@ def _visible_active_room_triggers(
     *,
     requester_ids: Collection[str] = (),
     event_sources: EventSourceRegistry | None = None,
+    reactive_enabled: bool = True,
+    external_enabled: bool = True,
 ) -> list[tuple[str, TriggerRecord]]:
     """Find visible, active delivery targets, not the threads a trigger watches."""
     # Reactive deadlines can be fractional seconds; external ones are always integers.
     try:
-        reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0)
+        reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0) if reactive_enabled else []
     except (ReactiveTriggerStoreError, OSError):
         logger.warning("thread_workflow_reactive_triggers_unreadable", room_id=room_id, exc_info=True)
         reactive = []
     try:
-        external = list_active_external_triggers_readonly(runtime_paths, now=now // 1000)
+        external = list_active_external_triggers_readonly(runtime_paths, now=now // 1000) if external_enabled else []
     except (ExternalTriggerStoreError, OSError):
         logger.warning("thread_workflow_external_triggers_unreadable", room_id=room_id, exc_info=True)
         external = []
@@ -233,6 +238,75 @@ async def active_room_thread_trigger_counts(
                 continue
         counts[thread_id] += 1
     return counts
+
+
+async def _configured_triggers(
+    room_id: str,
+    thread_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> dict[str, object]:
+    # This receipt is shared, so do not use requester or registry visibility.
+    records = await asyncio.to_thread(
+        _visible_active_room_triggers,
+        room_id,
+        runtime_paths,
+        int(time.time() * 1000),
+        reactive_enabled=config.triggers.is_reactive_active,
+        external_enabled=config.triggers.enabled,
+    )
+    counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    for root_id, record in records:
+        if root_id != thread_id:
+            continue
+        is_github_pr = isinstance(record, ReactiveTriggerRecord) and record.source.source_type == "github_pr"
+        target = record.target
+        mode = "silent" if target.silent else "reopen_on_fire" if target.reopen_on_fire else "ordinary"
+        counts["github_pr" if is_github_pr else "other"][mode] += 1
+    return dict(counts)
+
+
+async def _configured_schedules(
+    client: nio.AsyncClient,
+    room_id: str,
+    thread_id: str,
+    runtime_paths: RuntimePaths,
+) -> dict[str, object]:
+    counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    earliest: datetime | None = None
+    for task in await get_scheduled_tasks_for_room(client, room_id, runtime_paths):
+        workflow = task.workflow
+        if workflow.thread_id != thread_id or workflow.new_thread or workflow.room_id != room_id:
+            continue
+        kind = "one_off" if workflow.schedule_type == "once" else "recurring"
+        counts[kind]["silent" if workflow.silent else "ordinary"] += 1
+        if kind == "one_off" and (at := workflow.execute_at) is not None and (earliest is None or at < earliest):
+            earliest = at
+    return {**counts, **({"earliest_one_off_at": earliest.isoformat()} if earliest is not None else {})}
+
+
+async def _optional_automation_read(kind: str, read: Awaitable[dict[str, object]]) -> dict[str, object]:
+    """A failed or slow optional lookup must not turn a successful resolve into an error."""
+    try:
+        return await asyncio.wait_for(read, timeout=2.0)
+    except Exception:
+        logger.warning("thread_resolution_automation_lookup_failed", kind=kind)
+        return {}
+
+
+async def configured_thread_automations(
+    client: nio.AsyncClient,
+    room_id: str,
+    thread_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> dict[str, object]:
+    """Report room-safe configured targets, without checking whether anything can deliver."""
+    triggers, schedules = await asyncio.gather(
+        _optional_automation_read("triggers", _configured_triggers(room_id, thread_id, config, runtime_paths)),
+        _optional_automation_read("schedules", _configured_schedules(client, room_id, thread_id, runtime_paths)),
+    )
+    return {kind: facts for kind, facts in (("triggers", triggers), ("schedules", schedules)) if facts}
 
 
 def room_thread_facts(

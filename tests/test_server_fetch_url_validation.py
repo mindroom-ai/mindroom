@@ -10,8 +10,8 @@ import httpx
 import httpx2
 import pytest
 
-from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
-from mindroom.server_fetch_url import (
+from mindroom.outbound_http.httpx2_transport import ServerFetchAsyncHTTPX2Transport
+from mindroom.outbound_http.server_fetch import (
     ServerFetchAsyncHTTPTransport,
     ServerFetchUrlError,
     _is_loopback_hostname,
@@ -42,7 +42,7 @@ def test_server_fetch_transport_type_hints_resolve_at_runtime(transport_cls: typ
 def test_validate_server_fetch_url_allows_public_http_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Public HTTP(S) URLs should remain valid fetch targets."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("93.184.216.34"),
     )
 
@@ -115,7 +115,7 @@ def test_validate_server_fetch_url_rejects_local_and_metadata_hostnames(url: str
 def test_validate_server_fetch_url_rejects_private_dns_results(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hostnames resolving to private network addresses should be blocked."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("10.0.0.8"),
     )
 
@@ -179,7 +179,7 @@ def test_loopback_opt_in_keeps_non_loopback_internal_destinations_blocked(host: 
 def test_loopback_opt_in_validates_every_dns_address(host: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A loopback answer cannot mask a second forbidden DNS answer."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("127.0.0.1") + _addrinfo("10.0.0.8"),
     )
     with pytest.raises(ServerFetchUrlError):
@@ -197,7 +197,7 @@ def test_loopback_bypass_names_require_loopback_dns(
 ) -> None:
     """A proxy-bypassed local name cannot resolve to an external destination."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("127.0.0.1") + _addrinfo(answer),
     )
     with pytest.raises(ServerFetchUrlError):
@@ -207,7 +207,7 @@ def test_loopback_bypass_names_require_loopback_dns(
 def test_loopback_only_keeps_ordinary_local_aliases_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only browser-guaranteed localhost names may receive the loopback exemption."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("127.0.0.1"),
     )
     with pytest.raises(ServerFetchUrlError):
@@ -228,7 +228,7 @@ def test_loopback_opt_in_blocks_dns_rebinding_from_external_domains(
 ) -> None:
     """External domains resolving to loopback remain blocked even when allow_loopback=True."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo(resolved_ip),
     )
     with pytest.raises(ServerFetchUrlError) as url_err:
@@ -243,7 +243,7 @@ def test_loopback_opt_in_blocks_dns_rebinding_from_external_domains(
 def test_loopback_opt_in_blocks_mixed_public_and_loopback_dns_rebinding(monkeypatch: pytest.MonkeyPatch) -> None:
     """A public answer cannot mask a second loopback answer on an external domain."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("93.184.216.34") + _addrinfo("127.0.0.1"),
     )
     with pytest.raises(ServerFetchUrlError) as exc_info:
@@ -268,7 +268,7 @@ def test_loopback_opt_in_allows_localhost_subdomains_direct_literals_and_public_
 ) -> None:
     """allow_loopback permits localhost, *.localhost, 127.0.0.1, [::1], and public hosts while keeping private blocked."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo(resolved_ip),
     )
     assert validate_server_fetch_url(url, allow_loopback=True) == url
@@ -367,7 +367,7 @@ def test_dns_names_resolving_to_a_host_agent_endpoint_are_blocked_at_dial_time(
 ) -> None:
     """A public hostname that resolves to the Azure host agent must not be dialed."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("168.63.129.16"),
     )
 
@@ -391,7 +391,7 @@ def test_validate_server_fetch_url_blocks_metadata_dns_when_private_is_enabled(
 ) -> None:
     """The local-network opt-in should still reject hostnames resolving to metadata endpoints."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("169.254.169.254"),
     )
 
@@ -406,7 +406,7 @@ def test_validate_server_fetch_url_blocks_link_local_dns_when_private_is_enabled
 ) -> None:
     """The local-network opt-in should still reject hostnames resolving to link-local addresses."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo("169.254.1.1"),
     )
 
@@ -447,7 +447,7 @@ async def test_httpx2_transport_rejects_dns_results_that_change_to_internal_addr
 ) -> None:
     """The httpx2 transport validates the address resolved at dial time, not only the request URL."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo(dialed_address),
     )
 
@@ -476,7 +476,7 @@ async def test_async_transport_resolves_the_dialed_host_off_the_event_loop(
         lookup_saw_loop_running.append(loop_runs_while_blocked(loop))
         raise socket.gaierror
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", slow_getaddrinfo)
 
     async with client_cls(transport=transport_cls()) as client:
         with pytest.raises(ServerFetchUrlError) as exc_info:

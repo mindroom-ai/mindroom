@@ -15,25 +15,28 @@ For runs that continue after the client disconnects or the server restarts, use 
 
 ### 1. Choose authentication
 
-Add one of these to `.env`:
+For a fresh API-only setup, [start MindRoom on loopback](cli.md#api-without-matrix) to generate `~/.mindroom-api/.env`, then stop it with Ctrl+C.
+For other direct installs, use the `.env` beside your `config.yaml` (`~/.mindroom/.env` on a default fresh install).
+For a container, pass the setting in the [container environment](deployment/docker.md#environment-variables).
+Set one of the following, keeping any existing settings in `.env`:
 
 ```bash
 # Require API keys (recommended)
 OPENAI_COMPAT_API_KEYS=sk-my-secret-key-1,sk-my-secret-key-2
 
-# Or allow unauthenticated access (local development only)
+# Or allow unauthenticated access
 OPENAI_COMPAT_ALLOW_UNAUTHENTICATED=true
 ```
 
 With neither set, every `/v1` request returns 401.
+Use unauthenticated access only for development with a loopback listener.
 Unauthenticated access answers only requests addressed to allowed host names and refuses cross-site browser requests; see [Unauthenticated dashboard host names](authorization.md#unauthenticated-dashboard-host-names).
-A client that reaches an unauthenticated `/v1` by another host name, such as LibreChat in Docker using `http://host.docker.internal:8765/v1`, needs that name in `MINDROOM_DASHBOARD_ALLOWED_HOSTS`; with `OPENAI_COMPAT_API_KEYS` set, any host name works.
 
 ### 2. Start MindRoom
 
-```bash
-uv run mindroom run
-```
+For the API-only quickstart, run the [same loopback command](cli.md#api-without-matrix) again; otherwise, use the startup instructions for [your deployment](deployment/index.md).
+Restart a direct install if MindRoom was already running when you edited `.env`.
+If you changed the environment passed to a running container, recreate the container to apply it.
 
 The API is served by the bundled dashboard/API server at `http://localhost:8765/v1/`; change the port with `--api-port`, and note that `--no-api` turns the API off.
 
@@ -47,41 +50,52 @@ The API is served by the bundled dashboard/API server at `http://localhost:8765/
 # List available models
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   http://localhost:8765/v1/models
+```
 
+Use an `id` returned by `/v1/models` as the `model` in your requests; the starter agent's ID is `mind`.
+
+```bash
 # Chat (non-streaming)
 curl -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}]}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}]}' \
   http://localhost:8765/v1/chat/completions
 
 # Chat (streaming)
 curl -N -H "Authorization: Bearer sk-my-secret-key-1" \
   -H "Content-Type: application/json" \
-  -d '{"model":"general","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
+  -d '{"model":"mind","messages":[{"role":"user","content":"Hello"}],"stream":true}' \
   http://localhost:8765/v1/chat/completions
 ```
 
 ## Client Configuration
 
-Any OpenAI-compatible client works: set the base URL to `http://localhost:8765/v1` and the API key to one of `OPENAI_COMPAT_API_KEYS`.
+The examples use `http://localhost:8765/v1` for a client on the same host as MindRoom's loopback listener.
+For a client on a separate network, such as a Docker container on a bridge network, require API keys and use a MindRoom address reachable from that client.
+Changing the URL or supplying a key does not make a loopback-only listener reachable from another network.
+
+The built-in listener serves plain HTTP; a bearer key authenticates requests but does not encrypt them.
+Across networks, use HTTPS, for example through a reverse proxy that terminates TLS.
+When using API keys, set the client's key to one of your `OPENAI_COMPAT_API_KEYS`.
 MindRoom implements `GET /v1/models` and `POST /v1/chat/completions`.
 
 ### LibreChat
 
+Set `MINDROOM_OPENAI_API_KEY` in LibreChat's environment to one of your `OPENAI_COMPAT_API_KEYS`.
 Add to `librechat.yaml`:
 
 ```yaml
 endpoints:
   custom:
     - name: "MindRoom"
-      apiKey: "${MINDROOM_API_KEY}"
+      apiKey: "${MINDROOM_OPENAI_API_KEY}"
       baseURL: "http://localhost:8765/v1"
       models:
-        default: ["general"]
+        default: ["mind"]
         fetch: true
       modelDisplayLabel: "MindRoom"
       titleConvo: true
-      titleModel: "general"
+      titleModel: "mind"
       dropParams: ["stop", "frequency_penalty", "presence_penalty", "top_p"]
       headers:
         X-Session-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"

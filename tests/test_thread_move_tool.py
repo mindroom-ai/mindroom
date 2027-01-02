@@ -19,14 +19,17 @@ from mindroom.config.main import Config
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
+    FORK_CONTENT_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
     WAKE_MENTIONED_KEY,
 )
 from mindroom.custom_tools.thread_move import ThreadMoveTools, _plan_thread_copy
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.models import EventClass
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -45,6 +48,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
@@ -119,12 +123,14 @@ def _plan(
     *messages: ResolvedVisibleMessage,
     display_names: dict[str, str] | None = None,
     mentioned_user_ids: list[str] | None = None,
+    mover_id: str = CODE_ID,
 ) -> list[dict[str, Any]]:
     plan = _plan_thread_copy(
         messages,
         entity_name_for_sender=ENTITY_IDS.get,
         is_historical_sender=lambda _sender: False,
-        mover_id=CODE_ID,
+        is_human_requester=lambda requester: requester not in ENTITY_IDS,
+        mover_id=mover_id,
         display_names=display_names if display_names is not None else {HUMAN_ID: "Dominic"},
         mentioned_user_ids=lambda _content: list(mentioned_user_ids or []),
         turn_restrictions=TurnRestrictions(),
@@ -181,6 +187,30 @@ def test_plan_ignores_relay_attribution_claimed_by_a_human() -> None:
 
     assert copy[ORIGINAL_SENDER_KEY] == HUMAN_ID
     assert copy["body"] == "Dominic: hi"
+
+
+@pytest.mark.parametrize("author", [CODE_ID, ABSENT_ID, HUMAN_ID])
+def test_moved_handoff_passively_keeps_its_author_across_moves(author: str) -> None:
+    """Do not transfer a handoff's requester or dispatch/fork metadata when copying history."""
+    content = {
+        "msgtype": "m.text",
+        "body": "Check the logs",
+        ORIGINAL_SENDER_KEY: "@requester:example.org",
+        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        SENDER_AUTHORED_HANDOFF_KEY: True,
+        FORK_CONTENT_KEY: {"thread_id": "$parent:example.org"},
+    }
+    names = {ABSENT_ID: "Research", HUMAN_ID: "Dominic"}
+    [copy] = _plan(_message(author, content), display_names=names)
+    assert copy.get(ORIGINAL_SENDER_KEY) == (None if author == CODE_ID else author)
+    assert copy["body"] == (content["body"] if author == CODE_ID else f"{names[author]}: {content['body']}")
+    assert copy[SKIP_MENTIONS_KEY] is True
+    assert copy["m.mentions"] == {}
+    assert not copy.keys() & {SOURCE_KIND_KEY, SENDER_AUTHORED_HANDOFF_KEY, FORK_CONTENT_KEY}
+    [copied_again] = _plan(_message(CODE_ID, copy), mover_id=ABSENT_ID, display_names={CODE_ID: "Code"})
+    assert copied_again[ORIGINAL_SENDER_KEY] == author
+    assert copied_again["body"] == (f"Code: {copy['body']}" if author == CODE_ID else copy["body"])
+    assert not copied_again.keys() & {SOURCE_KIND_KEY, SENDER_AUTHORED_HANDOFF_KEY, FORK_CONTENT_KEY}
 
 
 def test_plan_attributes_human_and_other_entity_messages_to_their_authors() -> None:

@@ -20,8 +20,8 @@ from mindroom.ai_policy import (
 )
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
-from mindroom.preload_cap import cap_preload_text
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_rendering.preload import cap_preload_text
+from mindroom.prompt_rendering.templates import render_prompt_template
 from mindroom.timing import timed
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
@@ -618,11 +618,12 @@ async def store_conversation_memory(
     *,
     team_name: str | None = None,
     source: MemorySource | None = None,
+    handoff_author_id: str | None = None,
 ) -> None:
     """Store one conversation turn of an agent, or of the team the members in ``caller`` form, for future recall."""
     if not prompt:
         return
-    messages = build_memory_messages(prompt, thread_history, user_id)
+    messages = build_memory_messages(prompt, thread_history, user_id, handoff_author_id=handoff_author_id)
     async with _memory_call(
         "store_conversation",
         caller,

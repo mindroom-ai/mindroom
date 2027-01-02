@@ -16,13 +16,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 from weakref import ref
 
 import pytest
 
-from mindroom.history.types import HistoryScope
+from mindroom.history.compaction_status import report_compaction_status
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
@@ -74,6 +76,11 @@ def test_sqlite_identity_resolves_at_construction(tmp_path: Path, monkeypatch: p
 
     link.unlink()
     link.symlink_to(right)
+    checkpoint = store.for_checkpoints()
+    assert checkpoint is not store
+    assert checkpoint.identity_key == left
+    resolutions.assert_called_once_with(link)
+
     same_fields = replace(store)
     assert same_fields.identity_key == right
     assert same_fields == store
@@ -712,6 +719,152 @@ def test_a_checkpoint_does_not_reencode_retained_large_tool_text(
     assert session.runs[0].tools == [tool]
 
 
+def test_checkpoint_payload_reuse_keeps_nested_changes_and_rollback_isolated(store: ConversationStore) -> None:
+    """Even with retained payloads, a failed write publishes neither new rows nor a new mirror."""
+    session = _session()
+    checkpoint = store.for_checkpoints()
+    result = "delegated report " * 4096
+    tool = _tool("call", result)
+    message = Message(id="result", role="tool", content=result, tool_call_id="call", created_at=1)
+    message.tool_args = {"options": [1]}
+    tool.tool_args = {"options": [1]}
+    # Leave surrogate normalization to the canonical row codec, including on a cache hit for a different payload.
+    unusual = Message(id="unicode", role="assistant", content="x" * 4096 + "\ud800\udc00", created_at=1)
+    run = _run("r1", RunStatus.cancelled, messages=[message, unusual], tools=[tool])
+    _save(checkpoint, run, session=session)
+    [old] = session.runs
+    assert old.tools
+    assert old.tools[0].tool_args is not None
+    assert old.messages[1].content == "x" * 4096 + "\U00010000"
+    old.messages[0].tool_args["options"].append("old mirror")
+    old.tools[0].tool_args["options"].append("old mirror")
+
+    _execute(
+        store,
+        "CREATE TRIGGER reject_state BEFORE UPDATE OF session_state ON code_sessions "
+        "WHEN json_extract(NEW.session_state, '$.fail') BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+    )
+    message.tool_args["options"].append(True)
+    tool.tool_args["options"].append(True)
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        checkpoint.save_run(session, run, record_usage=False, state={"fail": True})
+
+    assert session.runs[0] is old
+    [committed] = _loaded(ConversationStore(store.path)).runs
+    assert committed.tools
+    assert committed.tools[0].tool_args == {"options": [1]}
+    assert committed.messages[0].tool_args == {"options": [1]}
+
+    _save(checkpoint, run, session=session)
+    [current] = session.runs
+    assert current == _loaded(ConversationStore(store.path)).runs[0]
+    assert current.tools
+    assert current.tools[0].tool_args == {"options": [1, True]}
+    assert current.messages[0].tool_args == {"options": [1, True]}
+    assert old.messages[0].tool_args == {"options": [1, "old mirror"]}
+    assert old.tools[0].tool_args == {"options": [1, "old mirror"]}
+
+
+def test_checkpoint_payload_reuse_is_bounded_to_one_turn(
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full memo keeps its existing values, but neither retains more nor warms a different turn."""
+    first, second = "a" * 8192, "b" * 8192
+    digest = store_module._digest
+    hashed: list[str] = []
+
+    def count_digest(text: str) -> bytes:
+        if text in (first, second):
+            hashed.append(text)
+        return digest(text)
+
+    monkeypatch.setattr(store_module, "_digest", count_digest)
+    monkeypatch.setattr(store_module, "_PAYLOAD_DIGEST_BUDGET", 12000)
+    tools = [_tool("first", first), _tool("second", second)]
+    run = _run("r1", RunStatus.cancelled, tools=tools)
+    session, checkpoint = _session(), store.for_checkpoints()
+
+    _save(checkpoint, run, run, session=session)
+    assert hashed == [first, second, second]
+    assert session.runs == _loaded(store).runs
+
+    hashed.clear()
+    _save(checkpoint.for_checkpoints(), run, session=session)
+    assert hashed == [first, second]
+
+    hashed.clear()
+    _save(store, run, run, session=session)
+    assert hashed == [first, second, first, second]
+
+
+def test_a_settled_compaction_edit_replaces_only_the_latest_call_and_survives_rollback(
+    store: ConversationStore,
+) -> None:
+    """A reused id and a failed save do not change older versions or publish uncommitted results."""
+    session = _session()
+    checkpoint = store.for_checkpoints()
+    first = _tool("shared", "Earlier output " * 4096)
+    latest = replace(first, tool_name="compact_context", result=MID_TURN_COMPACTION_QUEUED_TEXT)
+    message = Message(role="tool", tool_call_id="shared", tool_name="compact_context", content=latest.result)
+    earlier, queued = (checkpoint.settle_tool(tool) for tool in (first, latest))
+    run = _run("r1", RunStatus.cancelled, messages=[message])
+    assert earlier is not None
+    assert queued is not None
+    run.tools = [earlier, queued]
+    _save(checkpoint, run, session=session)
+    [reader] = session.runs
+
+    report_compaction_status(run.messages, run, {"shared"}, "Compaction failed", strict=True, is_error=True)
+    unchanged, edited = run.tools
+    assert unchanged is earlier
+    assert queued.result == MID_TURN_COMPACTION_QUEUED_TEXT
+    assert isinstance(edited, ToolExecution)
+    assert edited.result == "Compaction failed"
+    assert edited.is_error
+    sealed_edit = checkpoint.settle_tool(edited)
+    assert sealed_edit is not None
+    run.tools[1] = sealed_edit
+    _execute(
+        store,
+        "CREATE TRIGGER refuse_state BEFORE UPDATE OF session_state ON code_sessions "
+        "WHEN json_extract(NEW.session_state, '$.fail') BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        checkpoint.save_run(session, run, record_usage=False, state={"fail": True})
+    assert session.runs[0] is reader
+    assert _loaded(ConversationStore(store.path)).runs[0] == reader
+
+    _save(checkpoint, run, session=session)
+    [current] = session.runs
+    assert current == _loaded(ConversationStore(store.path)).runs[0]
+    assert current.tools == [first, edited]
+    assert reader.tools == [first, latest]
+    assert current.messages[0].content == "Compaction failed"
+
+
+@pytest.mark.parametrize("postgres", [False, True], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("payload", ["réçu " * 4096, "x" * 4096 + "\ud800\udc00"], ids=["unicode", "surrogates"])
+def test_settled_tool_preserves_the_existing_row_codec(store: ConversationStore, postgres: bool, payload: str) -> None:
+    """Both backends get their existing digest and exact SQL JSON, including the split fallback."""
+    tool = replace(_tool("", payload), read_only=True, counts_as_tool_failure=False)
+    checkpoint = (replace(store, postgres=Mock(spec=PostgresBackend)) if postgres else store).for_checkpoints()
+    sealed = checkpoint.settle_tool(tool)
+    assert sealed is not None
+    text, digest = store_module._encode_row(tool.to_dict(), None if postgres else "result", None)
+    assert store_module._encode_tools([sealed], None, split=not postgres)[1] == [(0, text, digest)]
+    assert sealed.editable().tool_call_id == ""
+    assert sealed.editable().counts_as_tool_failure is False
+
+
+@pytest.mark.parametrize("option", [("a", "b"), "\ud800\udc00"], ids=["tuple", "surrogates"])
+def test_a_tool_with_lossy_worker_options_stays_live(store: ConversationStore, option: object) -> None:
+    """Sealing cannot normalize the live worker options, even if the durable codec accepts them."""
+    tool = replace(_tool("call", "result"), worker_approval_options={"option": [option]})
+    assert store.for_checkpoints().settle_tool(tool) is None
+
+
 def test_a_save_writes_only_the_tool_rows_that_changed(store: ConversationStore) -> None:
     """A checkpoint after each tool call writes that call's row; earlier calls and their results are not written again."""
     tools = [_tool("c0", "out0"), _tool("c1", "out1")]
@@ -1139,6 +1292,52 @@ def test_load_reads_one_snapshot(store: ConversationStore, traced: list[Callable
     assert errors == ["database is locked"]
     assert [run.run_id for run in session.runs] == ["r0", "r1"]
     assert session.summary is None
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["load", "reload"])
+def test_standalone_load_releases_snapshot_before_decoding(
+    store: ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reload: bool,
+) -> None:
+    """Another connection can commit during decoding without changing the view already read."""
+    _save(store, _run("r0", tools=[_waiting("call")]), _run("r1"))
+    loads = json.loads
+    attempted = False
+    errors: list[str] = []
+
+    def decode(data: str | bytes | bytearray) -> object:
+        nonlocal attempted
+        if not attempted:
+            attempted = True
+            _write_now(
+                store,
+                "INSERT INTO code_sessions_log_summaries (session_id, scope_key, through, summary, created_at) "
+                "VALUES ('s1', 'agent:code', 1, 'new summary', 1700000000)",
+                errors,
+            )
+        return loads(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "json", SimpleNamespace(loads=decode, dumps=json.dumps))
+        if reload:
+            session = _session()
+            store.reload_log(session)
+        else:
+            session = _loaded(store)
+
+    assert attempted
+    assert not errors
+    assert [run.run_id for run in session.runs] == ["r0", "r1"]
+    assert [message.id for message in session.runs[0].messages] == ["r0-user"]
+    assert [tool.tool_call_id for tool in session.runs[0].tools or []] == ["call"]
+    assert session.summary is None
+
+    latest = _loaded(store)
+    assert [run.run_id for run in latest.runs] == ["r1"]
+    assert latest.summary is not None
+    assert latest.summary.text == "new summary"
 
 
 @pytest.mark.parametrize("table", ["code_sessions_log_messages", "code_sessions_log_tools"])

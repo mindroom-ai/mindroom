@@ -13,7 +13,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_modes import resolve_agent_mode
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import (
@@ -34,7 +33,7 @@ from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
-from mindroom.dispatch_source import is_automation_source_kind
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX, EventKind
@@ -59,7 +58,9 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
@@ -76,8 +77,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.owner_run_options import can_offer_goal_start
-from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider, live_participation_settings
+from mindroom.participation.gate import ParticipationGate
+from mindroom.participation.judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
@@ -172,6 +173,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.usage.turn import own_turn_budget_cost_usd
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -446,6 +448,9 @@ class _TeamResponseRequest:
 
     member_names: tuple[str, ...]
     team_mode: str
+    # The original kind, before the lock or payload preparation can see a different configuration.
+    configured_team_name: str | None = None
+    allow_text_logs: bool = True
 
 
 @dataclass(frozen=True)
@@ -650,11 +655,15 @@ class ResponseRunner:
             config_provider=lambda: self.deps.runtime.config,
         )
 
-    def _scheduled_steering_requester(self, request: ResponseRequest) -> str | None:
+    def _steering_only_requester(self, request: ResponseRequest) -> str | None:
         """Use the managed fire's stamped human for steering only, not for judgment or execution."""
         origin = request.response_envelope.origin
+        # Reactive watches share EXTERNAL_TRIGGER intent with standalone callbacks, which do not bind here.
+        eligible_fire = origin.intent is TurnIntent.SCHEDULED_FIRE or (
+            origin.intent is TurnIntent.EXTERNAL_TRIGGER and origin.source_kind == REACTIVE_TRIGGER_SOURCE_KIND
+        )
         if (
-            origin.intent is not TurnIntent.SCHEDULED_FIRE
+            not eligible_fire
             or origin.trust is not TurnTrust.TRUSTED_INTERNAL
             or origin.sender_kind is not SenderKind.MANAGED_ENTITY
             or origin.requester_kind is not SenderKind.USER
@@ -706,6 +715,7 @@ class ResponseRunner:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
                     entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
+                    bind_logging_config(lambda: self.deps.runtime.config),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
@@ -720,7 +730,7 @@ class ResponseRunner:
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
-                            scheduled_steering_requester=self._scheduled_steering_requester(request),
+                            steering_only_requester=self._steering_only_requester(request),
                             mid_turn_gate=(
                                 self._mid_turn_gate(request)
                                 if install_mid_turn_judge
@@ -903,6 +913,7 @@ class ResponseRunner:
             placeholder=TEAM_PLACEHOLDER if history_scope.kind == "team" else AGENT_PLACEHOLDER,
             show_tool_calls=self._show_tool_calls(),
             turn_restrictions=request.response_envelope.origin.restrictions,
+            handoff_author_id=request.response_envelope.origin._handoff_author_id,
             driving_edit_id=request.response_envelope.source_event_id if request.edit_regeneration else None,
             existing_event_id=request.existing_event_id,
             interactive_span_id=request.interactive_span_id,
@@ -1380,6 +1391,8 @@ class ResponseRunner:
             recovered_model_calls=request.recovered_model_calls,
             owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
+            handoff_author_id=request.response_envelope.origin._handoff_author_id,
+            response_sender_id=self.deps.matrix_full_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,
             member_display_names=merge_fork_parent_display_names(
@@ -1744,6 +1757,7 @@ class ResponseRunner:
                             placeholder=placeholder_message,
                             show_tool_calls=handle.base.show_tool_calls,
                             turn_restrictions=handle.base.turn_restrictions,
+                            handoff_author_id=handle.base.handoff_author_id,
                         ),
                         placeholder_only=True,
                     ),
@@ -1929,7 +1943,12 @@ class ResponseRunner:
         team = config.teams.get(self.deps.agent_name)
         if team is None:
             return await self.generate_response(request)
-        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
+        return await self.generate_team_response_helper(
+            request,
+            member_names=team.agents,
+            team_mode=team.mode,
+            configured_team=True,
+        )
 
     async def generate_team_response_helper(
         self,
@@ -1937,11 +1956,18 @@ class ResponseRunner:
         *,
         member_names: Sequence[str],
         team_mode: str,
+        configured_team: bool = False,
+        allow_text_logs: bool = True,
     ) -> SourceFate:
         """Generate a team response of ``member_names`` with lifecycle locking and queued-message state."""
         return await self._run_team_turn(
             request,
-            _TeamResponseRequest(member_names=tuple(member_names), team_mode=team_mode),
+            _TeamResponseRequest(
+                member_names=tuple(member_names),
+                team_mode=team_mode,
+                configured_team_name=self.deps.agent_name if configured_team else None,
+                allow_text_logs=allow_text_logs,
+            ),
         )
 
     async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
@@ -2309,6 +2335,7 @@ class ResponseRunner:
                     self.deps.runtime.config,
                     self.deps.runtime_paths,
                     fallback_mode=fallback_mode,
+                    allow_text_logs=team.allow_text_logs and team.configured_team_name is None,
                 )
             return replace(team, team_mode=mode.value)
         return team
@@ -2341,7 +2368,7 @@ class ResponseRunner:
                 ),
             )
             self._note_final_delivery_timing(request, delivery)
-            return delivery
+            return replace(delivery, response_cost_usd=0.0) if delivery.completed else delivery
 
         await self.locked.run_and_settle_locked_response(
             request,
@@ -2414,6 +2441,7 @@ class ResponseRunner:
             configured_team_name=configured_team_name,
             response_sender_id=self.deps.matrix_full_id,
             allow_standalone_no_report=request.silent_schedule is not None,
+            allow_text_logs=team.allow_text_logs and team.configured_team_name == configured_team_name,
         )
         # Team entries refine entity_label to the materialized team label and
         # append the knowledge-availability enrichment before the turn runs.
@@ -2771,14 +2799,22 @@ class ResponseRunner:
             and (recorder.model_call_limit_reached or reply_ended_for_follow_up())
         ):
             # The run ended cleanly without visible output, so retire its placeholder without a failure note.
-            return FinalDeliveryOutcome(
+            outcome = FinalDeliveryOutcome(
                 ending=Completed(),
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
-        if completed and (login_fallback := completed[-1].login_fallback) is not None:
-            return replace(outcome, login_fallback=login_fallback)
-        return outcome
+        cost = None
+        # A CLI tool approval can resume inside this same span.
+        if isinstance(outcome.ending, Completed | Suppressed) and not (
+            handle.span.approval_id or handle.replayed_approval
+        ):
+            if completed:
+                cost = own_turn_budget_cost_usd(completed[-1].record, self.deps.runtime.config)
+            elif turn.collect_only:
+                cost = 0.0  # A workflow reply did not run a model in this turn.
+        login_fallback = completed[-1].login_fallback if completed else None
+        return replace(outcome, response_cost_usd=cost, login_fallback=login_fallback or outcome.login_fallback)
 
     async def _deliver_generated_final(
         self,

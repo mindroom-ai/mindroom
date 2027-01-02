@@ -20,6 +20,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ToolConfigEntry
+from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
@@ -28,6 +29,7 @@ from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundAp
 from mindroom.matrix import state as matrix_state
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
+from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
@@ -429,6 +431,62 @@ async def test_retained_child_leaf_checks_current_grant_and_exact_ancestry(tmp_p
                 config.agents["lead"].delegate_to = []
                 with pytest.raises(JobAccessError):
                     coordinator._authorize_execution(owner, tool)
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_child_thread_switch_rechecks_grant_after_cold_roster_read(tmp_path: Path) -> None:
+    """A child admitted to switch models cannot write after its caller withdraws delegation during the roster read."""
+    config = managed_team_config(tmp_path)
+    config.agents["worker"].tools = ["thread_model"]
+    coordinator = team_coordinator(tmp_path, config)
+    paths = coordinator.runtime_paths
+    job = completed_delegation_job()
+    owner = replace(job.owner, agent_name="worker", session_id="child_session")
+    child = delegation_child(job)
+    child.execution_identity = serialize_tool_execution_identity(owner)
+    await start_child_turn(
+        child,
+        parent_run_id="parent",
+        config=config,
+        runtime_paths=paths,
+        caller_execution_identity=job.owner,
+    )
+
+    toolkit = ThreadModelTools()
+    toolkit.tool_construction = ToolConstruction(
+        "thread_model",
+        factory_origin(builtin_tool_registry().factory("thread_model")),
+    )
+    tool = toolkit_job_tools(toolkit, authored_name="thread_model", snapshot=authority_snapshot(config, "worker"))[
+        "thread_model"
+    ]
+    arguments = {"action": "switch", "model_name": "default"}
+    call = JobCall(
+        tool=tool,
+        arguments=arguments,
+        context=ToolCallContext(run_id="child_run", session_id="child_session", user_id=owner.requester_id),
+        team=False,
+    )
+    context = _delegate_runtime_context(config, paths, execution_identity=owner, agent_name="worker")
+    team_id = "@mindroom_team:localhost"
+
+    async def joined(room_id: str) -> nio.JoinedMembersResponse:
+        config.agents["lead"].delegate_to = []
+        return nio.JoinedMembersResponse.from_dict({"joined": {team_id: {}, owner.requester_id: {}}}, room_id)
+
+    context.client.joined_members = AsyncMock(side_effect=joined)
+    context = replace(context, room=nio.MatrixRoom(owner.room_id, team_id))
+    await coordinator.initialize()
+    try:
+        with tool_runtime_context(context), authorized_tool_call(owner, call):
+            async with child_run_context(child, config=config, runtime_paths=paths):
+                check_current_execution_authority()
+                with pytest.raises(JobAccessError):
+                    await toolkit.thread_model("switch", "default")
+        context.client.joined_members.assert_awaited_once_with(owner.room_id)
+        assert not resolve_thread_model_override(paths, owner.thread_id, config=config).active
     finally:
         await coordinator.stop()
 

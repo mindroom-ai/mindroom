@@ -34,11 +34,11 @@ from mindroom.constants import RESERVED_ENTITY_NAMES, runtime_matrix_homeserver
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
-from mindroom.managed_avatars import normalized_avatar_png
 from mindroom.matrix.avatar import set_user_avatar_from_png
 from mindroom.matrix.client_room_admin import create_room, invite_to_room
 from mindroom.matrix.identity import MatrixID, managed_account_key, matrix_account_user_id
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
+from mindroom.matrix.managed_avatars import normalized_avatar_png
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix.users import (
     AgentMatrixUser,

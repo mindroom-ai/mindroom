@@ -301,7 +301,14 @@ class ResponsePayloadPreparer:
             model_prompt=model_prompt,
             media=prepared_payload.payload.media,
             attachment_ids=tuple(prepared_payload.payload.attachment_ids or ()),
-            response_envelope=prepared_payload.envelope,
+            response_envelope=replace(
+                prepared_payload.envelope,
+                _trusted_attachment_ids=tuple(
+                    attachment_id
+                    for attachment_id in preparation.payload_inputs.trusted_attachment_ids
+                    if attachment_id in (payload.attachment_ids or ())
+                ),
+            ),
             transient_enrichment_items=(
                 *request.transient_enrichment_items,
                 *absent_items,

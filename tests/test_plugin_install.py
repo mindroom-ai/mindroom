@@ -11,9 +11,9 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from mindroom import plugin_install
+from mindroom.cli import plugin_install
 from mindroom.cli.main import app
-from mindroom.plugin_install import (
+from mindroom.cli.plugin_install import (
     find_locked_plugin_dirs,
     install_plugin,
     parse_plugin_spec,

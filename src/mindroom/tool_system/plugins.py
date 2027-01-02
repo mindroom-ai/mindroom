@@ -1522,9 +1522,19 @@ class PluginRoutesApp:
 
         class DeniedRoute(ResolvedRoute):
             def matches(self, scope: Scope) -> tuple[Match, Scope]:
-                # Keep the first full match, but don't expose excluded methods via a 405 or its Allow header.
+                # Preserve FastAPI's GET fallback for HEAD without exposing other excluded partial matches.
                 match, _ = super().matches(scope)
-                return (Match.FULL if match is Match.FULL else Match.NONE), {}
+                original = self._route.original_route
+                head_fallback = (
+                    match is Match.PARTIAL
+                    and isinstance(original, APIRoute)
+                    and scope["method"] == "HEAD"
+                    and "GET" in (original.methods or ())
+                )
+                # FastAPI ranks HEAD fallbacks by route, but does not need excluded path params.
+                return (match if match is Match.FULL or head_fallback else Match.NONE), (
+                    {"route": original} if head_fallback else {}
+                )
 
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
                 await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)

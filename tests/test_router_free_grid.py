@@ -24,7 +24,7 @@ from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.response_sources import Owned, SourceFate
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import approval_manager_for_test
 from tests.test_approval_receipt_transport import (  # noqa: F401 - sending_clients is a pytest fixture

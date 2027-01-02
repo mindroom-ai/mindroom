@@ -1770,6 +1770,10 @@ export interface components {
         };
         /** ValidationError */
         ValidationError: {
+            /** Context */
+            ctx?: {
+                [key: string]: unknown;
+            };
             /** Location */
             loc: (string | number)[];
             /** Message */

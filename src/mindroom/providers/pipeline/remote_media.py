@@ -1,10 +1,10 @@
 """Download the media URLs a route does not send, in one pipeline stage inside the media fallback.
 
 Tools such as image generators return media as URLs. A route sends the URLs of the kinds in ``Capabilities.url_media``
-for the provider to fetch; this stage downloads every other URL, up to one size cap, and sends its bytes instead. A URL
-that cannot be downloaded raises ``InvalidRequest`` naming its media item, and a provider that cannot fetch a URL
-rejects the request, so the media fallback replaces that media with its note instead of the model answering about media
-it never saw.
+for the provider to fetch. This stage downloads the rest via ``fetch_public_url_with_tls_context``, not the pooled
+model client, and sends its bytes instead, subject to a per-download size cap. A URL that cannot be downloaded raises
+``InvalidRequest`` naming its media item, and a provider that cannot fetch a URL rejects the request, so the media
+fallback replaces that media with its note instead of the model answering about media it never saw.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import httpx2
 from mindroom.llm.errors import InvalidRequest
 from mindroom.llm.media import Audio, File, Image, Video, canonical_mime_type, named_by_resource, url_file_name
 from mindroom.logging_config import get_logger
-from mindroom.public_fetch import PublicFetchError, fetch_public_url_with_tls_context
+from mindroom.outbound_http.public_fetch import PublicFetchError, fetch_public_url_with_tls_context
 from mindroom.redaction import redact_url_credentials
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -42,6 +42,10 @@ async def remote_media_stream(inner: ModelProvider, request: ModelRequest) -> As
     Messages without such a URL pass as they are; the others are copies, so the caller's messages never change.
     """
     url_media = inner.capabilities.url_media
+    if inner.capabilities.native_client_video:
+        # The adapter can offer only local sources; never turn an external URL into a client-readable source.
+        video: frozenset[MediaKind] = frozenset({"video"})
+        url_media |= video
     provider = inner.identity.provider
     messages = [await _with_downloads(message, url_media, provider) for message in request.messages]
     events = inner.stream(replace(request, messages=messages))

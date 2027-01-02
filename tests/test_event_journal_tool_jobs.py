@@ -10,28 +10,28 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
-from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
-from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.schema import TOOL_JOB_HOT, TOOL_JOB_METADATA_COLUMNS
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
 from mindroom.event_journal.write_queue import CLOSED_MESSAGE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
+from tests.support.postgres import postgres_schema_target
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.event_journal.backend import Transaction
-    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio
@@ -336,6 +336,51 @@ def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tool_jobs_upgrade_preserves_fallback_schema_indexes(postgres_journal_url: str) -> None:
+    """An upgrade must not drop another journal's indexes via the PostgreSQL search path."""
+    from psycopg import connect, sql  # noqa: PLC0415 - optional postgres extra
+    from psycopg.conninfo import make_conninfo  # noqa: PLC0415 - optional postgres extra
+
+    primary = postgres_schema_target(postgres_journal_url, prefix="journal_primary")
+    fallback = postgres_schema_target(postgres_journal_url, prefix="journal_fallback")
+    obsolete = (
+        "tool_jobs_list",
+        "tool_jobs_startup",
+        "tool_jobs_ended_rooms",
+        "tool_jobs_expiry",
+        "tool_jobs_prefix",
+    )
+    with connect(postgres_journal_url) as db:
+        for target in (primary, fallback):
+            db.execute(
+                sql.SQL(
+                    "CREATE TABLE {} (job_id TEXT PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
+                ).format(sql.Identifier(target.schema, "tool_jobs")),
+            )
+        for name in obsolete:
+            db.execute(
+                sql.SQL("CREATE INDEX {} ON {} (job_id)").format(
+                    sql.Identifier(name),
+                    sql.Identifier(fallback.schema, "tool_jobs"),
+                ),
+            )
+
+    dsn = make_conninfo(postgres_journal_url, options=f"-csearch_path={primary.schema},{fallback.schema}")
+    upgraded = EventJournalStore.open_postgres(dsn)
+    try:
+        assert await upgraded.tool_jobs("reader").load_startup() == ()
+        indexes = await upgraded.backend.read(
+            lambda tx: tx.fetchset(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = ? AND tablename = 'tool_jobs'",
+                (fallback.schema,),
+            ),
+        )
+        assert indexes == {(name,) for name in (*obsolete, "tool_jobs_pkey")}
+    finally:
+        await upgraded.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("has_metadata", [False, True], ids=["legacy", "metadata"])
 async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
     has_metadata: bool,
@@ -348,7 +393,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
     old_ended = (now - timedelta(days=31)).isoformat()
     recent = (now - timedelta(hours=1)).isoformat()
     team_owner = {"agent_name": "member", "transport_agent_name": "team", "room_id": "!team:test", "session_id": "team"}
-    wf_owner = {"agent_name": "code", "room_id": "!wf:test"}
+    wf_owner = {"channel": "matrix", "agent_name": "code", "room_id": "!wf:test"}
     rows_to_seed = (
         _legacy_row("00000001active", status="running", consumed=False, updated_at=recent),
         _legacy_row("00000002unconsumed", consumed=False, updated_at=recent),
@@ -371,6 +416,8 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
         _legacy_row(
             "wf000002node",
             kind="delegation",
+            tool_name="worker",
+            depth=0,
             updated_at=recent,
             adapter={"child": {"delegation_id": "deleg-wf-1", "workflow_run_id": "run-1"}},
             owner=wf_owner,
@@ -400,7 +447,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
         _create_legacy_tool_jobs_table(tx)
         if has_metadata:
             for name, ddl in TOOL_JOB_METADATA_COLUMNS:
-                if name != "session_id":
+                if name not in {"session_id", "cold_node"}:
                     tx.execute(f"ALTER TABLE tool_jobs ADD COLUMN {name} {ddl}")
             tx.execute(
                 "CREATE INDEX tool_jobs_list ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) "
@@ -423,14 +470,14 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             "00000001active",
             "00000002unconsumed",
             "wf000001main",
-            "wf000002node",
             "zzzzcorrupt",
             "zzzzliststatus",
             "zzzzmissingowner",
             "zzzznul",
             "zzzzsurrogate",
         ]
-        assert await jobs.load_ended_rooms() == frozenset({("code", "!inline:test"), ("team", "!team:test")})
+        rooms = {("code", "!inline:test"), ("code", "!wf:test"), ("team", "!team:test")}
+        assert await jobs.load_ended_rooms() == frozenset(rooms)
         assert [row.job_id for row in await jobs.load_by_prefix("abcdef01")] == [
             "abcdef01coldfuture",
             "abcdef01coldlist",
@@ -473,9 +520,9 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
         '{"job_id": "x", "status": "completed", "consumed": true, "kind": "delegation", '
         '"adapter": {"child": {"delegation_id": "\\ud800"}}, "owner": {"agent_name": "a"}}'
     )
-    assert event_journal_tool_jobs._extract_metadata(bad_recipient)[:4] == (False, False, 0, None)
-    assert event_journal_tool_jobs._extract_metadata(bad_deleg)[0] is False
-    assert event_journal_tool_jobs._extract_metadata(bad_deleg)[5] is None
+    assert event_journal_tool_jobs._extract_metadata("x", bad_recipient)[:4] == (False, False, 0, None)
+    assert event_journal_tool_jobs._extract_metadata("x", bad_deleg)[0] is False
+    assert event_journal_tool_jobs._extract_metadata("x", bad_deleg)[5] is None
 
 
 @pytest.mark.asyncio
@@ -505,6 +552,82 @@ async def test_tool_jobs_reupgrade_backfills_rows_written_after_rollback(
     assert [row.job_id for row in rows] == [job_id]
     # The old name is free on both backends after re-upgrade.
     await reupgraded.backend.write(lambda tx: tx.execute("CREATE INDEX tool_jobs_list ON tool_jobs (job_id)"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback", [False, True], ids=["upgrade", "rollback"])
+async def test_tool_jobs_upgrades_session_indexed_hot_nodes_once(
+    rollback: bool,
+    journal_database: Callable[[], EventJournalStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old session-indexed writer keeps nodes hot; upgrade reads only those hot rows, once per upgrade."""
+    initial = journal_database()
+    job_id = "a" * 64
+    _, snapshot = _legacy_row(
+        job_id,
+        kind="delegation",
+        depth=0,
+        tool_name="worker",
+        owner={"channel": "matrix", "agent_name": "code", "room_id": "!node:test", "session_id": "session"},
+        adapter={"child": {"delegation_id": "delegation", "workflow_run_id": "run"}},
+    )
+
+    def old_write(tx: Transaction) -> None:
+        if not rollback:
+            _create_legacy_tool_jobs_table(tx)
+            for name, ddl in TOOL_JOB_METADATA_COLUMNS:
+                if name != "cold_node":
+                    tx.execute(f"ALTER TABLE tool_jobs ADD COLUMN {name} {ddl}")
+        tx.execute("CREATE INDEX tool_jobs_startup ON tool_jobs (job_id/*bytes*/) WHERE NOT cold")
+        tx.execute(
+            "INSERT INTO tool_jobs (job_id, job_json, session_id, cold) VALUES (?, ?, ?, TRUE)",
+            (*_legacy_row("unrelated-cold"), "session"),
+        )
+        tx.execute(
+            "INSERT INTO tool_jobs (job_id, job_json, result_payload_json, recipient, room_id, session_id, delegation_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job_id, snapshot, '"answer"', "code", "!node:test", "session", "delegation"),
+        )
+
+    await initial.backend.write(old_write)
+    await initial.close()
+
+    extract = Mock(wraps=event_journal_tool_jobs._extract_metadata)
+    monkeypatch.setattr(event_journal_tool_jobs, "_extract_metadata", extract)
+    for _ in range(2):
+        upgraded = journal_database()
+        reader = upgraded.tool_jobs("reader")
+        try:
+            assert await reader.load_startup() == ()
+            (saved,) = await reader.load_by_prefix(job_id[:8])
+            assert (saved.job_id, saved.job_json) == (job_id, snapshot)
+            assert await reader.load_by_id(job_id, cold_only=True) == saved
+            assert await reader.load_payload(job_id) == '"answer"'
+            assert await reader.load_cold_ids(length=64) == {job_id}
+            assert ("code", "!node:test") in await reader.load_ended_rooms()
+            assert await reader.load_listable(recipient="code", room_id="!node:test", session_id="session") == ()
+        finally:
+            await upgraded.close()
+        extract.assert_called_once_with(job_id, snapshot)
+
+
+@pytest.mark.asyncio
+async def test_corrupt_consumed_node_stays_hot(journal_store: EventJournalStore) -> None:
+    """Moving a snapshot out of startup recovery must not bypass its validation."""
+    jobs = journal_store.tool_jobs("writer")
+    await jobs.take_ownership()
+    node = _legacy_row(
+        "broken-node",
+        kind="delegation",
+        depth=0,
+        tool_name="worker",
+        owner={"channel": "matrix", "agent_name": "code", "session_id": "session"},
+        adapter={"child": {"workflow_run_id": "run"}, "source_turn": {}},
+    )
+    await jobs.accept(*node)
+    assert [saved.job_id for saved in await jobs.load_startup()] == [node[0]]
+    assert await jobs.load_by_id(node[0], cold_only=True) is None
 
 
 @pytest.mark.asyncio
@@ -576,10 +699,12 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
     ej = event_journal_tool_jobs
     now = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
     pk_idx = "sqlite_autoindex_tool_jobs_1"
+    legacy_page = ej._BACKFILL_NEXT_PAGE_SQL.format(predicate="session_id IS NULL", key="job_id")
+    hot_page = ej._BACKFILL_NEXT_PAGE_SQL.format(predicate=TOOL_JOB_HOT, key="job_id/*bytes*/")
     cases: tuple[tuple[str, Callable[[Transaction], object], str, int], ...] = (
-        ("load_startup", ej.load_startup, "tool_jobs_startup", 1),
-        ("load_cold_ids", partial(ej.load_cold_ids, length=64), "tool_jobs_expiry", 1),
-        ("load_ended_rooms", ej.load_ended_rooms, "tool_jobs_ended_rooms", 1),
+        ("load_startup", ej.load_startup, "tool_jobs_hot", 1),
+        ("load_cold_ids", partial(ej.load_cold_ids, length=64), "tool_jobs_lazy_expiry", 1),
+        ("load_ended_rooms", ej.load_ended_rooms, "tool_jobs_lazy_ended_rooms", 1),
         (
             "list_room",
             lambda tx: ej.load_listable(tx, recipient="agent", room_id="!r:test", session_id="session", limit=20),
@@ -607,14 +732,15 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
                 inline_before=now - timedelta(days=1),
                 ended_before=now - timedelta(days=30),
             ),
-            "tool_jobs_expiry",
+            "tool_jobs_lazy_expiry",
             2,
         ),
         ("deleg", lambda tx: ej.load_by_delegation_ids(tx, ("d-5", "d-10")), "tool_jobs_delegation", 1),
-        ("prefix", lambda tx: ej.load_by_prefix(tx, "abcdef01"), "tool_jobs_prefix", 1),
+        ("prefix", lambda tx: ej.load_by_prefix(tx, "abcdef01"), "tool_jobs_lazy_prefix", 1),
         ("by_id", lambda tx: ej.load_by_id(tx, "abcdef010001"), pk_idx, 1),
         ("by_id_cold", lambda tx: ej.load_by_id(tx, "abcdef010001", cold_only=True), pk_idx, 1),
-        ("backfill", lambda tx: tx.fetchall(ej._BACKFILL_NEXT_PAGE_SQL, ("abcdef010001", 10)), pk_idx, 1),
+        ("legacy_session_backfill", lambda tx: tx.fetchall(legacy_page, ("abcdef010001", 10)), pk_idx, 1),
+        ("hot_node_backfill", lambda tx: tx.fetchall(hot_page, ("abcdef010001", 10)), "tool_jobs_hot", 1),
     )
 
     with sqlite_plan_database(tmp_path / "tool-jobs-plan.db") as database:

@@ -179,9 +179,23 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 
 ### API without Matrix
 
-Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](configuration/index.md#dashboard-and-api) without pairing, bot accounts, or rooms.
-Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`, or omit `uvx` if `mindroom` is already on your PATH.
+Use a fresh `~/.mindroom-api/` directory so the API-only setup does not share config or storage with MindRoom Chat.
+Let MindRoom create `.env` on first run so it can generate the storage encryption key.
+On Unix, run `umask 077` in that terminal before launching to keep the new directory owner-only.
+If `MINDROOM_STORAGE_PATH` is exported, unset it before launch or pass `--storage-path` with a separate directory, since the export overrides the default storage path.
+For interactive setup, run the command in a terminal and choose a model provider.
+
+```bash
+uvx mindroom run --no-matrix --api-host 127.0.0.1 --config ~/.mindroom-api/config.yaml
+```
+
+Its default storage is `mindroom_data/` beside `config.yaml` and the private `.env` in `~/.mindroom-api/`.
+After the first interactive startup, stop MindRoom with Ctrl+C, [configure API authentication](openai-api.md#1-choose-authentication) in the generated `.env`, then run the same command again.
+For unattended runs, keep the options above, pass [`--provider`](getting-started.md#set-up-from-a-script-or-service), and supply `OPENAI_COMPAT_API_KEYS` and any required provider variables in the process environment on every launch without editing `.env`.
 This mode requires the API and cannot be installed with `--service`.
+See [Verify the API](openai-api.md#3-verify) to send a request.
+To switch to MindRoom Chat, stop the API, unset `MINDROOM_CONFIG_PATH` and `MINDROOM_STORAGE_PATH`, then follow the [MindRoom Chat setup](getting-started.md#recommended-your-computer-mindroom-chat) from a directory outside `~/.mindroom-api/` that has no `config.yaml`.
 
 ### Debug logging
 
@@ -261,7 +275,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
-| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
+| `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (keeps its credential encryption key but replaces API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |
 
 Generated configs include commented model alternatives for providers with common variants, such as other OpenAI model tiers.
 

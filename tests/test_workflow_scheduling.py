@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from pydantic import ValidationError
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -19,6 +20,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.message_target import MessageTarget
+from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import execute_scheduled_workflow, send_scheduled_failure_notice
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
 from mindroom.scheduling.tasks import (
@@ -82,6 +84,12 @@ def _conversation_reader(*, latest_thread_event_id: str | None = None) -> AsyncM
     reader = AsyncMock()
     reader.latest_thread_event_id = AsyncMock(return_value=latest_thread_event_id)
     return reader
+
+
+def test_saved_last_weekday_schedule_keeps_its_next_run() -> None:
+    """Keep the next run for existing schedules that combine a calendar range and a last weekday."""
+    next_run = next_cron_run_utc("0 0 25-27 * L5", datetime(2026, 1, 1, tzinfo=UTC), "UTC")
+    assert next_run == datetime(2026, 1, 30, tzinfo=UTC)
 
 
 def test_naive_execute_at_is_treated_as_utc() -> None:
@@ -602,15 +610,47 @@ class TestWorkflowSerialization:
         """Persisted legacy workflows without cron_timezone re-serialize to identical JSON bytes."""
         workflow = ScheduledWorkflow.model_validate_json(legacy_payload)
         assert workflow.cron_timezone is None
+        assert workflow.skip_if_running is False
         assert workflow.model_dump_json() == legacy_payload
+        explicit_default = ScheduledWorkflow.model_validate(json.loads(legacy_payload) | {"skip_if_running": False})
+        assert explicit_default.model_dump_json() == legacy_payload  # Both runner digest inputs are unchanged.
+        assert "skip_if_running" not in ScheduledWorkflow.model_json_schema()["properties"]
+
+    def test_skip_if_running_rejects_one_time_workflows_and_edits(self) -> None:
+        """Only recurring workflows can opt in, including when a caller patches the workflow."""
+        once = ScheduledWorkflow(
+            schedule_type="once",
+            execute_at=datetime(2026, 1, 1, tzinfo=UTC),
+            message="Check",
+            description="Check",
+        )
+        with pytest.raises(ValidationError, match="skip_if_running is only valid for recurring schedules"):
+            ScheduledWorkflow.model_validate(once.model_dump() | {"skip_if_running": True})
+        with pytest.raises(SchedulingError, match="skip_if_running is only valid for recurring schedules"):
+            build_edited_scheduled_workflow(once, "!room:test", skip_if_running=True)
 
 
 @pytest.mark.asyncio
 class TestIntegrationWithScheduling:
     """Test integration with the main scheduling module."""
 
-    async def test_schedule_task_workflow_path(self) -> None:
-        """Test that schedule_task persists a local-time recurring cron workflow."""
+    @pytest.mark.parametrize(
+        ("cron", "delay_seconds", "overlap_option", "skip_overlaps"),
+        [
+            pytest.param("0 9 * * *", None, {}, True, id="recurring-default"),
+            pytest.param("0 9 * * *", None, {"skip_if_running": False}, False, id="recurring-opt-out"),
+            pytest.param("0 9 * * *", None, {"skip_if_running": True}, True, id="recurring-opt-in"),
+            pytest.param(None, 900, {}, False, id="once-default"),
+        ],
+    )
+    async def test_schedule_task_workflow_path(
+        self,
+        cron: str | None,
+        delay_seconds: int | None,
+        overlap_option: dict[str, bool],
+        skip_overlaps: bool,
+    ) -> None:
+        """Structured creation stores the requested overlap policy or the schedule-type default."""
         client = AsyncMock()
         client.user_id = "@bot:server"
         serve_full_room_state(client, "!room:server")
@@ -632,15 +672,21 @@ class TestIntegrationWithScheduling:
             ),
             message="@research Daily AI news",
             description="Daily AI research",
-            cron="0 9 * * *",
+            cron=cron,
+            delay_seconds=delay_seconds,
             timezone="America/Los_Angeles",
             new_thread=False,
+            **overlap_option,
         )
 
         assert "\n**Task ID:** `" in message
-        assert "recurring task" in message
-        assert "0 9 * * *" in message
-        assert "America/Los_Angeles" in message
+        assert ("Skip overlaps" in message) is skip_overlaps
+        workflow = ScheduledWorkflow.model_validate_json(client.room_put_state.await_args.kwargs["content"]["workflow"])
+        assert workflow.skip_if_running is skip_overlaps
+        if cron is not None:
+            assert "recurring task" in message
+            assert cron in message
+            assert "America/Los_Angeles" in message
 
     @pytest.mark.parametrize(
         ("original_message", "clear_history_limit", "stored_history_limit"),

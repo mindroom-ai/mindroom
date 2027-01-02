@@ -20,7 +20,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
@@ -49,6 +48,7 @@ from backend.tasks.cleanup import run_cleanup_job
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from typing import Any
 
     from starlette.responses import Response as StarletteResponse
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -130,9 +130,20 @@ class RequestSizeLimitMiddleware:
         await self.app(scope, bounded_receive, send)
 
 
-# FastAPI app
+class _PlatformAPI(FastAPI):
+    def openapi(self) -> dict[str, Any]:
+        """Describe the sanitized 422 body returned by `_validation_error_response`."""
+        schema = super().openapi()
+        validation_error = schema.get("components", {}).get("schemas", {}).get("ValidationError")
+        if validation_error is not None:
+            properties = validation_error["properties"]
+            properties.pop("input", None)
+            properties["ctx"] = {"title": "Context", "type": "object", "additionalProperties": True}
+        return schema
+
+
 production_docs_disabled = ENVIRONMENT == "production"
-app = FastAPI(
+app = _PlatformAPI(
     title="MindRoom Backend",
     lifespan=lifespan,
     docs_url=None if production_docs_disabled else "/docs",
@@ -145,7 +156,7 @@ instrument_app(app)
 # IMPORTANT: Middleware order is reversed in FastAPI!
 # The last middleware added runs first.
 # We want the execution order to be:
-# Request -> CORS -> TrustedHost -> SlowAPI -> Security -> AuditLogging -> RequestSize -> Routes
+# Request -> CORS -> TrustedHost -> Security -> AuditLogging -> RequestSize -> Routes
 # So we add them in reverse order:
 
 # 1. Request size limit, with no BaseHTTPMiddleware below it, so an overflow raised from a body read answers 413
@@ -156,9 +167,8 @@ app.add_middleware(AuditLoggingMiddleware)
 
 # NOTE: The following middleware will be added later:
 # 3. Custom @app.middleware("http") decorator for security headers
-# 4. SlowAPIMiddleware for rate limiting
-# 5. TrustedHostMiddleware for host validation
-# 6. CORSMiddleware (must be last to run first)
+# 4. TrustedHostMiddleware for host validation
+# 5. CORSMiddleware (must be last to run first)
 
 
 # Basic security headers
@@ -248,10 +258,8 @@ def _host_name_from_header(host_header: str) -> str:
 # Add remaining middleware BEFORE routers (but after custom middleware functions)
 # Remember: Last added = First to run
 
-# 3. SlowAPI rate limiting middleware
-app.add_middleware(SlowAPIMiddleware)
-
-# 4. Trusted host middleware - restrict allowed hosts.
+# Rate limits are enforced by the route decorators, which also work for included routers.
+# Trusted host middleware - restrict allowed hosts.
 # Always allow loopback hosts so direct container health probes work in every environment.
 allowed_hosts = [f"*.{PLATFORM_DOMAIN}", PLATFORM_DOMAIN, "testserver", "localhost", "127.0.0.1"]
 

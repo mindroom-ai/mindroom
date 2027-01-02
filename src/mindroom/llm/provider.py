@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
+    from mindroom.llm.request_identity import RequestDigestMemo
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
@@ -80,6 +81,8 @@ class Capabilities:
     media_learning: bool = True
     live_screen: bool = False
     native_tool_search: bool = False
+    # A local source only, and only an exact wire rejection can teach a route-wide limit.
+    native_client_video: bool = False
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
@@ -224,6 +227,14 @@ async def _unobserved(body: Mapping[str, Any]) -> None:
     del body
 
 
+@dataclass(slots=True)
+class VideoReadBudget:
+    """Local video work shared by requests in one live run, never written to history."""
+
+    calls: int = 0
+    exhausted: bool = False
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderCallSink:
     """Record a finished provider attempt and attribute it to the run that sent it, if any."""
@@ -282,19 +293,26 @@ class ModelRequest:
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
     live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
+    # Recheck live dispatch admission without recording a new logical send.
     check_dispatch: Callable[[], None] | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
     force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Sizing and answering share message digest pieces only while one model loop owns the request.
+    _request_digest_memo: RequestDigestMemo | None = field(default=None, compare=False, repr=False)
     # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
     rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
         default=None,
         compare=False,
         repr=False,
     )
-    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
+    # Non-wire handle shared by this run's requests, not derived from the messages sent.
+    _video_budget: VideoReadBudget | None = field(default=None, compare=False, repr=False)
+    # Summary forks keep the tool declarations for cache reuse but cannot run the returned client video calls.
+    _reject_client_video_calls: bool = field(default=False, compare=False, repr=False)
+    # A targeted media retry needs its unchanged dispatch route stamped on success.
     stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
     cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
@@ -394,9 +412,8 @@ class StreamProgress:
     """Provider stream data that carried no other event, such as tool-call arguments or hosted-tool progress.
 
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
-    ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
-    once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
-    ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
+    ``commits`` marks local or hosted work whose rerun would repeat work or cost, so a later failure is final.
+    ``produced_work`` marks buffered model output that can incur spend but does not itself block retries.
     ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
     ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
     """
@@ -406,6 +423,18 @@ class StreamProgress:
     hosted_tool: bool = False
     tool_args: str = ""
     tool_call_key: int | str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MissingRequestUsage(StreamProgress):
+    """Internal marker for a finished upstream request that supplied no usage report."""
+
+
+@dataclass(frozen=True, slots=True)
+class SteerableCommit(StreamProgress):
+    """Internal progress for local work that cannot be replayed but can still be interrupted by Steer."""
+
+    commits: bool = True
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction
@@ -717,6 +746,7 @@ __all__ = [
     "Capabilities",
     "DeferredTools",
     "MediaKind",
+    "MissingRequestUsage",
     "ModelIdentity",
     "ModelProvider",
     "ModelRequest",
@@ -730,6 +760,7 @@ __all__ = [
     "ReasoningReset",
     "ReportedUsage",
     "RequestOverrides",
+    "SteerableCommit",
     "StopReason",
     "StreamEvent",
     "StreamProgress",
@@ -743,6 +774,7 @@ __all__ = [
     "TransientRetries",
     "TurnCompleted",
     "UsageReported",
+    "VideoReadBudget",
     "answering_identity",
     "commits_attempt",
     "complete",

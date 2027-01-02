@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import pytest
 from claude_agent_sdk import AssistantMessage, ClaudeSDKError, ResultMessage, TextBlock
 
-from mindroom import claude_sdk_process as process_module
 from mindroom.custom_tools import claude_agent as claude_agent_module
+from mindroom.providers import claude_sdk_process as process_module
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import ToolFunction
 

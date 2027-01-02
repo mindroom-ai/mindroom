@@ -228,7 +228,6 @@ A message addressing only other joined agents or people neither sends a wrap-up 
 Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A transcribed voice message for someone else sends no notice and gets no ⏳.
-A voice message without a transcript cannot directly Steer a reply.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -298,8 +297,10 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
+An explicit mode applies to attachments and voice messages too, even without a caption or transcript.
 If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
 Messages in contact rooms and messages from agents or automations default to Auto.
+An upload with neither a caption nor a mention, or a voice message without a transcript, also defaults to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
@@ -311,8 +312,10 @@ There is no config setting for this; the mode travels on each message.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
 The current human requester of a scheduled task can steer its visible or silent run by sending a Steer message in the same conversation.
 A substantive edit through the `scheduler` tool can transfer steering to the human who requested the edit.
-In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled run in its own thread.
-Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
+Outside contact rooms, the verified human owner of a [reactive watch](https://docs.mindroom.chat/external-triggers/#reactive-triggers) can steer its visible or silent run in the same conversation, but this does not apply to standalone signed webhook runs.
+In room mode, even a human reply sent in a thread joins the room conversation and cannot steer a scheduled task or reactive watch running in its own thread.
+Other Steer messages are handled as Auto.
+Each part before the last in a multi-part send uses Auto instead of Steer, because a later caption may name the recipient.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
 If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.

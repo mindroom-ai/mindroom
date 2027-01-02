@@ -18,9 +18,8 @@ from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import agent_build_can_overlap_file_memory, create_agent
-from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope, payload_logging_opted_out
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
@@ -69,6 +68,7 @@ from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
@@ -162,7 +162,12 @@ from mindroom.tool_system.events import (
     strip_matching_visible_tool_markers,
     with_stored_calls,
 )
-from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_plugins,
+    detached_tool_scope,
+    logging_runtime_config,
+    tool_runtime_context,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
@@ -496,7 +501,7 @@ def _before_persist_attempt(
         run_context.turn,
         run,
         is_empty=is_empty,
-        tool_executions=record.tools or (),
+        tool_executions=record.editable_tools(),
         control_calls=controls,
         goal_started=_approved_goal_started(run_context, record),
     )
@@ -1227,11 +1232,8 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - timing marks border the 
         history_message_count=len(execution.history),
         unseen_event_count=len(execution.unseen_event_ids),
     )
-    logger.debug(
-        "Prepared agent full prompt",
-        agent=agent_name,
-        full_prompt=execution.prompt_text,
-    )
+    if not payload_logging_opted_out(config, logging_runtime_config() or config, agent_name):
+        logger.debug("Prepared agent full prompt", agent=agent_name, full_prompt=execution.prompt_text)
     return _PreparedAgentPrompt(
         build=build,
         spec=replace(build.spec, system_messages=system_messages),
@@ -1508,7 +1510,7 @@ def _restore_paused_agent_output(state: _StreamingAttemptState, paused: PausedRu
         else paused.answer.text
     )
     state.separate_next_text = bool(state.assistant_text)
-    tools = paused.record.tools or ()
+    tools = paused.record.editable_tools()
     trace = with_stored_calls(paused.answer.tool_trace, tools)
     state.tool_tracker.restore_pending(trace)
     state.observed_tool_calls = len(trace)
@@ -2164,7 +2166,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 record=record,
-                tool_executions=tuple(record.tools or ()),
+                tool_executions=tuple(record.editable_tools()),
                 owner_run=restore_owner_run(record),
                 goal_started=goal_started,
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.

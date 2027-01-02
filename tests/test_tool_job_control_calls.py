@@ -22,6 +22,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_continuation import continuation_decision_from_tools
+from tests.bot_helpers import with_joined_tool_room
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
@@ -48,7 +49,7 @@ async def test_model_control_preserves_timing_across_human_followup(  # noqa: PL
     )
     config.models["alternate"] = config.models["default"].model_copy()
     paths = _runtime_paths(tmp_path)
-    context = _delegate_runtime_context(config, paths)
+    context = with_joined_tool_room(_delegate_runtime_context(config, paths))
     context = replace(
         context,
         target=replace(context.target, source_thread_id="$thread", resolved_thread_id="$thread", session_id="session"),

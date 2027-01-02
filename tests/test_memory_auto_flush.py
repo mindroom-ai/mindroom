@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -19,6 +19,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -36,6 +37,7 @@ from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushW
 from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory, list_all_agent_memories
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -55,6 +57,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.history_helpers import unreadable_conversations
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import gemini_sse
+from tests.providers.golden_support import FIXTURE_ROOT, Wire, encoded_response, load_golden
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.postgres import postgres_schema_target
 from tests.support.sessions import seed_session
@@ -66,6 +69,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import httpx
+    import httpx2
 
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
@@ -2149,6 +2153,63 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     assert not worker._pending  # The stopped service unsubscribed while the test still owns the worker.
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
+
+
+@pytest.mark.asyncio
+async def test_service_rechecks_logging_after_a_held_model_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published opt-out suppresses a pending response record without interrupting extraction."""
+    config, clock = _config(tmp_path), _Clock()
+    config.debug.log_llm_requests = True
+    config.models["default"] = ModelConfig(
+        provider="openai",
+        api="chat_completions",
+        id="test-model",
+        api_key="sk-test",
+    )
+    live = config
+    paths = runtime_paths_for(config)
+    service = MemoryAutoFlushService(paths, lambda: live, _no_redactions)
+    session = _thread("held")
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    response = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")["response_raw"]
+    wire = Wire(lambda _: encoded_response(response))
+
+    async def send(request: httpx2.Request, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - HTTPX send options
+        entered.set()
+        await release.wait()
+        return await wire.client.send(request, **kwargs)
+
+    async def run_passes(worker: _MemoryAutoFlushWorker) -> None:
+        worker.clock = clock
+        await worker._run_cycle()
+        _seed(config, session, [_run("r1", session, T0 + 10)])
+        clock.now = T0 + 1000
+        await worker._run_cycle()
+        finished.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", send)
+    monkeypatch.setattr(_MemoryAutoFlushWorker, "run", run_passes)
+    with capture_logs() as logs:
+        await service.sync(config)
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                live = config.model_copy(deep=True)
+                live.agents["general"].log_llm_requests = False
+                release.set()
+                await finished.wait()
+        finally:
+            await service.stop()
+
+    assert "question r1" in json.dumps(wire.body())
+    assert any(entry["event"] == "LLM usage" and entry.get("input_tokens", 0) > 0 for entry in logs)
+    [log_path] = (paths.storage_root / "logs" / "llm_requests").glob("*.jsonl")
+    [request] = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert "body" in request
 
 
 @pytest.mark.asyncio

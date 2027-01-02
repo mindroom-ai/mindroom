@@ -62,6 +62,7 @@ _.edge_fulltext_search  # Fact search dispatched by Graphiti (src/mindroom/knowl
 _.node_fulltext_search  # Entity search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
+can_edit  # Serialized skill response field (src/mindroom/api/skills.py).
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
 _.verification_url  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
 host_fallback_connected  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)
@@ -91,6 +92,8 @@ max_rules_per_service  # JSON response field consumed by the egress service edit
 max_service_bytes  # JSON response field consumed by the egress service editor (src/mindroom/api/egress_status.py)
 executing_agent  # JSON response field on ScriptCheckSummary consumed by room triggers API clients (src/mindroom/api/room_triggers.py)
 mcp_server  # JSON response field consumed by MindRoom Chat's agent card (src/mindroom/api/agent_profiles.py)
+source_fps  # Client video metadata returned on the Responses wire (src/mindroom/attachments/video.py)
+audio_url  # Client video audio returned on the Responses wire (src/mindroom/attachments/video.py)
 localhostProfile  # Kubernetes wire TypedDict key (src/mindroom/workers/backends/kubernetes_config.py)
 connection_url  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
 inputSchema  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
@@ -191,7 +194,7 @@ _.postgres_sessions  # TypedDict key accessed by setdefault (src/mindroom/knowle
 _.handle_endtag  # unused method (src/mindroom/matrix/message_builder.py)
 _._normalize_set_at  # unused method (src/mindroom/thread_tags.py)
 _._normalize_data  # unused method (src/mindroom/thread_tags.py)
-installed_at  # serialized lock provenance field (src/mindroom/plugin_install.py)
+installed_at  # serialized lock provenance field (src/mindroom/cli/plugin_install.py)
 _.validate_chunking  # unused method (src/mindroom/config/agent.py, src/mindroom/config/knowledge.py)
 _.validate_poll_interval_is_local  # Pydantic model validator (src/mindroom/config/knowledge.py)
 _.validate_private_context_files  # unused method (src/mindroom/config/agent.py)
@@ -291,6 +294,7 @@ _.schedule_tool_call  # discovered by @tool (src/mindroom/custom_tools/scheduler
 _.apply_derived_defaults  # unused method (src/mindroom/custom_tools/todo.py)
 _.exactly_one_of_title_or_sub_template  # unused method (src/mindroom/custom_tools/todo.py)
 _._naive_execute_at_is_utc  # unused method (src/mindroom/scheduling/tasks.py)
+_._skip_if_running_requires_cron  # unused method (src/mindroom/scheduling/tasks.py)
 _.on_attached  # LiveKit AgentInput callback (src/mindroom/matrix_rtc/voice_agent.py)
 _.on_enter  # LiveKit Agent lifecycle callback (src/mindroom/matrix_rtc/live_voice_agent.py)
 _.on_detached  # LiveKit AgentInput callback (src/mindroom/matrix_rtc/voice_agent.py)
@@ -312,7 +316,7 @@ _.exchange_refresh_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_ga
 _.revoke_token  # MCP SDK OAuth provider callback (src/mindroom/mcp_gateway/oauth.py)
 
 
-icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/model_catalog.py)
+icon_url  # ModelCatalogEntry optional Matrix wire field, accessed through JSON dictionary keys (src/mindroom/orchestration/catalogs/models.py)
 
 _.controller_session_id  # serialized TypedDict field (src/mindroom/worker_computer/protocol.py)
 
@@ -331,6 +335,7 @@ _._validate_bounded_json  # Pydantic model validator (src/mindroom/agent_cli/pro
 
 _._execute_query  # AgentQL page query methods call this override (src/mindroom/tools/agentql.py)
 _.membership_ts  # _SharedWith dataclass equality field (src/mindroom/matrix_rtc/frame_keys.py)
+_.candidate_effective  # _EditSnapshot dataclass equality field (src/mindroom/custom_tools/egress_credentials.py)
 _.validate_type_requirements  # Pydantic model validator (src/mindroom/config/egress_broker.py)
 _.validate_path_prefix  # Pydantic field validator (src/mindroom/config/egress_broker.py)
 _.validate_placeholder_env  # Pydantic field validator (src/mindroom/config/egress_broker.py)
@@ -385,8 +390,8 @@ _.workflow_node_name  # Public HeadlessRun lineage field (src/mindroom/headless.
 _.get_versioned  # Public workflow SDK state method called by workflow scripts (src/mindroom/workflow.py)
 _._validate_levels  # Pydantic model validator (src/mindroom/config/models.py)
 _._reject_bare_yaml_off  # Pydantic field validator (src/mindroom/config/models.py)
-_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
-_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
+_.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
+_.reasoning_default  # ModelCatalogEntry key the model picker reads (src/mindroom/orchestration/catalogs/models.py)
 _._validate_logins  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _._validate_authorized_keys  # Pydantic field validator (src/mindroom/config/tailnet_ssh.py)
 _.cancel_outcome  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)
@@ -423,9 +428,9 @@ _.rest_client  # Daytona ApiClient REST pool rebuilt for per-instance verify_ssl
 _._toolbox_api_client  # Daytona SDK toolbox client rebuilt for per-instance verify_ssl=False (src/mindroom/tools/daytona.py)
 _._cast_to  # OpenAI SDK reads this on stream iteration (src/mindroom/providers/openai/adapter_common.py)
 _.register_event_source  # PluginLifecycle method called by plugins (src/mindroom/plugin_lifecycle.py)
-_.deliver_notice  # EventSourceEmitter method called by plugins (src/mindroom/event_sources.py)
-_.notice_receipt  # EventSourceEmitter method called by plugins (src/mindroom/event_sources.py)
-_.firing_status  # Delivery receipt field read by EventSource plugins (src/mindroom/event_sources.py)
+_.deliver_notice  # EventSourceEmitter method called by plugins (src/mindroom/reactive_triggers/event_sources.py)
+_.notice_receipt  # EventSourceEmitter method called by plugins (src/mindroom/reactive_triggers/event_sources.py)
+_.firing_status  # Delivery receipt field read by EventSource plugins (src/mindroom/reactive_triggers/event_sources.py)
 _.revised_prompt  # Media dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _.alt_text  # Image dataclass field serialized via fields(self) (src/mindroom/llm/media.py)
 _._poll_script_checks_once  # Single-batch poll method exercised by tests (src/mindroom/reactive_triggers/service.py)
@@ -487,7 +492,5 @@ _._generate_reply
 _._update_instructions
 _._update_options
 _._update_tools
-_.pts  # aiortc's encoder reads the PyAV media clock.
-_.time_base  # aiortc's encoder reads the PyAV media clock.
 _.is_context  # Public RequestMessage field (src/mindroom/hooks/context.py)
 _.continue_with  # Public AfterAnswerContext method (src/mindroom/hooks/context.py)

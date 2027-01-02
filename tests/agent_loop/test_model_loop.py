@@ -37,9 +37,11 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.compaction_status import settle_compaction_at_loop_end
+from mindroom.history.compaction_status import report_compaction_status, settle_compaction_at_loop_end
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest
+from mindroom.llm import request_identity
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -51,12 +53,19 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, included_in_summary_input, is_compaction_status_message
+from mindroom.llm.messages import (
+    MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    included_in_summary_input,
+    is_compaction_status_message,
+    stable_serialize,
+)
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     ReasoningDelta,
     ReasoningReset,
+    SteerableCommit,
     StreamProgress,
     TextDelta,
     ToolCallReady,
@@ -264,9 +273,9 @@ async def test_provider_stream_is_pulled_and_closed_on_one_task(ending: str) -> 
                         entered.set()
                         await asyncio.Future[None]()
                     if ending == "steer":
-                        # Win after a noncommitting tie, while the provider is suspended at a yield and needs aclose.
+                        # A video decode still permits Steer while the provider is suspended and needs aclose.
                         ready.set()
-                    yield StreamProgress()
+                    yield SteerableCommit() if ending == "steer" else StreamProgress()
                     pulls.append(asyncio.current_task())
                     yield TextDelta("Done.")
                     pulls.append(asyncio.current_task())
@@ -417,6 +426,61 @@ async def test_cache_route_stamping_in_model_loop() -> None:
         attempt_rewritten=True,
         model=ModelProvenance("scripted-model", "Synthetic"),
     )
+
+
+async def test_request_identity_reuses_unchanged_text_but_not_a_settled_compaction_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def compact_context() -> str:
+        """Return the optimistic result of queuing a fold."""
+        return MID_TURN_COMPACTION_QUEUED_TEXT
+
+    model = ScriptedModel([calls(tool_call("compact_context", "fold"), metrics=usage(10, 2)), answer("Done.")])
+    messages = _prompt()
+    prompt_projections = 0
+
+    def count_prompt(payload: object) -> str:
+        nonlocal prompt_projections
+        if isinstance(payload, list) and len(payload) == 2 and payload[0] == {"role": "user", "content": "hi"}:
+            prompt_projections += 1
+        return stable_serialize(payload)
+
+    async def size_then_settle(state: LoopState) -> SendRequest:
+        if state.request_index == 1:
+            request = state.request()
+            sizer = RequestSizer(model, configured_provider=None)
+            assert (sized := sizer.size_from_anchor(request)) is not None
+            assert sized.anchor_index == 2
+            result = state.messages[-1]
+            assert result.content == MID_TURN_COMPACTION_QUEUED_TEXT
+            report_compaction_status(
+                state.messages,
+                state.record,
+                ("fold",),
+                "Fold failed.",
+                strict=False,
+                is_error=True,
+            )
+            assert result is state.messages[-1]
+            assert result.content == "Fold failed."
+            assert result.tool_call_error is True
+        return SendRequest()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(request_identity, "stable_serialize", count_prompt)
+        _, record = await run_loop(
+            spec(model, toolkit(compact_context)),
+            messages,
+            hooks=LoopHooks(before_request=(size_then_settle,)),
+        )
+
+    assert record.content == "Done."
+    assert prompt_projections == 1
+    continuation = model.requests[-1]
+    assert (memo := continuation._request_digest_memo) is not None
+    assert memo._snapshot() is None
+    uncached = replace(continuation, _request_digest_memo=None)
+    assert messages[-1].meta.request_identity == request_prefixes(model, uncached)[-1]
 
 
 async def test_request_settings_come_from_the_template_and_tools_from_the_spec() -> None:

@@ -60,6 +60,7 @@ from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, with_stored_calls
+from mindroom.tool_system.media_attachments import reauthorize_resumed_videos
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -193,7 +194,7 @@ async def _stamp_goal_start(
             and tool.stop_after_call
             and tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE
             and call.binds_arguments(tool.tool_args)
-            for tool in record.tools or ()
+            for tool in record.editable_tools()
         )
     ):
         if (span := current_span()) is not None:
@@ -480,6 +481,7 @@ class AgentApprovalExecution:
                 if handler is not None:
                     tool_context = replace(tool_context, cli_approval_handler=handler)
                 with tool_runtime_context(tool_context):
+                    persisted = replace(persisted, messages=await reauthorize_resumed_videos(persisted.messages))
                     if cli_call is not None:
                         prepared = await self._prepare_cli_turn(
                             ctx,
@@ -651,7 +653,7 @@ class AgentApprovalExecution:
         presentation = CollectedStreamPresentation(
             show_tool_calls=ctx.show_tool_calls,
             response_text=paused_answer.text,
-            tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.tools or ()),
+            tool_trace=with_stored_calls(paused_answer.tool_trace, persisted.editable_tools()),
             track_hidden_tools=True,
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         )

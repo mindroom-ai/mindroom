@@ -17,6 +17,8 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 
 def _fake_macos_bin(tmp_path: Path, machine: str) -> Path:
@@ -255,7 +257,7 @@ def test_desktop_helper_bundles_playwright_and_mindroom_browser(monkeypatch: pyt
     repository = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
     desktop_helper_deps = pyproject["dependency-groups"]["desktop-helper"]
-    assert "playwright" in desktop_helper_deps
+    assert "playwright" in {canonicalize_name(Requirement(spec).name) for spec in desktop_helper_deps}
 
     collected_all: list[str] = []
     collected_submodules: list[str] = []

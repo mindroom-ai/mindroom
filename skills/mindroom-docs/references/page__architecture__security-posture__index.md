@@ -217,7 +217,17 @@ A shared Google service account (`GOOGLE_SERVICE_ACCOUNT_FILE`) is never injecte
 On the shared static runner, including the hosted `static_runner` sidecar, a scoped call's broker token, valid for the token TTL, lives in a process shared with other users' calls, consistent with the static runner not being an isolation boundary; use dedicated `user` or `user_agent` workers on `private` agents when requesters must not be able to use each other's brokered credentials (see [Shared workspaces on non-private agents](https://docs.mindroom.chat/deployment/egress-broker/#shared-workspaces-on-non-private-agents)), because a dedicated `shared` or unscoped worker also runs every requester's commands in one sandbox.
 Only administrators and an agent's credential managers can change the keys, services, account connection, and account opt-in of a shared or unscoped agent.
 Besides the Agent Keys pages, the requester can set a key through an agent's secret request card in MindRoom Chat over direct HTTPS or device-pinned inline Matrix Olm, under the same rule and only for the scope and service the card names.
-An agent can also propose changing a personal user-authored API-key service's `display_name`, `description`, or `restrict_to_rules` on an explicit-confirmation approval card, without reading or replacing its key or rules.
+A human requester who can manage a personal or named shared Agent Keys store may approve a single rule edit on a user-authored API-key service; unscoped stores are not editable in chat.
+The room can read the exact changed destinations and authentication mechanisms on the card, but not key values, basic usernames, custom templates, or unrelated rules.
+Only the requester's explicit approval counts, and the edit is refused if their authority, the service, or the key file's identity changes while they decide.
+Numbered rule discovery requires the exact named lookup grant from a managed conversation; ordinary credential status does not require this grant.
+Named rule discovery and both edit checks require the bot’s applied policy and the editor and broker’s published policy to agree on the requester and store and authorize the operation.
+If no valid policy is published, discovery and edits are unavailable.
+The final save holds the bot's config update lock through the offloaded check and write, even if the tool is cancelled, and refuses rather than waiting if a reload holds it.
+Under that lock, the final check takes the store, API publication, and applicable roster locks in that order, reading bot policy only once the API policy is pinned.
+No lock is held while waiting for the requester.
+Use the Agent Keys page if the old or new rule overlaps another active rule, or if the edit may change the store's host or port restriction coverage where an operator rule can select a credential.
+Label and restriction edits remain personal-only, and no edit reads or replaces a key.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.
 A `github_app` service's tokens are minted in the primary from the App private key named by a stored credential, which the primary reads and workers never see; the tokens cover only the listed repositories, and GitHub enforces that scope.
@@ -271,6 +281,11 @@ That check covers only the workspace's final path component, so a replaced paren
 With the default workspace names that is not exploitable in the hosted layout, because no primary-only directory there contains an entry named `workspace`; an authored `private.root` that matches a primary directory name, such as `credentials`, could be reached through a replaced parent.
 
 A background job's saved result keeps the bytes a tool returned with a media file instead of reopening its path, and reads a media file the tool returned only by path as a regular file, opened non-blocking without following a final link.
+A worker's video view supplies bounded bytes, never a path or attachment grant to the primary.
+A direct OpenAI Responses client read selects only a reference already offered in that request and never resolves a model-supplied attachment ID, path or URL.
+On Linux and macOS the decoder processes only those bytes in a short-lived child with no credentials, filesystem or network access, subject to CPU, address-space, elapsed time and output caps.
+Sampled media stays inside one logical model request and is not written to run history or debug logs.
+A resumed approval can request new reads only from sources still authorized for that conversation.
 
 Git commands the primary runs in a workspace, for knowledge checkouts and the `filesystem` tool's ignore check, use the hardened Git command and environment, so programs named in workspace Git config never run.
 
@@ -508,7 +523,8 @@ The token never leaves the primary: the route sends only to `https://api.github.
 So any page holding a user's session can act on GitHub as that user: with a saved token, within that token's own scopes and repositories, until the token is removed in MindRoom or revoked on GitHub; otherwise within the GitHub App's permissions and installations, until GitHub is disconnected; for `/graphql` neither is limited to one repository.
 Such a page can also replace the saved token, so later calls go out as the account of a token it chose, or remove it, so they fall back to the App connection.
 `GET /api/github/status` reports which of the two calls go out with, and its login, from stored state, without refreshing it or calling GitHub.
-The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body; httpx and httpcore may log the full URL, including the repository and query, as they do for every outbound call.
+The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body.
+The filters on the standard `httpx` and `httpx2` request logs omit queries process-wide, but these logs can still show the repository path and other transport diagnostics can include URLs or headers.
 `github_pr` reactive triggers created with `triggers_write(action="watch_pr", ...)`—whether poll-backed or webhook-nudged—reuse the same owner-scoped credential resolution on the primary: they authenticate with the trigger owner's own `github_user_token` or GitHub App OAuth connection—never another user's credentials or a process environment token—fail closed when a saved personal access token is unreadable, and fall back to anonymous public requests only when neither is configured.
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Turn restrictions are enforced before tool approval and execution, independently of requester identity. External watch turns deny automation writes, and sources can add denials (Slack watches also deny Slack writes). Queued deliveries retain their original denials if a plugin reloads.

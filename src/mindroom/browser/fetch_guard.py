@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
-from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError, validate_server_fetch_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

@@ -17,7 +17,6 @@ import pytest
 
 import mindroom.judgment.client as client_module
 import mindroom.judgment.execution as execution_module
-from mindroom.http_pool import runtime_http_pool
 from mindroom.judgment.client import (
     _MAX_RESPONSE_BYTES,
     InvalidJudgmentResponseError,
@@ -39,7 +38,8 @@ from mindroom.judgment.state import (
 )
 from mindroom.judgment.typesafe import _ENDPOINT, _PINNED_MODEL, SYSTEM_ONE
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import PARTICIPATION_QUESTION
+from mindroom.outbound_http.pool import runtime_http_pool
+from mindroom.participation.gate import PARTICIPATION_QUESTION
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

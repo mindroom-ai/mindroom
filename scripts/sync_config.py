@@ -62,13 +62,11 @@ def saas_config() -> dict:
         },
     }
 
-    # Tenants have no shell on the primary to log in to matrix-mcp.
-    config.pop("mcp_servers")
     # The platform upgrades hosted instances, so tenants cannot act on update notices.
     config["defaults"]["tools"].remove("update_awareness")
     # In worker mode, script and workflow need a dedicated backend that can retire workers;
     # neither can run on the shared static_runner sidecar.
-    hosted_excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
+    hosted_excluded_tools = {"update_awareness", "script", "workflow", "matrix_user"}
     for agent in config["agents"].values():
         agent["tools"] = [
             tool

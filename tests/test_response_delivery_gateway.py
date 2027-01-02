@@ -4489,107 +4489,32 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id == "$final"
 
-    async def test_process_shutdown_accepts_exact_completed_final(
+    @pytest.mark.parametrize(
+        ("edits_event_id", "acknowledged_event_id", "visible_event_id"),
+        [
+            pytest.param(None, "$answer", "$answer", id="send"),
+            pytest.param("$placeholder", "$final-edit", "$placeholder", id="edit"),
+        ],
+    )
+    async def test_process_shutdown_accepts_committed_final(
         self,
         tmp_path: Path,
         journal_store: EventJournalStore,
         alice: PrincipalStore,
+        edits_event_id: str | None,
+        acknowledged_event_id: str,
+        visible_event_id: str,
     ) -> None:
-        """A cancelled task is safe when FINAL and its exact terminal turn committed."""
+        """A FINAL commits during cancellation; an edit keeps the placeholder as the visible response."""
         source_event_id = "$source"
-        response_event_id = "$answer"
-        turn_store = await _store(journal_store, agent_name="agent")
-        pending = await turn_store.record_pending_turn(
-            _in_room(TurnRecord.create([source_event_id], completed=False), _ROOM_ID),
-        )
-        assert pending is not None
-        turn = pending.record
-        await alice.admit(
-            InboundEvent(
-                event_id=source_event_id,
-                room_id=_ROOM_ID,
-                thread_id=source_event_id,
-                kind=EventKind.MESSAGE,
-                event_class=EventClass.ACTIONABLE,
-                sender="@user:localhost",
-                origin_server_ts=1_000,
-                source={
-                    "event_id": source_event_id,
-                    "content": {"msgtype": "m.text", "body": "question"},
-                },
-            ),
-        )
-        handoff = ignore_final_delivery_handoff
-        gateway = _gateway(
-            tmp_path,
-            alice,
-            turn_handoff=handoff,
-        )
-        send_started = asyncio.Event()
-        finish_send = asyncio.Event()
-
-        async def send(_delivery: MatrixDelivery) -> str:
-            send_started.set()
-            await finish_send.wait()
-            return response_event_id
-
-        delivery = gateway._response_delivery(send, handoff=handoff)
-        inbox = InboxResponses(
-            logger=MagicMock(),
-            replies=MagicMock(),
-            retry_approval_sources=MagicMock(),
-            runtime=MagicMock(),
-        )
-        response_task = inbox.track_inbox_response(
-            delivery.deliver(
-                delivery_id=source_event_id,
-                stage=DeliveryStage.FINAL,
-                room_id=_ROOM_ID,
-                thread_id=source_event_id,
-                payload={"msgtype": "m.text", "body": "answer"},
-                turn_key=turn.turn_key,
-            ),
-            name="test_process_shutdown_completed_final",
-            room_id=_ROOM_ID,
-        )
-        await send_started.wait()
-        inbox.begin_process_shutdown()
-        finish_send.set()
-
-        assert (
-            await inbox.drain_inbox_responses(
-                cancel_after_seconds=_SHUTDOWN_DRAIN_WINDOW_SECONDS,
-                shutdown_intent=ORDERLY_SHUTDOWN,
-            )
-            is True
-        )
-        assert response_task.cancelled()
-        stored = await alice.load_matrix_delivery(delivery_id=source_event_id, stage=DeliveryStage.FINAL)
-        assert stored is not None
-        assert stored.acknowledged_event_id == response_event_id
-        completed_turn = await turn_store.get_turn_record(source_event_id)
-        assert completed_turn is not None
-        assert completed_turn.completed
-        assert completed_turn.response_event_id == response_event_id
-
-    async def test_process_shutdown_accepts_final_edit_of_persisted_placeholder(
-        self,
-        tmp_path: Path,
-        journal_store: EventJournalStore,
-        alice: PrincipalStore,
-    ) -> None:
-        """A FINAL edit transfers ownership without rebinding its visible message."""
-        source_event_id = "$source"
-        placeholder_event_id = "$placeholder"
-        final_edit_event_id = "$final-edit"
         turn_store = await _store(journal_store, agent_name="agent")
         pending = await turn_store.record_pending_turn(
             _in_room(
                 TurnRecord.create(
                     [source_event_id],
                     completed=False,
-                    response_event_id=placeholder_event_id,
-                    response_owner="agent",
+                    response_event_id=edits_event_id,
+                    response_owner="agent" if edits_event_id is not None else None,
                 ),
                 _ROOM_ID,
             ),
@@ -4623,7 +4548,7 @@ class TestTurnDeliverySerialization:
         async def send(_delivery: MatrixDelivery) -> str:
             send_started.set()
             await finish_send.wait()
-            return final_edit_event_id
+            return acknowledged_event_id
 
         delivery = gateway._response_delivery(send, handoff=handoff)
         inbox = InboxResponses(
@@ -4639,33 +4564,41 @@ class TestTurnDeliverySerialization:
                 room_id=_ROOM_ID,
                 thread_id=source_event_id,
                 payload={"msgtype": "m.text", "body": "answer"},
-                edits_event_id=placeholder_event_id,
+                edits_event_id=edits_event_id,
                 turn_key=turn.turn_key,
             ),
-            name="test_process_shutdown_completed_final_edit",
+            name="test_process_shutdown_committed_final",
             room_id=_ROOM_ID,
         )
         await send_started.wait()
         inbox.begin_process_shutdown()
-        finish_send.set()
-
-        assert (
-            await inbox.drain_inbox_responses(
-                cancel_after_seconds=_SHUTDOWN_DRAIN_WINDOW_SECONDS,
-                shutdown_intent=ORDERLY_SHUTDOWN,
+        with patch.object(
+            type(alice),
+            "acknowledge_matrix_delivery",
+            autospec=True,
+            side_effect=type(alice).acknowledge_matrix_delivery,
+        ) as acknowledge:
+            finish_send.set()
+            assert (
+                await inbox.drain_inbox_responses(
+                    cancel_after_seconds=_SHUTDOWN_DRAIN_WINDOW_SECONDS,
+                    shutdown_intent=ORDERLY_SHUTDOWN,
+                )
+                is True
             )
-            is True
-        )
         assert response_task.cancelled()
         stored = await alice.load_matrix_delivery(delivery_id=source_event_id, stage=DeliveryStage.FINAL)
         assert stored is not None
-        assert stored.acknowledged_event_id == final_edit_event_id
-        assert stored.edits_event_id == placeholder_event_id
+        assert stored.acknowledged_event_id == acknowledged_event_id
+        assert stored.edits_event_id == edits_event_id
         completed_turn = await turn_store.get_turn_record(source_event_id)
         assert completed_turn is not None
         assert completed_turn.completed
-        assert completed_turn.response_event_id == placeholder_event_id
+        assert completed_turn.response_event_id == visible_event_id
         assert await turn_store.is_handled(_ROOM_ID, source_event_id)
+        # An already-bound turn keeps its placeholder even if the write is given the wrong ID.
+        acknowledge.assert_awaited_once()
+        assert acknowledge.await_args.kwargs["terminal_response_event_id"] == visible_event_id
 
     async def test_cancelled_final_finishes_after_its_enqueue_commits(
         self,

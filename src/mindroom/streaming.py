@@ -22,7 +22,7 @@ from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
@@ -66,6 +66,7 @@ from mindroom.tool_system.events import (
     StreamingPresentation,
     StructuredStreamChunk,
     project_reply_text,
+    render_canonical_tool_markdown,
     serialize_tool_trace_entry,
 )
 from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entry_live_started_at
@@ -255,6 +256,7 @@ class _StreamingDeliverySnapshot:
     warmup_suffix_lines: tuple[RenderedWarmupLine, ...]
     stream_status: str
     markdown_renderer: Callable[[str], str]
+    replaces_text: bool
     allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
     tool_trace_version: int = 0
@@ -308,6 +310,15 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     )
     extra_content = dict(snapshot.extra_content or {})
     extra_content[STREAM_STATUS_KEY] = snapshot.stream_status
+    markdown_renderer = snapshot.markdown_renderer
+    if snapshot.visible_trace and not snapshot.replaces_text and "@" not in display_text:
+
+        def render_with_tool_markers(markdown: str) -> str:
+            if markdown != display_text:
+                return snapshot.markdown_renderer(markdown)
+            return render_canonical_tool_markdown(markdown, snapshot.visible_trace, snapshot.markdown_renderer)
+
+        markdown_renderer = render_with_tool_markers
     content = format_message_with_mentions(
         config=snapshot.config,
         runtime_paths=snapshot.runtime_paths,
@@ -317,7 +328,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         latest_thread_event_id=latest_for_message,
         tool_trace=list(snapshot.visible_trace) or None,
         extra_content=extra_content,
-        markdown_renderer=snapshot.markdown_renderer,
+        markdown_renderer=markdown_renderer,
         allowed_entity_names=snapshot.allowed_entity_names,
     )
     # Matrix suppresses progress notices before evaluating mention push rules.
@@ -1158,6 +1169,7 @@ class _StreamingResponse:
             warmup_suffix_lines=tuple(warmup_suffix_lines),
             stream_status=self._resolve_stream_status(),
             markdown_renderer=self._render_markdown,
+            replaces_text=self.replaces_text,
             allowed_entity_names=self._joined_mention_names(client),
             chars_since_last_update=self.chars_since_last_update,
             tool_trace_version=self._tool_trace_version,
@@ -2175,7 +2187,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except Exception as exc:
             error = exc.error if isinstance(exc, _NonTerminalDeliveryError) else exc
-            logger.exception("Streaming response failed", error=str(error))
+            logger.error("Streaming response failed", **exception_log_fields(error))  # noqa: TRY400
             _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id, reported=error)
             # The stream writes no ending of its own: the reply's span exit notes the failure.
             await streaming.record_live_presentation()

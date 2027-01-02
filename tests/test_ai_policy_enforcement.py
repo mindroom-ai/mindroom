@@ -17,9 +17,9 @@ import mindroom.memory.config as memory_module
 import mindroom.memory.file_backend as file_memory_module
 from mindroom.ai import ai_response
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope, team_ai_policy_scope
-from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
+from mindroom.cli.avatar_generation import _generate_missing_avatars
 from mindroom.cli.doctor import _check_memory_config, _check_providers
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile

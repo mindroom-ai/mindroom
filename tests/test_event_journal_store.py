@@ -34,11 +34,15 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pytest
 import pytest_asyncio
 
+from mindroom import reply_lifecycle as rl
+from mindroom.constants import AUTOMATION_ORIGIN_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
@@ -83,7 +87,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.offloading import ThreadOffload, settled
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
-from mindroom.event_journal.replies import ApprovalEnded
+from mindroom.event_journal.replies import ApprovalEnded, PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.schema import (
     POSTGRES_DIALECT,
     SQLITE_DIALECT,
@@ -96,6 +100,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SILENT_SCHEDULE_RUN_CONTENT_KEY
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -648,6 +653,149 @@ async def admit(store: PrincipalStore, *args: object, **kwargs: object) -> Admis
     """Admit one event built by ``message``."""
     inbound, projected = message(*args, **kwargs)  # type: ignore[arg-type]
     return await store.admit(inbound, projected)
+
+
+@pytest.mark.parametrize(
+    ("kind", "source_kind", "silent", "matches"),
+    [
+        (EventKind.MESSAGE, SCHEDULED_SOURCE_KIND, False, True),
+        (EventKind.MEDIA, SCHEDULED_SOURCE_KIND, False, True),
+        (EventKind.ROUTE, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, False, True),
+        (EventKind.SCHEDULE_TRIGGER, SILENT_SCHEDULE_SOURCE_KIND, True, True),
+        (EventKind.ROUTE, SILENT_SCHEDULE_SOURCE_KIND, True, True),
+        (EventKind.MESSAGE, SILENT_SCHEDULE_SOURCE_KIND, True, False),
+        (EventKind.MESSAGE, MESSAGE_SOURCE_KIND, False, False),
+        (EventKind.SCHEDULE_TRIGGER, REACTIVE_TRIGGER_SOURCE_KIND, True, False),
+        (EventKind.ROUTE, EXTERNAL_TRIGGER_SOURCE_KIND, True, False),
+    ],
+)
+async def test_pending_schedule_identity(
+    journal_store: EventJournalStore,
+    kind: EventKind,
+    source_kind: str,
+    silent: bool,
+    matches: bool,
+) -> None:
+    """Only an unfinished schedule wake from its owner or an admitted route counts."""
+    active, removed = "active@@active:example.org", "removed@@removed:example.org"
+    store = journal_store.principal(active)
+    task_id = "daily"
+    content: dict[str, object] = {SOURCE_KIND_KEY: source_kind}
+    if kind == EventKind.ROUTE:
+        content[ROUTE_EVENT_TYPE] = {"entity": "@active:example.org", "event_ids": ["$source"]}
+        if source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND:
+            content[AUTOMATION_ORIGIN_KEY] = SCHEDULED_SOURCE_KIND
+    identity = {SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": task_id}} if silent else {SCHEDULED_TASK_ID_KEY: task_id}
+    await admit(journal_store.principal(removed), "$removed", kind=kind, sender=BOB, content=content | identity)
+    await admit(store, "$wrong-room", kind=kind, room_id=OTHER_ROOM, sender=BOB, content=content | identity)
+    if kind != EventKind.ROUTE:
+        await admit(store, "$spoofed", kind=kind, sender=ALICE, content=content | identity)
+    overlap = partial(
+        journal_store.scheduled_wake_evidence,
+        room_id=ROOM,
+        principal_ids=("steward@shared", active),
+        owner_sender=BOB,
+    )
+    assert await overlap(task_id=task_id) == journal_rows.ScheduledWakeEvidence()
+    await admit(store, "$fresh-thread", kind=kind, sender=BOB, thread_id=None, content=content | identity)
+    evidence = await overlap(task_id=task_id)
+    assert not evidence.owned
+    assert bool(evidence.queued) is matches
+    assert await overlap(task_id="unrelated") == journal_rows.ScheduledWakeEvidence()
+    await store.settle_many(("$fresh-thread",))
+    assert await overlap(task_id=task_id) == journal_rows.ScheduledWakeEvidence()
+
+
+async def _finish_schedule_reply(store: PrincipalStore, span: rl.Span) -> None:
+    ended = await store.enqueue_reply_row(
+        ReplyRowRequest(
+            reply_id=span.reply_id,
+            span_id=span.span_id,
+            stage=DeliveryStage.FINAL,
+            decide=lambda reply, span: rl.finish(
+                reply,
+                span,
+                rl.TerminalWrite(
+                    shown=reply.presentation,
+                    prepared_revision=reply.revision,
+                    state=ReplyState.COMPLETED,
+                ),
+                now_ns=time.time_ns(),
+            ),
+        ),
+        PreparedReplyRow(payload=text("finished")),
+    )
+    assert ended is not None
+    assert ended.transition.applied
+    assert await store.claim_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
+    await store.acknowledge_matrix_delivery(
+        delivery_id=span.delivery_id,
+        stage=DeliveryStage.FINAL,
+        event_id="$finished",
+        delivered_projections=(),
+    )
+
+
+@pytest.mark.parametrize("is_alias", [False, True], ids=["physical", "incorporated"])
+async def test_pending_schedule_counts_selected_turn_before_reply(
+    journal_store: EventJournalStore,
+    is_alias: bool,
+) -> None:
+    """An actual selected turn counts even if no reply span exists yet."""
+    principal_id = "worker@@worker:example.org"
+    store = journal_store.principal(principal_id)
+    wake = "$wake"
+    await admit(
+        store,
+        wake,
+        sender=BOB,
+        content={SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND, SCHEDULED_TASK_ID_KEY: "daily"},
+    )
+    scope = {"room_id": ROOM, "task_id": "daily", "principal_ids": (principal_id,), "owner_sender": BOB}
+    assert not (await journal_store.scheduled_wake_evidence(**scope)).owned
+    candidate = TurnRecord.create(
+        ["$first" if is_alias else wake],
+        discovery_event_ids=(wake,) if is_alias else (),
+        completed=False,
+    )
+    await journal_store.turn_records("worker").write(turn_rows.record_pending_turn, candidate, room_id=ROOM)
+    assert (await journal_store.scheduled_wake_evidence(**scope)).owned
+    await store.settle_many((wake,))
+    assert not (await journal_store.scheduled_wake_evidence(**scope)).owned
+
+
+async def test_pending_schedule_ignores_fenced_membership(journal_store: EventJournalStore) -> None:
+    """A pending row left by a previous tenure cannot block future schedule runs."""
+    principal_id = "agent@shared"
+    await admit(
+        journal_store.principal(principal_id),
+        "$wake",
+        sender=BOB,
+        content={
+            SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+            SCHEDULED_TASK_ID_KEY: "daily",
+        },
+    )
+    overlap = partial(
+        journal_store.scheduled_wake_evidence,
+        room_id=ROOM,
+        task_id="daily",
+        principal_ids=(principal_id,),
+        owner_sender=BOB,
+    )
+    assert (await overlap()).queued
+    store = journal_store.principal(principal_id)
+    await admit_room_membership(store, ROOM, "leave")
+    assert await overlap() == journal_rows.ScheduledWakeEvidence()
+    await admit_room_membership(store, ROOM, "join")
+    assert await overlap() == journal_rows.ScheduledWakeEvidence()
+    await admit(
+        store,
+        "$new-tenure",
+        sender=BOB,
+        content={SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND, SCHEDULED_TASK_ID_KEY: "daily"},
+    )
+    assert (await overlap()).queued
 
 
 async def bodies(store: PrincipalStore, *, thread_id: str | None = None, limit: int = 50) -> list[str]:
@@ -6543,6 +6691,51 @@ _RUN_DELIVERY = _RUN_SOURCES.delivery_id
 class TestApprovalContinuations:
     """A paused run remains owned by its original journal sources."""
 
+    @pytest.mark.parametrize("final_written", [False, True], ids=["paused", "settling"])
+    async def test_approval_held_schedule_is_pending(
+        self,
+        journal_store: EventJournalStore,
+        final_written: bool,
+    ) -> None:
+        """A coalesced schedule counts until the approval no longer owns its sources."""
+        principal_id = "agent@shared"
+        store = journal_store.principal(principal_id)
+        await admit(store, "$source-1")
+        await admit(
+            store,
+            "$source-2",
+            sender=BOB,
+            content={
+                SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                SCHEDULED_TASK_ID_KEY: "daily",
+            },
+        )
+        overlap = partial(
+            journal_store.scheduled_wake_evidence,
+            room_id=ROOM,
+            task_id="daily",
+            principal_ids=(principal_id,),
+            owner_sender=BOB,
+        )
+        if not final_written:
+            await paused_for_approval(store, replace(self.continuation(state="waiting"), runtime_generation="current"))
+            assert not await store.pending(limit=10, runtime_generation="current")
+            assert (await overlap()).owned
+        else:
+            resumed = await paused_for_approval(
+                store,
+                replace(self.continuation(), state="claimed", runtime_generation="current"),
+            )
+            assert resumed is not None
+            assert resumed.claim_span_id is not None
+            span = await store.replies.span(resumed.claim_span_id)
+            assert span is not None
+            await _finish_schedule_reply(store, span)
+            assert await store.is_pending("$source-2")
+            assert (await overlap()).owned
+            assert await store.approvals.finish_approval_continuation(resumed.approval_id) is not None
+            assert await overlap() == journal_rows.ScheduledWakeEvidence()
+
     async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
         self,
         alice: PrincipalStore,
@@ -6563,6 +6756,7 @@ class TestApprovalContinuations:
             team_member_model_names=(("helper", "large"),),
             team_mode="coordinate",
             attachment_ids=("att_input",),
+            trusted_attachment_ids=("att_input",),
             runtime_attachment_ids=("att_output",),
             memory_exposures=(("plugin:notes", "token"),),
             memory_destination="plugin:notes",
@@ -6687,6 +6881,7 @@ class TestApprovalContinuations:
             "team_member_model_names": [["helper", "large"]],
             "team_mode": "coordinate",
             "thread_summary_message_count_hint": 4,
+            "trusted_attachment_ids": ["att_input"],
             "turn_id": "turn-paused",
         }
 
@@ -6809,16 +7004,18 @@ class TestApprovalContinuations:
         assert saved.runtime_attachment_ids == ("att_first", "att_second", "att_third")
 
     async def test_legacy_continuation_has_no_runtime_attachments(self, alice: PrincipalStore) -> None:
-        """An older paused row still loads with its incoming attachments and no runtime grants."""
+        """An older paused row keeps its incoming attachment IDs without inferring additional grants."""
         await self.admit_sources(alice)
         await paused_for_approval(alice, replace(self.continuation(), attachment_ids=("att_input",)))
         context = await self.stored_context(alice)
         del context["runtime_attachment_ids"]
+        del context["trusted_attachment_ids"]
         await self.store_context(alice, context)
         loaded = await alice.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+        assert loaded.trusted_attachment_ids == ()
 
     async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
         """Old approval context keys must not change how ordinary continuations load."""
@@ -7151,6 +7348,22 @@ class TestApprovalContinuations:
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
+
+    async def test_continuation_keeps_the_sender_as_the_handoff_author(self, alice: PrincipalStore) -> None:
+        """A paused handoff keeps its speaker without changing who can approve or resume it."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        origin = replace(
+            continuation.origin,
+            _handoff_author_id="@mindroom_research:localhost",
+        )
+        await paused_for_approval(alice, replace(continuation, origin=origin))
+
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert restored.origin.speaker_id == "@mindroom_research:localhost"
+        assert restored.origin.transport_sender_id == continuation.origin.transport_sender_id
+        assert restored.origin.requester_id == continuation.origin.requester_id
 
     async def test_continuation_preserves_human_authorship_without_inventing_it_for_old_pauses(
         self,
@@ -10407,6 +10620,28 @@ class TestHotQueriesAreIndexCovered:
             "SELECT * FROM approval_continuations WHERE approval_id > ? ORDER BY approval_id LIMIT 50"
         ),
     }
+
+    async def test_pending_schedule_reads_by_principal_and_room(self, tmp_path: Path) -> None:
+        """The overlap probe seeks pending candidates and their exact ownership, without scans or sorts."""
+        with sqlite_plan_database(tmp_path / "overlap-plan.db") as db:
+            recorder = PlanRecorder(db)
+            plans = recorder.record(
+                partial(
+                    journal_rows.scheduled_wake_evidence,
+                    room_id=ROOM,
+                    task_id="daily",
+                    principal_ids=("p1", "p2"),
+                    owner_sender=BOB,
+                ),
+            )
+        [plan] = plans
+        assert any(
+            f"journal_events_pending_{index} (principal_id=? AND room_id=?)" in plan for index in ("room", "thread")
+        )
+        assert "reply_span_sources_event_lookup (principal_id=? AND event_id=?)" in plan
+        assert "turn_aliases_event (agent_name=? AND event_id>? AND event_id<?)" in plan
+        assert "SCAN events" not in plan
+        assert "TEMP B-TREE" not in plan
 
     async def test_no_hot_query_falls_back_to_a_scan_or_a_temporary_sort(self, tmp_path: Path) -> None:
         """No hot query falls back to a table scan or a temporary sort."""

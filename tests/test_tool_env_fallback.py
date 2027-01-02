@@ -80,11 +80,12 @@ def _owned_imports(source: str) -> list[str]:
         imported
         for imported in _imported_module_names(source)
         if imported.startswith(("mindroom.custom_tools.", "mindroom.tools."))
+        or imported == "mindroom.tool_system.native_helpers"
     ]
 
 
 def _owned_tool_modules(factory: Any) -> set[str]:  # noqa: ANN401
-    """Collect owned ``mindroom.(tools|custom_tools).*`` modules via AST only."""
+    """Collect toolkit-owned modules and the shared native helper module via AST only."""
     owned_modules: set[str] = set()
     pending: list[str] = (
         _owned_imports(textwrap.dedent(inspect.getsource(factory)))

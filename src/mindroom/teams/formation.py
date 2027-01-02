@@ -24,6 +24,7 @@ from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgmen
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
+from mindroom.teams.logging import team_text_log_field
 from mindroom.teams.spec import TeamMode
 
 if TYPE_CHECKING:
@@ -159,6 +160,7 @@ async def select_ad_hoc_team_mode(
     runtime_paths: RuntimePaths,
     *,
     fallback_mode: TeamMode = TeamMode.COLLABORATE,
+    allow_text_logs: bool = True,
 ) -> TeamMode:
     """Refine an ad hoc team's mode at execution time, keeping the provisional mode if judgment fails."""
     settings = router_judgment(config)
@@ -222,7 +224,11 @@ async def select_ad_hoc_team_mode(
     if not isinstance(decision, _TeamModeDecision):
         logger.debug("team_mode_decision_unexpected_type", response_type=type(decision).__name__)
         return fallback_mode
-    logger.info("team_mode_decided", mode=decision.mode, reasoning=decision.reasoning)
+    logger.info(
+        "team_mode_decided",
+        mode=decision.mode,
+        **team_text_log_field("reasoning", decision.reasoning, member_names, shape_only=not allow_text_logs),
+    )
     return TeamMode(decision.mode)
 
 

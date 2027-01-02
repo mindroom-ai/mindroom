@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -37,11 +36,12 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.knowledge.enrichment import append_knowledge_availability_enrichment
 from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import exception_log_fields, get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -71,6 +71,7 @@ from mindroom.run_storage import bind_turn_session, scope_run_storage
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, team_usage_progress_hook
+from mindroom.teams.logging import team_text_log_field
 from mindroom.teams.members import (
     ResolvedExactTeamMembers,
     build_team_spec,
@@ -93,7 +94,7 @@ from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
-from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
+from mindroom.usage.turn import own_turn_budget_cost_usd, turn_members, with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -125,7 +126,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_MAX_LOG_MESSAGE_LENGTH = 500  # Maximum length for messages in team response logs
 _MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS = ThreadHistoryRenderLimits(
     max_messages=30,
     max_message_length=200,
@@ -484,11 +484,8 @@ def detached_team_token_counts(record: TeamRunRecord) -> tuple[int, int]:
 
 
 def detached_team_cost_usd(record: TeamRunRecord | None, config: Config) -> float | None:
-    """Report team-turn budget spend, treating unpriced models as free only for a completed turn."""
-    if record is None:
-        return None
-    usage = project_turn_usage(record, config, scope="turn", unpriced_as_zero=record.status is RunStatus.completed)
-    return None if usage.cost_unknown else (usage.cost_usd or 0.0)
+    """Report completed team-turn budget spend, including its members but not delegated agents."""
+    return own_turn_budget_cost_usd(record, config)
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +508,8 @@ class TeamTurnSpec:
     response_sender_id: str | None = None
     # A visible automated check can end with an explicit marker, but still retries empty answers.
     allow_standalone_no_report: bool = False
+    # A caller that cannot attribute the complete roster must keep these logs shape-only.
+    allow_text_logs: bool = True
 
 
 @dataclass
@@ -688,13 +687,9 @@ class _TeamTurn:
             "executing_team_response",
             agent_count=len(members.requested_agent_names),
             mode=self.spec.mode.value,
+            **self._text_fields("prompt", prepared.prompt_text),
         )
         run_input = prepared.run_input()
-        logger.info(
-            "team_prompt_preview",
-            agents=members.display_names,
-            prompt_preview=prepared.prompt_text[:_MAX_LOG_MESSAGE_LENGTH],
-        )
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
         if run.model_call_budget is not None and run.model_call_budget.limit is not None:
             storage = replace(storage, before_persist=partial(self._before_persist_attempt, run))
@@ -768,7 +763,11 @@ class _TeamTurn:
                         shown = chunk.content
                         yield chunk
         except Exception as error:
-            logger.exception("team_response_failed", agents=attempt.members.display_names)
+            logger.error(  # noqa: TRY400
+                "team_response_failed",
+                agents=attempt.members.display_names,
+                **exception_log_fields(error),
+            )
             text, error_info = self.failure_reply(error, attempt=attempt)
             yield AttemptResolved(
                 HandledAttempt(
@@ -879,13 +878,6 @@ class _TeamTurn:
             replayable_text = silent_answer
         elif self.ctx.owner_run is not None:
             replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
-        logger.info(
-            "team_response_preview",
-            agents=attempt.members.display_names,
-            response_preview=rendered[:_MAX_LOG_MESSAGE_LENGTH],
-        )
-        if len(rendered) > _MAX_LOG_MESSAGE_LENGTH:
-            logger.debug("team_response_full", agents=attempt.members.display_names, response=rendered)
         return CompletedAttempt(
             response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
             replayable_text=replayable_text,
@@ -902,6 +894,41 @@ class _TeamTurn:
                 record.status,
             ),
             login_fallback=attempt.login_fallback.notice,
+        )
+
+    def log_completed(self, resolution: CompletedAttempt, sinks: TurnSinks) -> None:
+        """Log the terminal model turn, not a spent attempt or a delivery receipt."""
+        record = resolution.record
+        text = resolution.replayable_text
+        shape_only = (
+            not isinstance(record, TeamRunRecord)
+            or resolution.is_empty
+            or not text.strip()
+            or (sinks.model_call_budget is not None and sinks.model_call_budget.stops_response)
+            or (sinks.stopped_by_user is not None and sinks.stopped_by_user())
+            or reply_ended_for_follow_up()
+            or any(run.terminal_answer() is None for run in (record, *record.ended_member_runs))
+        )
+        logger.info(
+            "team_response_completed",
+            agents=self.members.display_names,
+            **self._text_fields("response", text, shape_only=shape_only),
+        )
+
+    def _text_fields(
+        self,
+        field: str,
+        text: str,
+        *,
+        shape_only: bool = False,
+    ) -> dict[str, str | dict[str, int | bool]]:
+        """Use the roster requested for the turn, not just the members whose replies are in the document."""
+        return team_text_log_field(
+            field,
+            text,
+            self.spec.agent_names,
+            team_name=self.configured_team_name,
+            shape_only=shape_only or not self.spec.allow_text_logs,
         )
 
     def _before_persist_attempt(
@@ -1072,9 +1099,11 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response:
-            return StructuredStreamChunk(text, terminal_only=True)
-        return text
+        return (
+            StructuredStreamChunk(text, terminal_only=True)
+            if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response
+            else text
+        )
 
     adapter = TurnAdapter[TeamStreamChunk](
         load_scope=turn.load_scope,
@@ -1083,17 +1112,29 @@ async def _team_response_stream(
         user_message=ctx.prompt,
         unexpected_error_text=unexpected_error_text,
     )
+    completed: CompletedAttempt | None = None
+
+    def capture_completed(resolution: CompletedAttempt) -> None:
+        nonlocal completed
+        if sinks.on_completed is not None:
+            sinks.on_completed(resolution)
+        completed = resolution
+
     response_stream = stream_response_turn(
         turn.ctx,
         adapter,
-        sinks,
+        replace(sinks, on_completed=capture_completed),
         runtime_paths=turn.runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so
     # its cleanup does not wait for event-loop async-generator finalization.
     async with aclosing(response_stream) as closing_stream:
         async for chunk in closing_stream:
+            if isinstance(chunk, FailedReply):
+                completed = None
             yield chunk
+    if completed is not None:
+        turn.log_completed(completed, sinks)
 
 
 __all__ = [

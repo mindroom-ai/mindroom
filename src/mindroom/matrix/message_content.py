@@ -26,7 +26,12 @@ from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import sidecar_content_to_resolve, sidecar_mxc_url
 from mindroom.matrix.visible_body import has_trusted_stream_body_metadata, visible_body_from_content
-from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, ROUTE_REVISION_KEY, is_member_notification
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    ROUTE_REVISION_KEY,
+    SENDER_AUTHORED_HANDOFF_KEY,
+    is_member_notification,
+)
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.tool_system.events import tool_markers_in_text
@@ -146,7 +151,12 @@ def _with_event_markers(
     for layer in (resolved_content, resolved_content.get("m.new_content")):
         if not isinstance(layer, dict):
             continue
-        for key in (*PROVENANCE_CONTENT_KEYS, AGENT_AUTHORED_KEY, MEMBER_NOTIFICATION_CONTENT_KEY):
+        for key in (
+            *PROVENANCE_CONTENT_KEYS,
+            AGENT_AUTHORED_KEY,
+            MEMBER_NOTIFICATION_CONTENT_KEY,
+            SENDER_AUTHORED_HANDOFF_KEY,
+        ):
             if key in preview:
                 layer[key] = preview[key]
             else:

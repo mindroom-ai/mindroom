@@ -9,8 +9,8 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunManagerError
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.native_helpers import validate_action_params
 from mindroom.tool_system.settings import ToolConfigOverrideError, validate_script_allowed_tools
-from mindroom.tools.native_helpers import validate_action_params
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -127,7 +127,7 @@ class ScriptTools(Toolkit):
     ) -> str:
         """Start or cancel a background Python script.
 
-        - `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools via `mindroom-agent tools call TOOLKIT FUNCTION '{...}'` or `mindroom.script_sdk.MindRoomTools().call("toolkit", "function", ...)`.
+        - `start`: provide exactly one of `source` or `path` (snapshotted, no CLI args); call tools from Python with `from mindroom.workflow import tool; tool("toolkit", "function", ...)` or from shell with `mindroom-agent tools call TOOLKIT FUNCTION '{...}'`.
         - `cancel`: revoke tool access and stop one owned run.
 
         Args:

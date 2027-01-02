@@ -38,7 +38,9 @@ if TYPE_CHECKING:
 __all__ = [
     "attribute_openrouter_file_rejection",
     "body_retry_after",
+    "client_video_tool_rejection",
     "codex_inline_file_rejection",
+    "is_client_video_tool_rejection",
     "provider_error",
     "rejected_download_media",
     "rejected_media",
@@ -52,6 +54,7 @@ _PART_KINDS: dict[str, MediaKind] = {
     "input_audio": "audio",
     "video_url": "video",
     "input_video": "video",
+    "input_video_reference": "video",
     "file": "file",
     "input_file": "file",
 }
@@ -296,23 +299,46 @@ def codex_inline_file_rejection(
     return InlineFileRejection(ids, learning_route if ids else None)
 
 
-def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
+def client_video_tool_rejection(error: Exception) -> bool:
+    """Recognize the public Responses rejection of the client tool, not a rejection of a video or result."""
+    from openai import BadRequestError  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(error, BadRequestError):
+        return False
+    message, code, _, _ = _error_fields(error.body)
+    return is_client_video_tool_rejection(error.status_code, param=error.param, code=code, message=message)
+
+
+def is_client_video_tool_rejection(status: int, *, param: object, code: object, message: object) -> bool:
+    """Match the exact HTTP rejection before a private request's diagnostics are discarded."""
+    return status == 400 and (param, code, message) == (
+        "tools",
+        "invalid_value",
+        "The video tool is not supported by this model.",
+    )
+
+
+def rejected_media(  # noqa: C901, PLR0911, PLR0912 - one branch per wire diagnostic
     error: Exception,
+    failure: ProviderError,
     body: Mapping[str, Any],
     messages: Sequence[Message],
     *,
     chat: bool,
+    inline_file_ids: Mapping[int, str],
     provider: str = "",
     endpoint: str | None = None,
     typed_content: bool = True,
+    video_reference_ids: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Return the ids of the attachments an SDK rejection names, among ``messages``, the ones the request ``body`` sent.
 
     ``chat`` says the body is a Chat Completions request, else a Responses one. The first rule that matches decides:
 
-    1. A trustworthy ``param`` path names the part's kind, or for a file its type: the files the body sent under the
-       part's data-URL type, or the file at the part's URL. A path that ends at a file part's ``type`` names every
-       file, as for a model without file input.
+    1. A trustworthy ``param`` path names the part's kind, or for a file its type: the typed files the body sent under
+       the part's data-URL type, or the file at the part's URL. A path that ends at a file part's ``type`` names every
+       file, as for a model without file input. An inline MIME with no typed matches still marks an invalid request
+       as file-only, so the retry does not interpret it as an image failure.
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
     4. An image code, type, or wording names every image, and a file code, type, or wording every file.
@@ -337,12 +363,20 @@ def rejected_media(  # noqa: C901, PLR0911 - one branch per wire diagnostic
         part = part_at(body, tokens)
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:
             if kind == "file" and tokens[-1:] != ["type"]:
-                return _files_like(part, body, messages, chat=chat)
+                return _files_like(part, body, messages, inline_file_ids, failure)
+            if video_reference_ids and part["type"] == "input_video_reference" and tokens[-1:] != ["type"]:
+                ref = part.get("video_id")
+                if isinstance(ref, str) and ref in video_reference_ids:
+                    return frozenset({video_reference_ids[ref]})
             return media_ids(messages, kind)
     if "download" in lowered and (at_url := _media_at_urls(text, messages)):
         return at_url
     if (extension := _REJECTED_EXTENSION.search(lowered)) is not None:
-        names = {name for name, _type in _sent_files(body) if name.casefold().endswith(extension[1])}
+        names = {
+            name
+            for fields in _sent_file_parts(body)
+            if isinstance(name := fields.get("filename"), str) and name.casefold().endswith(extension[1])
+        }
         return _files_named(names, messages, chat=chat)
     names = {name.casefold() for name in (code, error_type) if name}
     if names & _IMAGE_CODES or any(wording in lowered for wording in _IMAGE_WORDING):
@@ -408,22 +442,18 @@ def _rendered_inline_file_ids(
     body: Mapping[str, Any],
     inline_file_ids: Mapping[int, str],
     mime: str,
+    *,
+    require_all: bool = True,
 ) -> frozenset[str]:
-    """Attribute a MIME to typed attachment IDs only if every matching wire part maps to one."""
+    """Group typed IDs by sent MIME; learning requires every matching wire part to have a typed ID."""
     ids: set[str] = set()
     for fields in _sent_file_parts(body):
         if _data_url_type(fields.get("file_data")) == mime:
-            if (media_id := inline_file_ids.get(id(fields))) is None:
+            if (media_id := inline_file_ids.get(id(fields))) is not None:
+                ids.add(media_id)
+            elif require_all:
                 return frozenset()
-            ids.add(media_id)
     return frozenset(ids)
-
-
-def _sent_files(body: Mapping[str, Any]) -> Iterator[tuple[str, str | None]]:
-    """Yield the name and data-URL type of each inline file part the body sent."""
-    for fields in _sent_file_parts(body):
-        if isinstance(name := fields.get("filename"), str):
-            yield name, _data_url_type(fields.get("file_data"))
 
 
 def _as_list(value: object) -> list[Any]:
@@ -434,8 +464,8 @@ def _files_like(
     part: Mapping[str, Any],
     body: Mapping[str, Any],
     messages: Sequence[Message],
-    *,
-    chat: bool,
+    inline_file_ids: Mapping[int, str],
+    failure: ProviderError,
 ) -> frozenset[str]:
     """Return the files a rejected file part stands for: the file at its URL, else every file sent with its type."""
     fields = _file_fields(part)
@@ -443,8 +473,10 @@ def _files_like(
         return frozenset(file.id for message in messages for file in message.files or () if file.url == url)
     if (rejected_type := _data_url_type(fields.get("file_data"))) is None:
         return media_ids(messages, "file")
-    names = {name for name, sent_type in _sent_files(body) if sent_type == rejected_type}
-    return _files_named(names, messages, chat=chat)
+    ids = _rendered_inline_file_ids(body, inline_file_ids, rejected_type, require_all=False)
+    if not ids and isinstance(failure, InvalidRequest) and failure.inline_file_rejection is None:
+        failure.inline_file_rejection = InlineFileRejection(ids, None)
+    return ids
 
 
 def _files_named(names: set[str], messages: Sequence[Message], *, chat: bool) -> frozenset[str]:

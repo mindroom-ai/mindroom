@@ -108,7 +108,7 @@ The harness writes each `sse` event as its `event:` and `data:` lines plus a bla
 | `responses_continuation` | A stored response continued with `previous_response_id`. |
 | `responses_explicit_replay` | On Responses routes, `reasoning_tool_call` runs under portable replay and this golden replays its items and result explicitly. |
 | `responses_store_false_turn`, `responses_store_false` | The same reasoning tool turn and explicit replay with `store: false`. |
-| `structured_output` | `mindroom.routing._RoutingSuggestion` as native schema, JSON schema, forced tool call, or JSON mode, per route. |
+| `structured_output` | `mindroom.router.selection._RoutingSuggestion` as native schema, JSON schema, forced tool call, or JSON mode, per route. |
 | `structured_output_nested` | `mindroom.scheduling.tasks.ScheduledWorkflow`, whose schema has `$defs`/`$ref`, nullable `anyOf`, defaults, a format, and a bound, the same way. |
 | `prompt_cache` | A system prompt with the session-context boundary plus the route's cache settings. |
 | `prompt_cache_disabled` | Claude with `cache_system_prompt` and `extended_cache_time` off. |

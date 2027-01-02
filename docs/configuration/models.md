@@ -959,7 +959,7 @@ A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the accoun
 Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
 If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
 The reply may also include redacted provider details, such as which spending budget was exhausted.
-The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
+The `agent_error` log line carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -1085,7 +1085,11 @@ Users can change that per thread or per room, and the most specific choice wins:
 5. The entity's configured model.
 
 Thread and room overrides name models from the `models:` section and survive restarts.
-A Matrix client's model picker lists the configured models and changes the thread override like `!model`.
+A Matrix client's model picker changes the thread override like `!model`.
+The picker and `!model` only offer and accept models that every joined agent or team you may address can use under the [AI policy for chat](../ai-policy.md).
+Selection checks joined agents individually and configured teams as teams.
+An ad hoc team formed for a reply, even from mentions in the opening message, can refuse a model that each member may use separately.
+Choose a model with a tag all participating members allow.
 The picker works in encrypted and unencrypted rooms when at least one agent you may address is joined; teams alone do not qualify.
 It shows each model's key, display name, provider, model ID, icon, and [reasoning levels](#reasoning-levels), never API keys, hosts, local paths, or `extra_kwargs`.
 Catalogs with more than 256 models or over 64 KiB are not offered to the picker; `!model` still works.
@@ -1103,8 +1107,9 @@ Show or switch the model that the agents and teams you may address, and routing,
 !model reset
 ```
 
-`!model` and `!model list` show each thread override with the entities it applies to, plus the available model names.
-The override applies from the next message in the thread, and only to the entities whose `access` admits the user who set it in this room; every other entity keeps its own thread override or room-level model.
+`!model` and `!model list` report overrides for agents, teams, and routing you may address, including eligible workers that are not joined to the room.
+Available model names still depend on the joined responders you may address.
+The override applies from the next message in the thread to the agents, teams, and routing that your access and the chat policy permit, including eligible workers that are not joined to the room.
 During a configured team's turn, the team's thread override also applies to its member agents, because the team's `access` reaches them.
 `!model reset` removes the override only for the entities you may address.
 Other threads and rooms are unaffected.
@@ -1121,6 +1126,8 @@ Show or switch the default model for every agent and team, and for routing, in t
 ```
 
 `!room_model` and `!room_model list` show the current override and available model names to authorized room members.
+A room override must be allowed for chat by every joined responder and every responder configured for the room, including those the room admin cannot address.
+A delegated child that is neither joined nor configured for the room can still inherit that override and may need an explicit model its own chat policy allows.
 Setting and resetting require a Matrix room admin; other users get `❌ Room admin only.`
 `!room_model opus` sets the room's `model` [room setting](threads.md#room-settings) without modifying `config.yaml`, so it survives restarts and room-alias changes.
 When no MindRoom account in the room may send state events, the command changes nothing and answers `I need moderator rights in this room to change the room model.`
@@ -1147,10 +1154,12 @@ agents:
       - thread_model
 ```
 
-- `thread_model(action="list")` returns every configured model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
-- `thread_model(action="get")` returns an `overrides` map from each entity with an active thread override to its model, plus the available model names; an override naming a model since removed from `models` is ignored and reported under `stale_overrides`.
-- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown names with the available list.
+- `thread_model(action="list")` returns each selectable model name with its provider, model ID, and any `reasoning` block, and works outside a thread.
+- `thread_model(action="get")` reports active overrides for the entities the requester may address, including unjoined workers, in `overrides`, and reports overrides for removed models in `stale_overrides`.
+  Available model names still depend on the joined responders the requester may address.
+- `thread_model(action="switch", model_name=..., when=...)` accepts a configured model name or `name@level` and rejects unknown or disallowed choices without changing the saved override.
   `when` is `next-turn` (default), which keeps the current response on its model, or `after-toolcall`, which continues the current response with the new model after the tool call.
+  An immediate switch is refused if the model the reply would actually use, including a budget fallback, is not allowed for chat.
   In a team reply resumed after a tool approval, `after-toolcall` acts like `next-turn`.
 - `thread_model(action="reset")` removes the thread override so room-level selection applies again.
 

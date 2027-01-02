@@ -56,6 +56,7 @@ pkgs.mkShell {
       export PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
       export PUPPETEER_EXECUTABLE_PATH=${pkgs.chromium}/bin/chromium
       export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib pkgs.libx11 pkgs.libxtst ]}:$LD_LIBRARY_PATH"
+      export MINDROOM_VIDEO_DECODER_NIX_LIB_DIR="${pkgs.lib.makeLibraryPath [ pkgs.libseccomp ]}"
       echo "Linux Chromium available: $PUPPETEER_EXECUTABLE_PATH"
     ''}
 

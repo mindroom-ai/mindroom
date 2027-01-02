@@ -24,30 +24,6 @@ from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
 
 from mindroom import detached_run
 from mindroom import run_metadata_keys as keys
-from mindroom._headless_approvals import (
-    ApprovalHandler,
-    HeadlessApprovalDecision,
-    HeadlessApprovalRequest,
-    InlineApprovals,
-)
-from mindroom._headless_config import (
-    HeadlessConfigError,
-    build_ad_hoc_agent_config,
-    headless_storage,
-    load_and_check_plugins,
-    reachable_agents,
-    validate_config,
-    validated_config,
-)
-from mindroom._headless_gateway import agent_cli_scope, take_turn_readiness, take_turn_result_callback
-from mindroom._headless_team import run_detached_team
-from mindroom._headless_workflow import (
-    execute_tool_workflow,
-    execute_workflow,
-    prepare_workflow_job,
-    recover_tool_workflows,
-    workflow_problems,
-)
 from mindroom.agent_loop.model_loop import (
     ContinueText,
     EndRun,
@@ -82,6 +58,30 @@ from mindroom.delegation.lifecycle import detached_child_run_scope, running_chil
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.headless_runtime.approvals import (
+    ApprovalHandler,
+    HeadlessApprovalDecision,
+    HeadlessApprovalRequest,
+    InlineApprovals,
+)
+from mindroom.headless_runtime.config import (
+    HeadlessConfigError,
+    build_ad_hoc_agent_config,
+    headless_storage,
+    load_and_check_plugins,
+    reachable_agents,
+    validate_config,
+    validated_config,
+)
+from mindroom.headless_runtime.gateway import agent_cli_scope, take_turn_readiness, take_turn_result_callback
+from mindroom.headless_runtime.team import run_detached_team
+from mindroom.headless_runtime.workflow import (
+    execute_tool_workflow,
+    execute_workflow,
+    prepare_workflow_job,
+    recover_tool_workflows,
+    workflow_problems,
+)
 from mindroom.history.run_checkpoint import recover_failed_run
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.turn_recorder import TurnRecorder
@@ -89,7 +89,6 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.hooks.registry import HookRegistryState
-from mindroom.http_pool import runtime_http_pool
 from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
@@ -105,6 +104,7 @@ from mindroom.orchestration.agent_state_migration import (
     migrate_agent_state,
     needs_agent_state_migration,
 )
+from mindroom.outbound_http.pool import runtime_http_pool
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
@@ -144,11 +144,11 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from mindroom._headless_config import ValidatedConfig
     from mindroom.agent_loop.build import InlineToolApproval
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.headless_runtime.config import ValidatedConfig
     from mindroom.hooks.types import HookCallback
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord

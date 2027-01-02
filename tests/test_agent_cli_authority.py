@@ -44,6 +44,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit, PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.access_schema_support import (
     OBSERVER_USER_ID,
@@ -53,6 +54,7 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _matrix_room
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     settled_receipt,
@@ -83,6 +85,7 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
         env_path=tmp_path / ".env",
         storage_root=tmp_path / "storage",
         control_state_root=tmp_path / "control",
+        process_env={"MATRIX_HOMESERVER": "https://example.test"},
     )
     config = bind_runtime_paths(
         Config(
@@ -95,18 +98,21 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
     orchestrator = None
     if cli_registry is not None:
         orchestrator = SimpleNamespace(config=config, agent_cli_registry=cli_registry, budgets=None)
+    room_id, requester = "!room-a:example.test", "@alice:example.test"
+    account = "@mindroom_helper:example.test"
+    room = _matrix_room(room_id, account, user_ids=(account, requester))
     return replace(
         make_test_tool_runtime_context(
             agent_name="helper",
             target=MessageTarget(
-                room_id="!room-a:example.test",
+                room_id=room_id,
                 source_thread_id="$thread:example.test",
                 resolved_thread_id="$thread:example.test",
                 reply_to_event_id="$reply:example.test",
                 session_id="session-1",
             ),
-            requester_id="@alice:example.test",
-            client=SimpleNamespace(),
+            requester_id=requester,
+            client=SimpleNamespace(user_id=account, rooms={room_id: room}),
             config=config,
             runtime_paths=runtime_paths_for(config),
             relations=make_relation_lookup(),
@@ -286,6 +292,35 @@ async def test_a_closed_response_owner_is_freed_without_a_garbage_collection(tmp
     with gc_paused():
         del owner, catalog
         assert [reference() for reference in released] == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_cli_authorization_releases_retired_catalogs_while_the_response_stays_live(tmp_path: Path) -> None:
+    """Authorizing a prepared tool must not keep earlier attempts' catalogs alive after rebind."""
+    runtime = _runtime_context(tmp_path)
+    runtime = replace(runtime, orchestrator=ready_runtime(runtime.config, runtime.runtime_paths))
+
+    def calculate() -> str:
+        return "42"
+
+    toolkit = adapt_toolkit(Toolkit(name="calculator", tools=[calculate]), key="calculator")
+    key = ToolKey("calculator", "calculate")
+    with gc_paused():
+        async with response_cli_lifetime() as lifetime:
+            catalog = _catalog(runtime)
+            await catalog.prepare([toolkit])
+            owner = _bound_owner(catalog, lifetime, tmp_path)
+            await owner.authorize_prepared_read(key)
+
+            for _ in range(2):
+                retired = weakref.ref(catalog)
+                await lifetime.retire_attempt()
+                catalog = _catalog(runtime)
+                await catalog.prepare([toolkit])
+                assert _bound_owner(catalog, lifetime, tmp_path) is owner
+                await owner.authorize_prepared_read(key)
+                assert retired() is None
 
 
 @pytest.mark.parametrize(

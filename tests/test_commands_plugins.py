@@ -20,14 +20,13 @@ from mindroom.commands.parsing import CommandType, builtin_command_specs, comman
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.plugin_api import CommandContext, command
 from mindroom.reply_lifecycle import WriteStage
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.thread_utils import has_multiple_non_agent_users_in_thread
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
@@ -45,6 +44,7 @@ from tests.test_turns_focused import (
     _build_harness,
     _entity_user_id,
     _joined_room,
+    _obligation_runner,
     _room_with_members,
     _serve_conversation,
     _serve_degraded_history,
@@ -382,6 +382,11 @@ async def record(ctx: CommandContext) -> str:
             _inbound_event(room.room_id, source, EventKind.MESSAGE, EventClass.ACTIONABLE),
         )
 
+    first_dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    first_dispatcher.release_turn_replay()
+    pending_command = await harness.journal_principal.load_event(event.event_id)
+    assert pending_command is not None
+
     async def fail_send(_request: SendTextRequest) -> None:
         return None
 
@@ -389,7 +394,7 @@ async def record(ctx: CommandContext) -> str:
         patch.object(harness.gateway, "send_text", new=fail_send),
         pytest.raises(RuntimeError, match="did not return a Matrix event ID"),
     ):
-        await harness.deliver(room, event)
+        await first_dispatcher._run_event(pending_command)
     pending = await harness.turn_store.get_turn_record(event.event_id)
     assert pending is not None
     assert pending.command_execution_started
@@ -401,8 +406,6 @@ async def record(ctx: CommandContext) -> str:
     publish_plugins(prepare_plugins(config, paths))
     restarted = _build_harness(config, tmp_path)
     restarted.runtime.orchestrator.journal_store = restarted.journal_store
-    assert await restarted.journal_principal.is_pending(older.event_id)
-    assert await restarted.journal_principal.is_pending(event.event_id)
     assert await restarted.journal_store.room_event_owner(room.room_id, event.event_id, "command") is not None
     if history_degraded:
         _serve_degraded_history(restarted)
@@ -420,11 +423,20 @@ async def record(ctx: CommandContext) -> str:
             ],
         )
 
-    with turn_dispatch_recovery_scope(active=True):
-        await restarted.deliver(room, older)
-        await restarted.deliver(room, event)
-    assert len(restarted.gate_batches) == 1
-    assert len(restarted.runner.requests) == 1
+    dispatcher = _obligation_runner(restarted, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    dispatcher.release_turn_replay()
+    pending_older = await restarted.journal_principal.load_event(older.event_id)
+    assert pending_older is not None
+    await dispatcher._run_event(pending_older)
+    await restarted.gate.drain_all()
+    await restarted.runner.settle_inbox_responses()
+    assert await restarted.journal_principal.is_pending(event.event_id)
+    assert [request.prompt for request in restarted.runner.requests] == [older.body]
+
+    await dispatcher.drain_once()
+
+    [batch] = restarted.gate_batches
+    assert batch.handled_turn.source_event_ids == (older.event_id,)
     assert restarted.ignored_dispatch_sources == []
     assert [sent.response_text for sent in restarted.gateway.sent] == ["record this: saved"]
     assert (paths.storage_root / "plugins" / "counter" / "calls").read_text().splitlines() == [_SENDER]
@@ -432,6 +444,35 @@ async def record(ctx: CommandContext) -> str:
         older.event_id,
         event.event_id,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("park_before_release", [False, True], ids=["already-released", "parked-before-release"])
+async def test_unclaimed_slash_is_conversation(config: Config, tmp_path: Path, *, park_before_release: bool) -> None:
+    """An unknown plugin spelling is not a recovered command without its room/event claim."""
+    harness = _build_harness(config, tmp_path)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
+    room = _room_with_members(config, "general")
+    event = _text_event("/log-it this", thread_id=_THREAD_ROOT)
+    dispatcher = _obligation_runner(harness, matrix_user_id=room.own_user_id, entity_name="general", room=room)
+    if not park_before_release:
+        dispatcher.release_turn_replay()
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    assert not await harness.policy.has_command_claim(room.room_id, event.event_id)
+    if park_before_release:
+        queued = await harness.journal_principal.load_event(event.event_id)
+        assert queued is not None
+        assert not await dispatcher._run_event(queued)
+        assert await harness.journal_principal.is_pending(event.event_id)
+        assert not harness.gate_batches
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
+
+    assert [request.prompt for request in harness.runner.requests] == [event.body]
+    assert not harness.gateway.sent
+    assert not await harness.policy.has_command_claim(room.room_id, event.event_id)
+    assert await harness.turn_store.is_handled(room.room_id, event.event_id)
 
 
 @pytest.mark.asyncio

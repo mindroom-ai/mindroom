@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import interactive
 from mindroom import streaming as streaming_mod
@@ -31,6 +32,7 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.large_messages import _oversized_nonterminal_streaming_edit_next_allowed_at
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING
@@ -733,6 +735,135 @@ async def test_stream_reuses_markdown_without_reusing_delivery_metadata(config: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefix", "name", "second_marker", "replaces_text", "full_render"),
+    [
+        pytest.param("", "read_file", "🔧 `search-2` [2] ⏳", False, False, id="canonical-calls-only"),
+        pytest.param("Checking.\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, False, id="canonical-intro"),
+        pytest.param("[1]: https://example.org\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="reference"),
+        pytest.param("```text\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="open-fence"),
+        pytest.param("<div>Inside HTML\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="mixed-html"),
+        pytest.param("Ask @helper.\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="mention"),
+        pytest.param("Status **update**.\n\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="mixed-markdown"),
+        pytest.param("Checking.\r\n\r\n", "read_file", "🔧 `search-2` [2] ⏳", False, True, id="crlf"),
+        pytest.param("", "read<&", "🔧 `search-2` [2] ⏳", False, True, id="noncanonical-name"),
+        pytest.param("", "read_file", "🔧 `search-2` [02] ⏳", False, True, id="noncanonical-label"),
+        pytest.param("", "read_file", "🔧 `search-2` [2]", False, True, id="pending-mismatch"),
+        pytest.param("", "read_file", "🔧 `search-2` [2] ⏳\n\nDone.", False, True, id="trailing-prose"),
+        pytest.param("Checking.\n\n", "read_file", "🔧 `search-2` [2] ⏳", True, True, id="replacement"),
+    ],
+)
+async def test_stream_marker_markdown_preserves_full_render(
+    config: Config,
+    prefix: str,
+    name: str,
+    second_marker: str,
+    *,
+    replaces_text: bool,
+    full_render: bool,
+) -> None:
+    """Only exact ordered marker paragraphs can avoid rendering the complete Markdown document."""
+    paths = runtime_paths_for(config)
+    stream = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
+        config=config,
+        runtime_paths=paths,
+        replaces_text=replaces_text,
+        **reply_hooks(),
+    )
+    stream.accumulated_text = f"{prefix}🔧 `{name}` [1]\n\n{second_marker}"
+    stream.tool_trace = [
+        ToolTraceEntry(type="tool_call_completed", tool_name=name, result_preview="ok"),
+        ToolTraceEntry(type="tool_call_started", tool_name="search-2"),
+    ]
+
+    with patch.object(stream, "_render_markdown", wraps=stream._render_markdown) as render:
+        prepared = await stream._prepare_delivery_async(allow_empty_progress=False)
+
+    assert prepared is not None
+    legacy = format_message_with_mentions(config, paths, prepared.display_text, tool_trace=stream.tool_trace)
+    assert prepared.content["body"] == legacy["body"]
+    assert prepared.content["formatted_body"] == legacy["formatted_body"]
+    assert prepared.content[_TOOL_TRACE_KEY] == legacy[_TOOL_TRACE_KEY]
+    assert prepared.content.get("m.mentions") == legacy.get("m.mentions")
+    if full_render:
+        render.assert_called_once()
+        assert second_marker in render.call_args.args[0]
+    elif prefix:
+        render.assert_called_once_with(prefix.rstrip("\n"))
+    else:
+        render.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_marker_progress_checks_oversized_cooldown_after_rendering(config: Config) -> None:
+    """Marker formatting must not move the gate or block a forced or now-small edit."""
+    gateway = _FakeGateway()
+    stream = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve("!test:localhost", None, "$request", room_mode=True),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        event_id="$marker_reply",
+        **gateway.hooks(),
+    )
+    client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
+    markers = "\n\n".join(f"🔧 `inspect` [{i}]" for i in range(1, 25))
+    stream.tool_trace = [
+        ToolTraceEntry(type="tool_call_completed", tool_name="inspect", result_preview="x" * 1400) for _ in range(24)
+    ]
+    now = 100.0
+    key = (stream.room_id, "$marker_reply")
+    prepare = streaming_mod._prepare_delivery_from_snapshot
+
+    def prepare_across_expiry(
+        snapshot: streaming_mod._StreamingDeliverySnapshot,
+    ) -> streaming_mod._PreparedStreamingDelivery:
+        nonlocal now
+        prepared = prepare(snapshot)
+        now = _oversized_nonterminal_streaming_edit_next_allowed_at[key]
+        return prepared
+
+    with (
+        patch("mindroom.matrix.large_messages.monotonic", side_effect=lambda: now),
+        patch("mindroom.streaming.edit_message_result", new=gateway.edit),
+    ):
+        stream.accumulated_text = f"Checking.\n\n{markers}"
+        assert await stream._send_or_edit_message(client)
+        deadline = _oversized_nonterminal_streaming_edit_next_allowed_at[key]
+        now = deadline - 0.01
+
+        stream.accumulated_text = f"Waiting.\n\n{markers}"
+        capture = asyncio.get_running_loop().create_future()
+        assert await stream._send_or_edit_message(client, capture_completions=(capture,))
+        assert capture.done()
+        assert capture.result() is None
+        assert len(gateway.ops) == 1
+
+        stream.accumulated_text = f"Paused.\n\n{markers}"
+        assert await stream._send_or_edit_message(client, force_nonterminal_delivery=True)
+        assert _oversized_nonterminal_streaming_edit_next_allowed_at[key] == deadline
+
+        stream.accumulated_text = f"Resumed.\n\n{markers}"
+        with patch.object(streaming_mod, "_prepare_delivery_from_snapshot", new=prepare_across_expiry):
+            assert await stream._send_or_edit_message(client)
+        assert _oversized_nonterminal_streaming_edit_next_allowed_at[key] > now
+
+        stream.accumulated_text = "Short replacement."
+        stream.tool_trace = []
+        assert await stream._send_or_edit_message(client)
+
+    assert [op.content["body"].split("\n", 1)[0] for op in gateway.ops] == [
+        "Checking.",
+        "Paused.",
+        "Resumed.",
+        "Short replacement.",
+    ]
+    assert stream.completion().acknowledged_body == "Short replacement."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["text", "mention_config"])
 async def test_stream_rerenders_changed_markdown(config: Config, change: str) -> None:
     """Reuse must not retain old text or old mention display names after config changes."""
@@ -1038,6 +1169,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         yield  # pragma: no cover
 
     with (
+        capture_logs() as logs,
         patch("mindroom.streaming.edit_message_result", new=gateway.edit),
         pytest.raises(StreamingDeliveryError if terminal == "error" else asyncio.CancelledError) as raised,
     ):
@@ -1056,6 +1188,11 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
     if terminal == "error":
         assert isinstance(raised.value, StreamingDeliveryError)
         assert str(raised.value.error) == "Provider failed"
+        [failure] = [event for event in logs if event["event"] == "Streaming response failed"]
+        assert failure["error_type"] == "RuntimeError"
+        assert failure["error_frames"]
+        assert "exc_info" not in failure
+        assert str(raised.value.error) not in repr(failure)
     else:
         assert raised.value.args == (_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
     assert gateway.ops == []

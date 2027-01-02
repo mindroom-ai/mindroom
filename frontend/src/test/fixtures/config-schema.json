@@ -356,6 +356,19 @@
             "explicit_empty": true
           }
         },
+        "log_llm_requests": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "False omits this agent's LLM and tool debug payloads; true or null follows global logging",
+          "title": "Log Llm Requests"
+        },
         "cheap_model": {
           "anyOf": [
             {

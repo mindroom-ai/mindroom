@@ -32,6 +32,7 @@ The session volume cannot be the main storage root, contain a worker-writable tr
 ### Backups
 
 Back up the whole storage directory, and keep `tracking/` on persistent storage.
+If `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` is set, for example in the `.env` that `mindroom config init` writes, back it up too: saved credentials cannot be read without it.
 When `MINDROOM_SESSION_STORAGE_PATH` is set in a container, mount that path on persistent storage and back it up too.
 The [conversation storage v2 upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-conversation-storage-v2) cover the `<name>.db.pre-storage-v2` backups it leaves beside each conversation database and what a database restored from a backup taken before that upgrade needs when it converts again.
 The [one-owner upgrade notes](https://docs.mindroom.chat/deployment/upgrades/#upgrading-to-one-owner-per-conversation-database) cover the `<name>.db.pre-storage-v4` backups that upgrade leaves.
@@ -46,6 +47,10 @@ If an upgraded MindRoom release requires session columns that an agent's or team
 The archive is kept intact for inspection or manual recovery; back it up and delete it when you no longer need it.
 
 ## PostgreSQL for sessions and workflows
+
+SQLite suits a single local runtime with light traffic.
+If many conversations write at once and replies slow down, try PostgreSQL for sessions.
+A remote database adds network round trips that can offset any gains, so test with your own database before switching.
 
 Install the `postgres` extra and set a PostgreSQL connection URL in `MINDROOM_DATABASE_URL` in the runtime environment or in the `.env` next to `config.yaml`.
 Selecting `postgres` without a usable URL prevents MindRoom from starting.

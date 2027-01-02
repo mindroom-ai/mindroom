@@ -15,7 +15,7 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.config.ai_policy import AIPurpose
@@ -31,11 +31,12 @@ __all__ = [
     "check_tool_allowed",
     "current_ai_policy_scope",
     "entity_ai_policy_scope",
+    "immediate_switch_models",
     "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
-    "model_tags",
     "narrowed_ai_policy",
+    "payload_logging_opted_out",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
@@ -44,6 +45,8 @@ __all__ = [
     "require_tool_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
+    "retained_model_tags",
+    "selectable_models",
     "subagent_ai_policy_scope",
     "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
@@ -118,6 +121,24 @@ def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str]
     return intersect_allowlists(*(config.agents[name].allow_ai_tags for name in names if name in config.agents))
 
 
+def payload_logging_opted_out(
+    config: Config,
+    live: Config,
+    agent_name: str | None,
+    *,
+    bound: AIPolicyScope | None = None,
+) -> bool:
+    """Honor the active and bound principals before falling back to a named agent or team."""
+    names = tuple(name for scope in (current_ai_policy_scope(), bound) if scope for name in scope.principals)
+    if not names and agent_name is not None:
+        team = live.teams.get(agent_name) or config.teams.get(agent_name)
+        names = tuple(team.agents) if team is not None else (agent_name,)
+    return any(
+        agent.log_llm_requests is False if (agent := live.agents.get(name)) is not None else name in config.agents
+        for name in names
+    )
+
+
 def refresh_active_ai_policy_scope(config: Config) -> _Scope:
     """Narrow the active execution using its principals' live caps without widening the outer scope."""
     if (scope := current_ai_policy_scope()) is None or not scope.principals:
@@ -133,13 +154,18 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
 
 
 @contextmanager
-def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+def _without_active_ai_policy_scope() -> Iterator[None]:
     token = _POLICY_SCOPE.set(None)
     try:
-        with agent_ai_policy_scope(config, agent_name):
-            yield
+        yield
     finally:
         _POLICY_SCOPE.reset(token)
+
+
+@contextmanager
+def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+    with _without_active_ai_policy_scope(), agent_ai_policy_scope(config, agent_name):
+        yield
 
 
 def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> _Scope:
@@ -370,10 +396,22 @@ def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
     return llm is not None and not extract_tags.isdisjoint(retained_destination(llm, live.memory.llm).tags)
 
 
-def model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]:
+def _model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]:
     """Return a configured model's tags; reasoning levels inherit their base model's tags."""
     model = models.get(model_name.partition("@")[0])
     return () if model is None else tuple(model.tags)
+
+
+def retained_model_tags(config: Config, live: Config, model_name: str) -> tuple[str, ...]:
+    """Return pinned model tags still attested by the same destination in the live configuration."""
+    tags = _model_tags(config.models, model_name)
+    if live is config:
+        return tags
+    base = model_name.partition("@")[0]
+    pinned, current = config.models.get(base), live.models.get(base)
+    if pinned is None or current is None or pinned.configured_destination() != current.configured_destination():
+        return ()
+    return tuple(tag for tag in tags if tag in current.tags)
 
 
 def is_model_allowed(
@@ -385,7 +423,45 @@ def is_model_allowed(
 ) -> bool:
     """Return whether this model is allowed for the purpose."""
     accepted = allowed_tags(policy, purpose)
-    return accepted is None or not accepted.isdisjoint(model_tags(models, model_name))
+    return accepted is None or not accepted.isdisjoint(_model_tags(models, model_name))
+
+
+def selectable_models(
+    config: Config,
+    entities: Iterable[str],
+    *,
+    candidates: Iterable[str] | None = None,
+) -> frozenset[str]:
+    """Offer base aliases allowed for chat by every affected entity, independently of the current turn."""
+    with _without_active_ai_policy_scope():
+        allowed = {
+            name
+            for name in (config.models if candidates is None else candidates)
+            if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+        }
+        for entity in entities:
+            with entity_ai_policy_scope(config, entity):
+                allowed = {
+                    name for name in allowed if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+                }
+    return frozenset(allowed)
+
+
+def immediate_switch_models(pinned: Config, live: Config, entity: str, candidates: Iterable[str]) -> frozenset[str]:
+    """Filter retained routes by both configs and the running turn's scope, not live alias availability."""
+    # A materialized team already bound its participants, which may differ from the pinned roster.
+    scope = current_ai_policy_scope()
+    bind_entity = entity not in pinned.teams or scope is None or not scope.principals
+    binding = entity_ai_policy_scope(pinned, entity) if bind_entity else rebind_ai_policy_scope(None)
+    with binding, refresh_active_ai_policy_scope(live):
+        accepted = allowed_tags(live.ai_policy, "chat")
+        return frozenset(
+            name
+            for name in candidates
+            if name in pinned.models
+            if is_model_allowed(pinned.ai_policy, pinned.models, name, purpose="chat")
+            if accepted is None or not accepted.isdisjoint(retained_model_tags(pinned, live, name))
+        )
 
 
 def check_tool_allowed(

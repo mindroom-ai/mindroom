@@ -25,7 +25,6 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -3872,10 +3871,10 @@ class TestDeferralOwnership:
 
     async def test_interactive_reaction_replay_waits_for_fleet_recovery(self, alice: PrincipalStore) -> None:
         """A claimed selection needs the same startup boundary as the turn it resumes."""
-        recovered: list[bool] = []
+        recovered: list[str] = []
 
-        async def on_reaction(_room: nio.MatrixRoom, _event: nio.Event) -> TurnDispatchOutcome:
-            recovered.append(turn_dispatch_recovery_active())
+        async def on_reaction(_room: nio.MatrixRoom, event: nio.Event) -> TurnDispatchOutcome:
+            recovered.append(event.event_id)
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
 
         dispatcher = self._dispatcher(alice)
@@ -3887,10 +3886,11 @@ class TestDeferralOwnership:
 
         assert await dispatcher._run_event(reaction) is False
         assert recovered == []
+        assert await alice.is_pending(reaction.event_id)
 
-        dispatcher.release_turn_replay()
-        assert await dispatcher._run_event(reaction) is True
-        assert recovered == [True]
+        await dispatcher.drain_once()
+        assert recovered == [reaction.event_id]
+        assert not await alice.is_pending(reaction.event_id)
 
     async def test_a_source_the_coalescing_gate_still_holds_is_owned(self, alice: PrincipalStore) -> None:
         """A batch still debouncing has no turn claim yet, and is not abandoned."""
@@ -5441,7 +5441,6 @@ class TestScheduleTriggerDispatch:
         handled: list[nio.Event] = []
 
         async def on_message(_room: nio.MatrixRoom, message: nio.Event) -> TurnDispatchOutcome:
-            assert turn_dispatch_recovery_active()
             handled.append(message)
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
 

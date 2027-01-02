@@ -152,7 +152,7 @@ def _on_the_wire(client: AsyncMock) -> dict[str, Any]:
     return client.room_send.await_args.kwargs["content"]
 
 
-def _readers(message: ResolvedVisibleMessage) -> list[object]:
+def _readers(message: ResolvedVisibleMessage, context: ToolRuntimeContext) -> list[object]:
     """Return what the readers of a sent reply make of it: model context, judges, summaries, the read tool."""
     return [
         message.body,
@@ -160,7 +160,7 @@ def _readers(message: ResolvedVisibleMessage) -> list[object]:
         _context_body_from_visible_message(message, response_sender_id=None),
         message_judgment_text(message),
         body_without_tool_markers(message.body, message.content),
-        json.dumps(_message_payload(message, trusted_sender_ids=frozenset()), sort_keys=True),
+        json.dumps(_message_payload(message, context, trusted_sender_ids=frozenset()), sort_keys=True),
     ]
 
 
@@ -919,13 +919,13 @@ async def test_an_edit_that_only_fits_without_its_markers_is_sized_with_them() -
 
 
 @pytest.mark.parametrize("case", _SENT_CASES, ids=[case["name"] for case in _SENT_CASES])
-def test_reading_what_was_sent_gives_the_reply_back_exactly(case: dict[str, Any]) -> None:
+def test_reading_what_was_sent_gives_the_reply_back_exactly(case: dict[str, Any], runtime: ToolRuntimeContext) -> None:
     """Restored content is the built reply itself, so every reader reads what it always read."""
     sent, wire = _sent(case), _wire(case)
 
     assert tool_markers_in_text(wire) == sent
     assert tool_markers_in_text(sent) is sent
-    assert _readers(_message(tool_markers_in_text(wire))) == _readers(_message(sent))
+    assert _readers(_message(tool_markers_in_text(wire)), runtime) == _readers(_message(sent), runtime)
 
 
 _INTERNAL_USER = "@mindroom_user:localhost"

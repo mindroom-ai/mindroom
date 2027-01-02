@@ -23,13 +23,13 @@ from graphiti_core import Graphiti
 from graphiti_core.driver.relate import RelateStore, Vector
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
 from graphiti_core.driver.relate._session._store import StoreState
+from graphiti_core.driver.relate.operations.entity_edge_ops import RelateEntityEdgeOperations
 from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
 from graphiti_core.prompts.dedupe_nodes import NodeResolutions
 from graphiti_core.prompts.extract_edges import ExtractedEdges
 from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEntities
-from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
 from graphiti_core.utils.maintenance import edge_operations
 from structlog.testing import capture_logs
@@ -152,12 +152,12 @@ async def _seed_fact(
             for index in range(seen)
         ]
         for episode in episodes:
-            await episode.save(driver)
+            await driver.episode_node_ops.save(driver, episode)
         alice = EntityNode(name="Alice", group_id=scope.graph_name, summary="Alice leads Project Atlas.")
         atlas = EntityNode(name="Project Atlas", group_id=scope.graph_name, summary="A data platform project.")
         for node in (alice, atlas):
             await node.generate_name_embedding(embedder)
-            await node.save(driver)
+            await driver.entity_node_ops.save(driver, node)
         edge = EntityEdge(
             source_node_uuid=alice.uuid,
             target_node_uuid=atlas.uuid,
@@ -170,7 +170,7 @@ async def _seed_fact(
             invalid_at=invalid_at,
         )
         await edge.generate_embedding(embedder)
-        await edge.save(driver)
+        await driver.entity_edge_ops.save(driver, edge)
         return edge.uuid
 
     return await graph_store._run_scoped(scope, seed)
@@ -248,7 +248,7 @@ def test_search_query_cleans_ansi_quickly(query: str, expected: str) -> None:
 async def test_search_ignores_queries_without_words(store: GraphitiStore, query: str) -> None:
     """Punctuation does not trigger a match-all BM25 query or an embedding request."""
     await _seed_fact(store, ALPHA, fact="Alice leads Project Atlas", source_description="conversation: a", valid_at=JAN)
-    with patch.object(Graphiti, "search_", side_effect=AssertionError("must not search without words")):
+    with patch.object(Graphiti, "search", side_effect=AssertionError("must not search without words")):
         assert await store.search_facts(ALPHA, query, limit=5) == []
         assert await store.entity(ALPHA, query) is None
 
@@ -379,7 +379,7 @@ async def test_episode_batches_missing_embeddings_before_the_write(store: Graphi
             patch.object(graphiti.embedder, "create", side_effect=AssertionError("unexpected single embedding")),
             patch.object(graphiti.embedder, "create_batch", return_value=[vectors[i] for i in (0, 2, 3, 5)]) as batch,
         ):
-            await graphiti._process_episode_data(episode, nodes, edges, JAN, group_id)
+            await graphiti._process_episode_data(episode, nodes, edges, JAN, group_id, clients=graphiti.clients)
 
         batch.assert_awaited_once_with(["Project Atlas", "Project Orion", "Alice leads Atlas", "Alice reviews Orion"])
         begin.assert_called_once_with()
@@ -461,7 +461,7 @@ async def test_ingestion_invalidates_a_bm25_hit_without_blocking_exact_lookups(s
             resume_embedding.set()
 
     async def read(graphiti: Graphiti) -> EntityEdge:
-        return await EntityEdge.get_by_uuid(graphiti.driver, fact_id)
+        return await graphiti.edges.entity.get_by_uuid(fact_id, scope.graph_name)
 
     assert (await store._run_scoped(scope, read)).invalid_at == MAR
 
@@ -529,11 +529,11 @@ async def _seed_entity(
             await node.generate_name_embedding(graphiti.embedder)
         else:
             node.name_embedding = name_embedding
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)
         for index in range(facts):
             other = EntityNode(name=f"Counterpart {index}", group_id=scope.graph_name)
             await other.generate_name_embedding(graphiti.embedder)
-            await other.save(driver)
+            await driver.entity_node_ops.save(driver, other)
             edge = EntityEdge(
                 source_node_uuid=node.uuid,
                 target_node_uuid=other.uuid,
@@ -545,7 +545,7 @@ async def _seed_entity(
                 valid_at=JAN,
             )
             await edge.generate_embedding(graphiti.embedder)
-            await edge.save(driver)
+            await driver.entity_edge_ops.save(driver, edge)
         return node.uuid
 
     return await graph_store._run_scoped(scope, seed)
@@ -555,11 +555,7 @@ async def _search_ranking(graph_store: GraphitiStore, scope: GraphScope, query: 
     """The names Graphiti's hybrid search ranks for ``query``, best first, as a lookup without an exact name sees them."""
 
     async def search(graphiti: Graphiti) -> list[str]:
-        results = await graphiti.search_(
-            query,
-            config=NODE_HYBRID_SEARCH_RRF.model_copy(update={"limit": 5}),
-            group_ids=None,
-        )
+        results = await graphiti.search(query, scope="nodes", group_ids=[scope.graph_name], limit=5)
         return [node.name for node in results.nodes]
 
     return await graph_store._run_scoped(scope, search)
@@ -702,7 +698,7 @@ async def _seed_edge(
                 content=fact,
                 valid_at=JAN,
             )
-            await episode.save(driver)
+            await driver.episode_node_ops.save(driver, episode)
             episodes.append(episode.uuid)
         edge = EntityEdge(
             source_node_uuid=source_uuid,
@@ -715,7 +711,7 @@ async def _seed_edge(
             valid_at=JAN,
         )
         await edge.generate_embedding(graphiti.embedder)
-        await edge.save(driver)
+        await driver.entity_edge_ops.save(driver, edge)
         return edge.uuid
 
     return await graph_store._run_scoped(scope, seed)
@@ -843,11 +839,16 @@ async def test_a_fact_added_to_the_duplicate_during_a_merge_moves_too(store: Gra
     ali = await _seed_entity(store, ALPHA, "Ali")
     acme = await _seed_entity(store, ALPHA, "Acme")
     await _seed_edge(store, ALPHA, ali, acme, "Ali chairs the Acme board")
-    load = EntityEdge.load_fact_embedding
+    load = RelateEntityEdgeOperations.load_embeddings
     ingested: list[str] = []
 
-    async def load_while_ingesting(edge: EntityEdge, driver: GraphDriver) -> None:
-        await load(edge, driver)
+    async def load_while_ingesting(
+        ops: RelateEntityEdgeOperations,
+        driver: GraphDriver,
+        edge: EntityEdge,
+        group_id: str,
+    ) -> None:
+        await load(ops, driver, edge, group_id)
         if not ingested:
             # What ingestion saves when an episode resolves a new fact against the duplicate.
             new = EntityEdge(
@@ -861,10 +862,10 @@ async def test_a_fact_added_to_the_duplicate_during_a_merge_moves_too(store: Gra
                 valid_at=MAR,
                 fact_embedding=[1.0] * 32,
             )
-            await new.save(driver)
+            await driver.entity_edge_ops.save(driver, new)
             ingested.append(new.uuid)
 
-    with patch.object(EntityEdge, "load_fact_embedding", load_while_ingesting):
+    with patch.object(RelateEntityEdgeOperations, "load_embeddings", load_while_ingesting):
         merged = await store.merge_entities(ALPHA, ali, alice)
 
     assert merged == _MergedEntities(duplicate="Ali", into="Alice Smith", moved_facts=2)
@@ -1201,7 +1202,9 @@ async def test_extraction_goes_to_the_owners_loop_whoever_calls_first(store: Gra
 
     graphiti = await _opened_client(store, ALPHA)
 
-    assert graphiti.llm_client._runtime_loop is asyncio.get_running_loop()
+    llm = graphiti.llm_client
+    assert isinstance(llm, MindRoomLLMClient)
+    assert llm._runtime_loop is asyncio.get_running_loop()
 
 
 @pytest.mark.asyncio
@@ -1246,6 +1249,7 @@ import asyncio
 import sys
 from contextlib import asynccontextmanager
 from mindroom.config.main import Config
+from mindroom.knowledge_graph.scope import GraphScope
 from mindroom.knowledge_graph.store import GraphitiStore
 
 class ClientReached(Exception):
@@ -1259,7 +1263,8 @@ async def client(self, scope):
 
 GraphitiStore._graphiti_client = client
 store = GraphitiStore(Config, None, None)
-for call in (store.search_facts(None, "q", 1), store.entity(None, "n"), store.add_episode(None, None, None)):
+scope = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
+for call in (store.search_facts(scope, "q", 1), store.entity(scope, "n"), store.add_episode(scope, None, None)):
     try:
         asyncio.run(call)
     except ClientReached:
@@ -1284,7 +1289,7 @@ async def test_lazy_loading_rejects_an_incompatible_relate_version(
     monkeypatch.syspath_prepend(str(dist_info.parent))
     store._runtime_paths = replace(store._runtime_paths, process_env={"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"})
 
-    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.5\.0\)"):
+    with pytest.raises(ImportError, match=r"relate-db 1\.6\.0 \(needs ==1\.7\.0\)"):
         await store.delete_fact(ALPHA, "missing")
 
 
@@ -1354,7 +1359,7 @@ async def test_pool_evicts_idle_lru_handles_but_not_borrowed_ones(store: Graphit
             # Alpha is older but still borrowed, so the waiter must evict Gamma.
             reopened_beta = await waiting
             assert _native(gamma).state is StoreState.CLOSED
-            assert (await EntityNode.get_by_uuid(held.driver, alpha_id)).name == "Alice"
+            assert (await held.nodes.entity.get_by_uuid(alpha_id, ALPHA.graph_name)).name == "Alice"
         return reopened_beta
 
     with patch.object(store_module, "_MAX_OPEN_GRAPHS", 2):
@@ -1629,10 +1634,14 @@ async def test_episodes_of_two_graphs_extracted_at_once_stay_apart(store: Graphi
     assert list(alpha.values()) == ["alpha"]
     assert list(beta.values()) == ["beta"]
 
-    async def episodes_by_uuid(graphiti: Graphiti) -> set[tuple[str, str]]:
-        nodes = await EpisodicNode.get_by_uuids(graphiti.driver, [*alpha, *beta])
+    async def episodes_by_uuid(graphiti: Graphiti, group_id: str) -> set[tuple[str, str]]:
+        nodes = await graphiti.nodes.episode.get_by_uuids([*alpha, *beta], group_id)
         return {(node.name, node.group_id) for node in nodes}
 
-    assert await store._run_scoped(ALPHA, episodes_by_uuid) == {("alpha", ALPHA.graph_name)}
-    assert await store._run_scoped(BETA, episodes_by_uuid) == {("beta", BETA.graph_name)}
+    assert await store._run_scoped(ALPHA, lambda graphiti: episodes_by_uuid(graphiti, ALPHA.graph_name)) == {
+        ("alpha", ALPHA.graph_name),
+    }
+    assert await store._run_scoped(BETA, lambda graphiti: episodes_by_uuid(graphiti, BETA.graph_name)) == {
+        ("beta", BETA.graph_name),
+    }
     assert charged == {"alpha": {"!r:$alpha"}, "beta": {"!r:$beta"}}

@@ -26,10 +26,18 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import (
+    MID_TURN_MODE_KEY,
+    ORIGINAL_SENDER_KEY,
+    ROUTER_AGENT_NAME,
+    SOURCE_KIND_KEY,
+    SUBMISSION_CONTENT_KEY,
+)
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -44,19 +52,21 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.message_builder import silent_wake_extra_content
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     REASONING_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
+    SENDER_AUTHORED_HANDOFF_KEY,
     STREAM_STATUS_KEY,
 )
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
-from mindroom.routing_judgment import ResponderSelection
+from mindroom.router.judgment import ResponderSelection
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
@@ -405,6 +415,48 @@ def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
 
 
+async def test_a_named_self_handoff_waits_for_the_current_reply_and_keeps_its_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tool's relay stays a queued turn for the requester, not a steer or the requester's words."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    model = turn.models["default"]
+    body = "Check the library hours next."
+    handoff_id = "$handoff"
+
+    async def arrive() -> None:
+        await _dispatch_room_message(
+            turn,
+            handoff_id,
+            2,
+            {
+                "msgtype": "m.text",
+                "body": body,
+                "m.mentions": {"user_ids": [_AGENT_ID]},
+                ORIGINAL_SENDER_KEY: _REQUESTER,
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                SENDER_AUTHORED_HANDOFF_KEY: True,
+            },
+            sender=_AGENT_ID,
+        )
+        assert await turn.bot.journal_principal().is_pending(handoff_id)
+        assert len(model.requests) == 1
+
+    model.turns.extend([[Await(arrive), *answer("Finished the first task.")], answer("The library opens at nine.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    assert _answered_sources(turn) == [_SOURCE, handoff_id]
+    assert len(model.requests) == 2
+    [prompt] = [text for text in _contents(model.requests[-1]) if body in text]
+    assert f'from="{_AGENT_ID}"' in prompt
+    assert f'requester="{_REQUESTER}"' in prompt
+    assert 'sent_by_you="true"' in prompt
+    await _assert_settled(turn, handoff_id)
+
+
 @pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])
 @pytest.mark.usefixtures("tools")
 async def test_keyless_message_during_a_reply(
@@ -618,6 +670,52 @@ async def test_steer_requires_the_running_responder(
         await drain_coalescing(turn.bot)
 
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize(
+    ("sent_mode", "expected_mode"),
+    [(None, MidTurnMode.AUTO), ("steer", MidTurnMode.STEER), ("queue", MidTurnMode.QUEUE), ("auto", MidTurnMode.AUTO)],
+)
+async def test_bare_zip_uses_its_sent_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sent_mode: str | None,
+    expected_mode: MidTurnMode,
+) -> None:
+    """A completed file send can Steer, wait, or use Auto's wrap-up without submitting file content to the judge."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
+    turn.bot.client.rooms[_ROOM] = _room()
+    archive = nio.DownloadResponse(body=b"PK synthetic archive", content_type="application/zip", filename="a.zip")
+    turn.bot.client.download = AsyncMock(return_value=archive)
+    snapshots: list[list[tuple[MidTurnMode, str | None]]] = []
+
+    async def arrive() -> None:
+        content: dict[str, object] = {
+            "msgtype": "m.file",
+            "body": "a.zip",
+            "url": "mxc://localhost/archive",
+            SUBMISSION_CONTENT_KEY: {"id": "zip", "more": False},
+        }
+        if sent_mode is not None:
+            content[MID_TURN_MODE_KEY] = sent_mode
+        await _dispatch_room_message(turn, _STEER, 2, content, kind=EventKind.MEDIA)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        snapshots.append([(pending.mode, pending.text) for pending in queue.pending_message_snapshot()])
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+
+    assert snapshots == [[(expected_mode, None)]]
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if sent_mode == "steer" else None)
+    assert not turn.models["judge"].requests
+    assert len(model.requests) == (2 if sent_mode == "steer" else 3)
+    assert (QUEUED_MESSAGE_NOTICE_TEXT in _contents(model.requests[1])) is (expected_mode is MidTurnMode.AUTO)
+    await _assert_settled(turn, _STEER)
 
 
 def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:
@@ -902,12 +1000,12 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
 
 
 @pytest.mark.usefixtures("tools")
-async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
+async def test_untranscribed_audio_keeps_steer_when_the_steward_relays_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A route's address to its chosen responder cannot turn unknown audio into direct Steer."""
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    """Raw voice without a submission marker keeps explicit Steer at intake and in the steward's route."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
     router, _writer = _thread_observers(turn)
     turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
     for name in ("general", "writer"):
@@ -923,6 +1021,7 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
         AsyncMock(return_value=ResponderSelection("general")),
     )
     sent_modes: list[object] = []
+    original_modes: list[MidTurnMode] = []
 
     async def arrive() -> None:
         audio = {"msgtype": "m.audio", "body": "note.ogg", "url": "mxc://localhost/audio", MID_TURN_MODE_KEY: "steer"}
@@ -932,7 +1031,8 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
             while not queue.pending_message_snapshot():  # noqa: ASYNC110 - voice readiness has its own task
                 await asyncio.sleep(0.001)
         [original] = queue.pending_message_snapshot()
-        assert original.mode is MidTurnMode.AUTO
+        original_modes.append(original.mode)
+        assert original.text is None
         await _dispatch_room_message(router, "$audio", 2, audio, kind=EventKind.MEDIA)
         await drain_coalescing(router.bot)
         [content] = [
@@ -959,7 +1059,10 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
         await turn.runner.generate_response(_first_request())
         await drain_coalescing(turn.bot)
     final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-    assert (sent_modes, _completed_run_metadata(final).get("ended_for")) == (["auto"], None)
+    assert original_modes == [MidTurnMode.STEER]
+    assert sent_modes == ["steer"]
+    assert _completed_run_metadata(final).get("ended_for") == "steer"
+    assert not turn.models["judge"].requests
 
 
 @pytest.mark.usefixtures("tools")
@@ -968,6 +1071,7 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
     [
         "thread",
         "scheduled-thread",
+        "reactive-thread",
         "mixed",
         "mixed-auto",
         "redacted",
@@ -991,7 +1095,8 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
 ) -> None:
     """Drive the original and the steward's response through event intake, not through fabricated plans."""
     models = {"default": [], "writer-model": []}
-    seed = case not in {"probe", "scheduled-thread"}
+    fire_source = {"scheduled-thread": SCHEDULED_SOURCE_KIND, "reactive-thread": REACTIVE_TRIGGER_SOURCE_KIND}.get(case)
+    seed = case != "probe" and fire_source is None
     general = await _turn(tmp_path, monkeypatch, streaming=True, tools=[_TOOL], scripts=models, seed_source=seed)
     router, writer = _thread_observers(general)
     steward = {"self": general, "other-steward": writer}.get(case, router)
@@ -1124,7 +1229,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         if case == "probe":
             initial = text | {"body": "General, start.", "m.mentions": {"user_ids": [_AGENT_ID]}}
             await _dispatch_room_message(general, _SOURCE, 3, initial)
-        elif case == "scheduled-thread":
+        elif fire_source is not None:
             await _dispatch_room_message(
                 general,
                 _SOURCE,
@@ -1134,7 +1239,7 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
                     "msgtype": "m.text",
                     "m.mentions": {"user_ids": [_AGENT_ID]},
                     "m.relates_to": {"rel_type": "m.thread", "event_id": thread},
-                    SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                    SOURCE_KIND_KEY: fire_source,
                     ORIGINAL_SENDER_KEY: _REQUESTER,
                 },
                 sender=_AGENT_ID,
@@ -2214,17 +2319,37 @@ async def test_job_follow_up_turn_steers_for_its_requester_only(
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["owner", "silent", "approval", "other-judged", "other-unjudged", "no-owner", "bot", "invalid", "queue", "auto"],
+    ("source_kind", "case"),
+    [
+        pytest.param(SCHEDULED_SOURCE_KIND, "owner", id="scheduled-owner"),
+        pytest.param(SILENT_SCHEDULE_SOURCE_KIND, "silent", id="scheduled-silent"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "approval", id="scheduled-approval"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "other-judged", id="scheduled-other-judged"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "other-unjudged", id="scheduled-other-unjudged"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "no-owner", id="scheduled-no-owner"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "bot", id="scheduled-bot"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "invalid", id="scheduled-invalid"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "queue", id="scheduled-queue"),
+        pytest.param(SCHEDULED_SOURCE_KIND, "auto", id="scheduled-auto"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "owner", id="reactive-owner"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "silent", id="reactive-silent"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "other-judged", id="reactive-other"),
+        pytest.param(REACTIVE_TRIGGER_SOURCE_KIND, "queue", id="reactive-queue"),
+        pytest.param(EXTERNAL_TRIGGER_SOURCE_KIND, "owner", id="external-callback"),
+    ],
 )
-async def test_scheduled_fire_steers_for_its_human_requester_only(
+async def test_automation_fire_steers_for_its_human_requester_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tools: type[_Tools],
+    source_kind: str,
     case: str,
 ) -> None:
-    """A schedule binds its stamped human for direct Steer without changing its unjudgeable queue fallback."""
-    steers = case in {"owner", "silent", "approval"}
+    """Schedules and reactive watches bind their stamped human without changing the queue or judge."""
+    active = (
+        None if source_kind == EXTERNAL_TRIGGER_SOURCE_KIND or case in {"no-owner", "bot", "invalid"} else _REQUESTER
+    )
+    steers = active is not None and case in {"owner", "silent", "approval"}
     judge = case in {"owner", "other-judged", "queue", "auto"}
     mode = {"queue": MidTurnMode.QUEUE, "auto": MidTurnMode.AUTO}.get(case, MidTurnMode.STEER)
     first_batch = calls(tool_call("echo", "call-1", text="hi")) if case == "approval" else _FIRST_BATCH
@@ -2240,13 +2365,21 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
         assert requester is not None
         turn.bot.config.bot_accounts = [requester]
     validator = turn.bot._ingress_validator
-    source_kind = SILENT_SCHEDULE_SOURCE_KIND if case == "silent" else SCHEDULED_SOURCE_KIND
-    origin = validator.classify_source(
-        _AGENT_ID,
-        {"content": {SOURCE_KIND_KEY: source_kind, ORIGINAL_SENDER_KEY: requester}},
-        room_id=_ROOM,
-    ).origin
-    assert origin.intent is TurnIntent.SCHEDULED_FIRE
+    content = {
+        SOURCE_KIND_KEY: source_kind,
+        ORIGINAL_SENDER_KEY: requester,
+        **(
+            silent_wake_extra_content("watch-1", "Watch for changes", None)
+            if case == "silent" and source_kind == REACTIVE_TRIGGER_SOURCE_KIND
+            else {}
+        ),
+    }
+    origin = validator.classify_source(_AGENT_ID, {"content": content}, room_id=_ROOM).origin
+    assert origin.intent is (
+        TurnIntent.EXTERNAL_TRIGGER
+        if source_kind in {EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND}
+        else TurnIntent.SCHEDULED_FIRE
+    )
     assert origin.requester_id == (requester or _AGENT_ID)
     assert origin.silent == (case == "silent")
     base = _first_request()
@@ -2286,7 +2419,6 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
         await turn.runner.generate_response(request)
 
     [notice] = notices
-    active = None if case in {"no-owner", "bot", "invalid"} else _REQUESTER
     assert snapshots == [(active, ({"event_id": _STEER, "state": "steering" if steers else "queued"},))]
     assert notice.stopped_reply is steers
     assert turn.models["judge"].requests == []
@@ -2294,13 +2426,13 @@ async def test_scheduled_fire_steers_for_its_human_requester_only(
     assert len(model.requests) == (1 if steers else 2)
     wraps_up = not steers and mode is not MidTurnMode.QUEUE
     assert any(QUEUED_MESSAGE_NOTICE_TEXT in text for text in _contents(model.requests[-1])) is wraps_up
-    if case == "owner":
-        await _assert_scheduled_steer_handoff(turn, notice)
+    if steers and case == "owner":
+        await _assert_automation_steer_handoff(turn, notice)
     else:
         notice.release()
 
 
-async def _assert_scheduled_steer_handoff(turn: _Turn, notice: QueuedHumanNoticeReservation) -> None:
+async def _assert_automation_steer_handoff(turn: _Turn, notice: QueuedHumanNoticeReservation) -> None:
     old_reply = await _reply(turn, _SOURCE)
     assert old_reply.state is rl.ReplyState.COMPLETED
     final = _last_edit(turn, old_reply.event_id)

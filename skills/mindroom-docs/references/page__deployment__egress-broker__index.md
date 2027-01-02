@@ -691,7 +691,7 @@ agents:
       - egress_credentials
 ```
 
-`list_egress_credentials` takes no arguments and returns JSON:
+`list_egress_credentials` without arguments returns the service list as JSON:
 
 ```json
 {
@@ -732,13 +732,24 @@ agents:
 
 ### Asking in chat
 
-For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
-Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
-The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
-It never reads or replaces the key or changes its destinations.
+Ask your agent to use `edit_egress_service` to add, update, or remove one rule of a user-authored API-key service you manage in a personal or named shared store without re-entering the key.
+In a managed conversation, `list_egress_credentials(rules_for=...)` shows the numbered rules for a service you manage only when the bot and published policy both grant that lookup.
+Calls without a managed conversation grant can still list ordinary credential status but cannot look up numbered rules.
+For example, ask it to add `/v1/decisions` on a host already used by the service when the existing rules cover other paths.
+The approval card shows where and how the rule permits the broker to send the key, subject to administrator policy.
+The requester must approve each change, even inside an auto-approve window.
+For a personal service, the agent can also propose changing its display name and description together, or its path restriction on a separate card.
+The edit never reads or replaces the key.
 The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
-Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
-Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
+Changing a rule can change which paths the store allows on matching hosts and ports, even when another service in that store sets the restriction.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass.
+Administrator restrictions still apply, so an approved rule on a different path of a restricted host may not let any request through.
+Use the Agent Keys page for changes that cannot be shown safely in chat, such as a rule with a basic username or custom authentication template.
+Use the page also if the rule's old or new destination overlaps another active rule, since a single-rule card cannot show which rule would take precedence for every matching request.
+Use the page also when the edit may change which hosts or ports the store restricts where an operator rule can select a credential, even if the paths are disjoint.
+If the key or service changed while the card was open, make a fresh request.
+If a config update is already in progress when you approve, the edit is not saved; use the page or make a fresh request after the update.
+If configuration is unavailable, retry after the administrator restores valid configuration.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.

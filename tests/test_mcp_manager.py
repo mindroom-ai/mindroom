@@ -304,7 +304,7 @@ def _reset_fake_session_state() -> None:
 def _allow_example_test_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve fake public OAuth hostnames through the shared server-fetch validator."""
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
     )
 

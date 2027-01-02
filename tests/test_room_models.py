@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from dataclasses import dataclass
-from types import SimpleNamespace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,21 +13,25 @@ import pytest
 from structlog.testing import capture_logs
 
 import mindroom.commands.handler as handler_module
-import mindroom.routing
+import mindroom.router.selection
 from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import tracking_dir
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
-from mindroom.room_settings import resolve_room_model_override
+from mindroom.room_settings import MODEL, resolve_room_model_override, write_room_setting
 from mindroom.teams.members import resolve_exact_team_members
 from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.authorization_helpers import make_test_command_handler_context
+from tests.bot_helpers import _matrix_room
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.room_settings_helpers import RoomStateHomeserver, set_room_model_override
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -130,7 +134,7 @@ async def test_room_model_command_sets_runtime_default_without_writing_config(tm
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model large"),
         command=command,
         requester_user_id="@admin:localhost",
@@ -157,7 +161,7 @@ async def test_room_model_command_reset_restores_configured_default(tmp_path: Pa
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -168,7 +172,7 @@ async def test_room_model_command_reset_restores_configured_default(tmp_path: Pa
     )
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model reset"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -201,7 +205,7 @@ async def test_room_model_command_show_lists_state_and_available_models(tmp_path
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model"),
         command=Command(type=CommandType.ROOM_MODEL, args={"args_text": ""}, raw_text="!room_model"),
         requester_user_id="@user:localhost",
@@ -348,7 +352,7 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
         return ScriptedModel([answer(json.dumps({"entity_name": "assistant", "reasoning": "Only candidate"}))])
 
     with patch("mindroom.providers.registry.build_model_provider", side_effect=load_model):
-        result = await mindroom.routing.suggest_responder(
+        result = await mindroom.router.selection.suggest_responder(
             "Help me",
             ["assistant"],
             context.config,
@@ -489,7 +493,7 @@ async def test_room_model_command_rejects_non_admin_without_changing_state(tmp_p
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -513,7 +517,7 @@ async def test_room_model_command_accepts_admin_sender_for_bridged_requester(tmp
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@bridge-admin:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -544,7 +548,7 @@ async def test_room_model_command_ignores_room_power_of_an_entity_posting_for_a_
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@agent:localhost", "!room_model large"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -569,7 +573,7 @@ async def test_room_model_command_reports_stale_override(tmp_path: Path) -> None
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model status"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -598,7 +602,7 @@ async def test_room_model_command_configured_reset_name_sets_model(tmp_path: Pat
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@admin:localhost", "!room_model reset"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -621,7 +625,7 @@ async def test_room_model_command_unknown_name_lists_available_models(tmp_path: 
 
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=_matrix_room(ROOM_ID),
         event=_room_model_event("@user:localhost", "!room_model missing"),
         command=Command(
             type=CommandType.ROOM_MODEL,
@@ -639,12 +643,18 @@ async def test_room_model_command_unknown_name_lists_available_models(tmp_path: 
     assert "`large` (openai large-model)" in response
 
 
-async def _run_room_model_command(context: CommandHandlerContext, sender: str, args_text: str) -> str:
+async def _run_room_model_command(
+    context: CommandHandlerContext,
+    sender: str,
+    args_text: str,
+    *,
+    room: nio.MatrixRoom | None = None,
+) -> str:
     """Run `!room_model <args_text>` as ``sender`` and return the reply."""
     body = f"!room_model {args_text}".strip()
     await handle_command(
         context=context,
-        room=SimpleNamespace(room_id=ROOM_ID),
+        room=room or _matrix_room(ROOM_ID),
         event=_room_model_event(sender, body),
         command=Command(type=CommandType.ROOM_MODEL, args={"args_text": args_text}, raw_text=body),
         requester_user_id=sender,
@@ -694,3 +704,124 @@ async def test_room_model_command_reads_the_room_before_it_answers(tmp_path: Pat
     assert await _run_room_model_command(context, "@user:localhost", "") == (
         "❌ Could not read this room's model setting. Try again."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_override", [True, False])
+async def test_room_model_reset_checks_power_after_reading_state(tmp_path: Path, has_override: bool) -> None:
+    """A demotion during the model read must prevent a reset or its no-op acknowledgement."""
+    homeserver = _homeserver()
+    key = ROOM_SETTINGS_EVENT_TYPE, "model"
+    original = {"value": "large"} if has_override else {}
+    homeserver.events[key] = original
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    read_state = client.room_get_state_event.side_effect
+
+    async def read(room_id: str, event_type: str, state_key: str = "") -> object:
+        result = await read_state(room_id, event_type, state_key)
+        if (event_type, state_key) == key:
+            homeserver.events["m.room.power_levels", ""] = {"users_default": 0}
+        return result
+
+    client.room_get_state_event.side_effect = read
+    assert await _run_room_model_command(context, "@admin:localhost", "reset") == "❌ Room admin only."
+    assert homeserver.events[key] == original
+    client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["global-only", "configured", "joined"])
+async def test_room_model_filters_before_writing_even_outside_setters_scope(
+    tmp_path: Path,
+    scope: str,
+) -> None:
+    """Room selection includes an inaccessible responder's policy and applies global chat policy by itself."""
+    homeserver = _homeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    context.config.models["default"].tags = ["local"]
+    room = _matrix_room(ROOM_ID)
+    context.config.models["large"].reasoning = ReasoningConfig(levels=["low", "high"], default="low")
+    if scope != "global-only":
+        responder = context.config.agents["assistant"]
+        if scope == "configured":
+            responder.rooms = [ROOM_ID]
+        else:
+            registry = entity_identity_registry(context.config, context.runtime_paths)
+            room.add_member(registry.current_id("assistant").full_id, None, None)
+        responder.access = ResponderAccessConfig(users=["@someone-else:localhost"], current_room_members=False)
+        responder.allow_ai_tags = ["local"]
+    else:
+        context.config.agents.clear()
+        context.config.ai_policy = AIPolicyConfig(default="any", purposes={"chat": ["local"]})
+    state = (ROOM_SETTINGS_EVENT_TYPE, "model")
+    homeserver.events[state] = {"value": "default"}
+    admin = "@admin:localhost"
+    assert "not allowed" in await _run_room_model_command(context, admin, "large@high", room=room)
+    assert homeserver.events[state] == {"value": "default"}
+    assert "large-model" not in await _run_room_model_command(context, admin, "list", room=room)
+    client.room_put_state.assert_not_awaited()
+    assert (await _run_room_model_command(context, admin, "reset", room=room)).startswith("✅")
+    assert (await _run_room_model_command(context, admin, "default", room=room)).startswith("✅")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_at", ["power", "write-lock"])
+async def test_room_model_rechecks_config_before_the_state_put(tmp_path: Path, wait_at: str) -> None:
+    """A change while power or the shared write lock is pending must not reach Matrix."""
+    homeserver = _homeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    current = context.config
+    context = replace(context, current_config=lambda: current)
+    newer = current.model_copy(deep=True)
+    newer.ai_policy = AIPolicyConfig(default=[], purposes={})
+    read_power = asyncio.Event()
+    release = asyncio.Event()
+    read_state = client.room_get_state_event.side_effect
+    write_state = client.room_put_state.side_effect
+
+    async def power(*args: object, **kwargs: object) -> object:
+        read_power.set()
+        if wait_at == "power":
+            await release.wait()
+        return await read_state(*args, **kwargs)
+
+    started = asyncio.Event()
+
+    async def earlier_put(*args: object, **kwargs: object) -> object:
+        started.set()
+        await release.wait()
+        return await write_state(*args, **kwargs)
+
+    client.room_get_state_event.side_effect = power
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        if wait_at == "write-lock":
+            tasks.create_task(
+                write_room_setting(MODEL, client, context.runtime_paths, ROOM_ID, "default", put_state=earlier_put),
+            )
+            await started.wait()
+        change = tasks.create_task(_run_room_model_command(context, "@admin:localhost", "large"))
+        await read_power.wait()
+        current = newer
+        release.set()
+    assert change.result().startswith("❌")
+    client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_room_model_refuses_an_incomplete_roster_but_can_reset(tmp_path: Path) -> None:
+    """A lazy roster may not yet show a joined responder that restricts the room choice."""
+    homeserver = _homeserver()
+    client = homeserver.client()
+    context = _room_model_context(tmp_path, client)
+    context.config.agents["assistant"].allow_ai_tags = ["local"]
+    room = _matrix_room(ROOM_ID, members_synced=False)
+    state = ROOM_SETTINGS_EVENT_TYPE, "model"
+    homeserver.events[state] = {"value": "default"}
+    admin = "@admin:localhost"
+    assert "membership" in await _run_room_model_command(context, admin, "large", room=room)
+    assert homeserver.events[state] == {"value": "default"}
+    client.room_put_state.assert_not_awaited()
+    assert (await _run_room_model_command(context, admin, "reset", room=room)).startswith("✅")

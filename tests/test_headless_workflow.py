@@ -21,8 +21,7 @@ import nio
 import pytest
 import pytest_asyncio
 
-from mindroom import _headless_config, _headless_workflow, headless, logging_config
-from mindroom._headless_workflow import _Owner
+from mindroom import headless, logging_config
 from mindroom.agent_loop.spec import RunContext
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -47,6 +46,9 @@ from mindroom.headless import (
     run_workflow,
     validate_config,
 )
+from mindroom.headless_runtime import config as _headless_config
+from mindroom.headless_runtime import workflow as _headless_workflow
+from mindroom.headless_runtime.workflow import _Owner
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.messages import is_context_gauge_message

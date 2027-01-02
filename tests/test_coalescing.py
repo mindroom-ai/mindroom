@@ -36,7 +36,6 @@ from mindroom.commands.parsing import CommandType
 from mindroom.config.main import Config
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active, turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -46,12 +45,12 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.event_journal.approval_signals import PausedReply
-from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
+from mindroom.prompt_message_tags import render_current_prompt
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
@@ -561,16 +560,15 @@ def test_tagged_coalesced_prompt_is_safe_inside_current_message_wrapper() -> Non
         timestamp_formatter=lambda timestamp_ms: format_timestamp_ms(timestamp_ms, timezone="America/Los_Angeles"),
     )
 
-    messages = _messages_with_current_prompt(
+    content = render_current_prompt(
         batch.event.body,
-        current_sender_id="@alice:localhost",
-        current_timestamp_ms=1_774_019_760_000,
-        current_prompt_is_structured=batch.current_prompt_is_structured,
-        config=Config(),
+        requester_id="@alice:localhost",
+        timestamp_ms=1_774_019_760_000,
+        structured=batch.current_prompt_is_structured,
+        intro=Config().get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
         timezone="America/Los_Angeles",
-    ).in_request_order()
-
-    content = messages[0].content
+        member_display_names={},
+    )
     assert content == (
         "Current message:\n"
         "The user sent the following messages in quick succession. "
@@ -597,16 +595,15 @@ def test_structured_coalesced_prompt_with_model_tail_is_not_wrapped() -> None:
         "Attachment context:\n- file.txt"
     )
 
-    messages = _messages_with_current_prompt(
+    content = render_current_prompt(
         prompt,
-        current_sender_id="@alice:localhost",
-        current_timestamp_ms=1_774_019_760_000,
-        current_prompt_is_structured=True,
-        config=Config(),
+        requester_id="@alice:localhost",
+        timestamp_ms=1_774_019_760_000,
+        structured=True,
+        intro=Config().get_prompt("CURRENT_MESSAGE_PROMPT_INTRO"),
         timezone="America/Los_Angeles",
-    ).in_request_order()
-
-    content = messages[0].content
+        member_display_names={},
+    )
     assert content == f"Current message:\n{prompt}"
     assert '<msg from="@alice:localhost"' not in content
 
@@ -3275,12 +3272,14 @@ async def test_voice_readiness_delay_combines_backlog_in_receipt_order() -> None
     assert batches == []
 
     voice_ready.set()
-    await _wait_for(
-        lambda: (
-            [list(batch.handled_turn.source_event_ids) for batch in batches]
-            == [["$voice:localhost", "$typed:localhost"]]
-        ),
-    )
+    await _wait_for(lambda: bool(batches))
+    await gate.drain_all()
+
+    [batch] = batches
+    assert batch.handled_turn.source_event_ids == ("$voice:localhost", "$typed:localhost")
+    assert "voice transcript" in batch.event.body
+    assert "typed follow-up" in batch.event.body
+    assert voice_slot.settled.is_set()
 
 
 @pytest.mark.asyncio
@@ -3748,38 +3747,6 @@ async def test_none_resolving_lane_slot_settles_without_residue() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recovery_context_survives_existing_lane_and_gate_workers() -> None:
-    """Durable recovery intent must reach dispatch workers created outside its context."""
-    observed_recovery: list[bool] = []
-
-    async def dispatch_batch(_batch: PreparedTurn) -> None:
-        observed_recovery.append(turn_dispatch_recovery_active())
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.0,
-        is_shutting_down=lambda: False,
-    )
-    key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
-    slot = gate.enter_lane(ReceiptLaneKey(room_id=key.room_id, sender_id=key.owner.requester_user_id))
-    await asyncio.sleep(0)
-
-    with turn_dispatch_recovery_scope(active=True):
-        pending = _pending(_text_event("$recovered:localhost", "retry", 1_000_000))
-        pending.event = replace(pending.event, turn_dispatch_recovery=turn_dispatch_recovery_active())
-        gate.submit_lane_slot(
-            slot,
-            key=key,
-            source_event_id=pending.event.event_id,
-            ready_result=ReadyPendingEvent(pending_event=pending),
-        )
-
-    await gate.drain_all()
-
-    assert observed_recovery == [True]
-
-
-@pytest.mark.asyncio
 async def test_partial_ready_failure_dispatches_ready_events_and_clears_claim() -> None:
     """One failing member of a same-window burst is skipped while survivors dispatch."""
     batches: list[PreparedTurn] = []
@@ -4079,7 +4046,12 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("original_mode", "raw_audio", "expected_mode"),
-    [(None, False, MidTurnMode.STEER), ("queue", False, MidTurnMode.QUEUE), ("steer", True, MidTurnMode.AUTO)],
+    [
+        (None, False, MidTurnMode.STEER),
+        ("queue", False, MidTurnMode.QUEUE),
+        (None, True, MidTurnMode.AUTO),
+        ("steer", True, MidTurnMode.STEER),
+    ],
 )
 @pytest.mark.parametrize("edited_mode", [None, "steer"])
 async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
@@ -4127,18 +4099,33 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
 
 
-def test_textless_upload_keeps_auto_for_handoff() -> None:
-    """The steward's relay must not make a captionless upload directly steer its recipient."""
+@pytest.mark.parametrize(
+    ("sent_mode", "submission", "expected_mode"),
+    [
+        (None, None, MidTurnMode.AUTO),
+        ("unknown", None, MidTurnMode.AUTO),
+        ("steer", None, MidTurnMode.STEER),
+        ("steer", {"id": "album", "more": True}, MidTurnMode.AUTO),
+        ("queue", {"id": "album", "more": True}, MidTurnMode.QUEUE),
+    ],
+)
+def test_textless_upload_resolves_its_mode_for_handoff(
+    sent_mode: str | None,
+    submission: dict[str, object] | None,
+    expected_mode: MidTurnMode,
+) -> None:
+    """The batch carries each image's explicit mode or default, without steering for an open submission."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
-    image = _image_event("$image:localhost", 1_774_019_700_000)
-    image.source["content"][MID_TURN_MODE_KEY] = "steer"
+    image = _image_event("$image:localhost", 1_774_019_700_000, submission=submission)
+    if sent_mode is not None:
+        image.source["content"][MID_TURN_MODE_KEY] = sent_mode
     facts = replace(make_ingress_facts(image.sender, source_kind=IMAGE_SOURCE_KIND), physical_sender_is_human=True)
     batch = build_prepared_turn(
         requester_coalescing_key(room.room_id, None, image.sender),
         [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.mid_turn_mode is MidTurnMode.AUTO
+    assert batch.mid_turn_mode is expected_mode
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:

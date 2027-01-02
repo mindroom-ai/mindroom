@@ -1,12 +1,13 @@
 # Run API
 
 Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
-Start `mindroom run --no-matrix` if you do not have a Matrix server, and use the same [bearer keys and requester mappings](https://docs.mindroom.chat/openai-api/) as for chat completions.
+If you do not have a Matrix server, follow [API without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix).
+Use the same [bearer keys and requester mappings](https://docs.mindroom.chat/openai-api/) as for chat completions.
 Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
 
 | Request | What it does |
 | --- | --- |
-| `POST /v1/runs` with `{"agent":"general","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
+| `POST /v1/runs` with `{"agent":"mind","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
 | `GET /v1/runs/{id}` | Returns the state, pending `approvals`, answer or error, known cost in USD, restart count, and last event number. |
 | `GET /v1/runs/{id}/events` | Replays stored events and follows new ones until the run ends. |
 | `POST /v1/runs/{id}/cancel` | Stops further work on the run; repeating it is safe and does not change an ended run. |
@@ -15,6 +16,7 @@ Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent,
 Keys longer than 255 characters return `400 Bad Request`.
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running` or `waiting` for tool approval, then ends as `completed`, `failed`, or `cancelled`.
+An ended run's `cost_usd` includes recorded usage across attempts and the cost of subagent results it received, and is `null` if a complete price cannot be determined from that evidence.
 Submission is unavailable while the runtime starts or stops.
 Ended runs are kept for 30 days, then removed when another run is submitted, but the agent's conversation stays in its session store.
 An `Idempotency-Key` stops matching 30 days after its run ended, so a retry after that starts a new run.

@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, text_shape
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tools.native_helpers import (
+from mindroom.tool_system.native_helpers import (
     format_http_error,
     reject_unexpected_args,
     require_enabled_action,
@@ -110,7 +110,6 @@ class SerperTools(Toolkit):
             payload["hl"] = self.language
 
         try:
-            logger.debug("Making Serper API request", url=url, endpoint=endpoint, params=payload)
             response = httpx.post(url, headers=headers, json=payload, timeout=self.timeout)
             response.raise_for_status()
             response.json()
@@ -126,7 +125,7 @@ class SerperTools(Toolkit):
             logger.warning("Serper API request failed", endpoint=endpoint, error=type(exc).__name__)
             return _error_json(format_http_error("Serper", exc, secrets=(self.api_key,)))
         except Exception as exc:
-            logger.exception("Serper API error", endpoint=endpoint)
+            logger.error("Serper API error", endpoint=endpoint, error_type=type(exc).__name__)  # noqa: TRY400
             return _error_json(format_http_error("Serper", exc, secrets=(self.api_key,)))
         return response.text
 
@@ -169,5 +168,5 @@ class SerperTools(Toolkit):
         endpoint, empty_error = _SEARCH_SPECS[action]
         if not query:
             return _error_json(empty_error)
-        logger.debug("Searching via Serper", endpoint=endpoint, query=query)
+        logger.debug("Searching via Serper", endpoint=endpoint, query_shape=text_shape(query))
         return self._post(endpoint, {"q": query, "num": num_results or self.num_results})

@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.approval.failure import cancelled_failure
 from mindroom.cancellation import cancel_failure_reason
 from mindroom.event_journal.approval_continuations import ApprovalFailure
@@ -178,6 +177,8 @@ class FinalDeliveryOutcome:
     # Best-effort follow-up for a live reply; never part of its Matrix payload or durable delivery.
     login_fallback: FallbackLoginNotice | None = None
     revision_event_id: str | None = None
+    # Exact own-turn spend for budgets, or None to recount; never part of the Matrix payload.
+    response_cost_usd: float | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))
@@ -194,11 +195,6 @@ class FinalDeliveryOutcome:
         metadata = (self.extra_content or {}).get(AI_RUN_METADATA_KEY)
         run_id = metadata.get("run_id") if isinstance(metadata, dict) else None
         return run_id if isinstance(run_id, str) and run_id else None
-
-    @property
-    def response_cost_usd(self) -> float | None:
-        """Read the reply's USD cost from the authoritative final delivery payload, None when the cost is unknown."""
-        return reply_cost_usd(self.extra_content, completed=self.completed)
 
     @property
     def final_visible_event_id(self) -> str | None:  # noqa: D102

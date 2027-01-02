@@ -5,6 +5,7 @@ on:
     paths:
       - "macos/**"
       - "!macos/appcast.xml"
+      - "src/mindroom/attachments/**"
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
@@ -12,6 +13,8 @@ on:
       - "tests/test_desktop_macos_input.py"
       - "tests/test_desktop_macos_keycodes.py"
       - "tests/test_desktop_macos_secure_input.py"
+      - "tests/test_video_decoder.py"
+      - "tests/support/video.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -20,6 +23,7 @@ on:
     paths:
       - "macos/**"
       - "!macos/appcast.xml"
+      - "src/mindroom/attachments/**"
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
@@ -27,6 +31,8 @@ on:
       - "tests/test_desktop_macos_input.py"
       - "tests/test_desktop_macos_keycodes.py"
       - "tests/test_desktop_macos_secure_input.py"
+      - "tests/test_video_decoder.py"
+      - "tests/support/video.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -50,7 +56,7 @@ jobs:
       }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           lfs: true
           persist-credentials: false
@@ -67,17 +73,18 @@ jobs:
       }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-      - name: Test native desktop input
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test native desktop input and isolated video decoding
         run: >-
           uv run --extra desktop pytest -q
           tests/test_desktop_macos_event_source.py
           tests/test_desktop_macos_input.py
           tests/test_desktop_macos_keycodes.py
           tests/test_desktop_macos_secure_input.py
+          tests/test_video_decoder.py
 
   packaging:
     runs-on: >-
@@ -89,11 +96,11 @@ jobs:
       }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           lfs: true
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build installer
         env:
           APP_VERSION: '0.0.0'
@@ -113,7 +120,7 @@ jobs:
           SWIFT
           uv run --no-project python macos/smoke-desktop-helper.py \
             "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-installer
           path: dist/macos/MindRoom.dmg

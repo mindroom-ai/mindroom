@@ -25,7 +25,7 @@ jobs:
       shard_total: ${{ steps.plan.outputs.shard_total }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -57,16 +57,16 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tia_cache
         with:
           path: .mindroom-ci/tia-map.json.gz
           key: ${{ steps.tia_keys.outputs.key }}
           restore-keys: ${{ steps.tia_keys.outputs.restore_keys }}
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.tia_keys.outputs.fallback_key != '' && steps.tia_cache.outputs.cache-matched-key == ''
         with:
           path: .mindroom-ci/tia-map.json.gz
@@ -113,12 +113,12 @@ jobs:
       UV_PYTHON: "3.13"
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -134,10 +134,10 @@ jobs:
       - name: Install just for recipe regression tests
         uses: taiki-e/install-action@v2
         with:
-          tool: just@1.58.0
+          tool: just@1.60.0
 
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
@@ -178,7 +178,7 @@ jobs:
       - name: Cache APT archives for test tools
         id: apt_tools_cache
         if: steps.missing_tools.outputs.packages != ''
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/apt-tools-cache
           key: ${{ steps.missing_tools.outputs.cache_key }}
@@ -268,7 +268,7 @@ jobs:
       - name: Cache Playwright Chromium
         id: playwright_cache
         if: steps.playwright_config.outputs.baked != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ steps.playwright_config.outputs.version }}
@@ -323,7 +323,7 @@ jobs:
             exit 1
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.publish_map == 'true'
         with:
           name: tia-shard-${{ matrix.shard_index }}
@@ -350,10 +350,10 @@ jobs:
     env:
       UV_PYTHON: "3.14"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install dependencies
         run: |
           uv python install "$UV_PYTHON"
@@ -375,15 +375,15 @@ jobs:
     if: needs.plan.outputs.publish_map == 'true' && github.repository == 'mindroom-ai/mindroom' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: tia-shard-*
           path: ${{ runner.temp }}/tia
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Merge TIA shard reports
@@ -393,7 +393,7 @@ jobs:
           python3 -m scripts.testing.pytest_probe merge --input-dir "$RUNNER_TEMP/tia" \
             --output .mindroom-ci/tia-map.json.gz --sha "$GITHUB_SHA" --python-version 3.13 \
             --expected-shards "$SHARD_TOTAL" --repo-root .
-      - uses: actions/cache/save@v5
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: .mindroom-ci/tia-map.json.gz

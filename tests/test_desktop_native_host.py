@@ -4110,6 +4110,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
         with pytest.raises(NativeProtocolError) as missing_pw_err:
             asyncio.run(host.handle(_request("browser_connect")))
         assert missing_pw_err.value.code == "browser_unavailable"
+        assert "uv pip install 'mindroom[browser]'" in (missing_pw_err.value.recovery or "")
         asyncio.run(host.handle(_request("stop")))
 
     # With Playwright + executable present, profile mode does NOT require npx to report runtime available or connect.

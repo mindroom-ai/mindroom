@@ -8,8 +8,10 @@ import asyncio
 import json
 import re
 import time
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
+from io import BytesIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
@@ -37,6 +39,7 @@ from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
+from mindroom.attachments.storage import register_bytes_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -53,12 +56,13 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
-from mindroom.llm.media import Audio, Image
+from mindroom.llm.media import Audio, Image, Video
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.media_delivery import video_result
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -88,6 +92,7 @@ from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_system import video_snapshots
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.cli_events import emit_cli_suspension
@@ -114,7 +119,7 @@ from tests.approval_continuation_helpers import (
     receipts,
     resumed_approval,
 )
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -563,7 +568,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     }[prompt_state]
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     _saved(
         store,
         runtime.session_id,
@@ -1521,6 +1526,7 @@ async def _checkpointed_batch(
     sibling_image: Image,
     *,
     goal: Literal["active", "completed"] | None = None,
+    input_video: Video | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
     """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
     owner = None
@@ -1575,6 +1581,7 @@ async def _checkpointed_batch(
         role="user",
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
+        videos=[input_video] if input_video is not None else None,
     )
     date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
@@ -1673,7 +1680,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     """
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["openclaw_compat"] if preset else ["shell"])
     runtime = replace(runtime, storage_path=tmp_path / "attachments")
@@ -1721,13 +1728,24 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     sibling_image = Image(url="https://example.test/completed-sibling.png")
     image = Image(content=b"saved-image", mime_type="image/png")
     audio = Audio(content=b"saved-audio", mime_type="audio/wav")
+    input_bytes, view_bytes = b"saved video", b"nested video view"
+    input_video = Video(content=input_bytes, mime_type="video/mp4") if nested == "media" else None
+    excess_clip = BytesIO(b"x")
+    monkeypatch.setattr(video_snapshots, "_MAX_VIDEO_SNAPSHOT_BYTES", len(input_bytes) + len(view_bytes))
 
     def media(value: str) -> ToolValue:
         effects.append(value)
+        videos = ()
+        if input_video is not None:
+            view = video_snapshots.read_video_snapshot(BytesIO(view_bytes), len(view_bytes))
+            with suppress(video_snapshots.VideoSnapshotError):
+                video_snapshots.read_video_snapshot(excess_clip, 1)
+            videos = video_result(view, filename="nested.mp4", metadata={"path": "nested.mp4"}).videos
         return ToolValue(
             content="media result",
             images=(Image(content=image.content, mime_type=image.mime_type),),
             audios=(Audio(content=audio.content, mime_type=audio.mime_type),),
+            videos=videos,
         )
 
     media_toolkit = adapt_toolkit(Toolkit(name="media", tools=[media]))
@@ -1750,7 +1768,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         runtime.runtime_paths,
         runtime.execution_identity,
     )
-    persisted, session = await _checkpointed_batch(runtime, store, sibling_image, goal=goal)
+    persisted, session = await _checkpointed_batch(runtime, store, sibling_image, goal=goal, input_video=input_video)
     owner = restore_owner_run(persisted)
     # Only a top-level reply owns a goal; the other cases keep testing delegated CLI recovery.
     delegation_depth = 0 if owner is not None else 2
@@ -1864,6 +1882,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             assert follow_up.ctx.media.images[-1].content == image.content
             assert follow_up.ctx.media.audio[0].content == b"saved-audio"
             assert runtime.runtime_attachment_ids
+        if input_video is not None:
+            assert excess_clip.tell() == 0, "Recovered nested video view read past the run's snapshot budget"
+            assert [video.content for video in follow_up.ctx.media.videos] == [input_bytes, view_bytes]
 
     async def authorize(binding, **_kwargs):
         assert binding.catalog.runtime_context.requester_id == runtime.requester_id
@@ -2002,6 +2023,96 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert "turn stopped before completion" in saved.messages[-1].get_content_string()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("granted", [False, True], ids=["grant-lost", "grant-retained"])
+async def test_denied_cli_approval_rechecks_saved_video_before_reporting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    granted: bool,
+) -> None:
+    """The fresh recovery request keeps the receipt but only replays video still granted to the turn."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    storage_path = runtime.runtime_paths.storage_root
+    data = b"retained original"
+    record = register_bytes_attachment(
+        storage_path,
+        data,
+        kind="video",
+        mime_type="video/mp4",
+        attachment_id="att_clip",
+        filename="clip.mp4",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        sender=runtime.requester_id,
+    )
+    assert record is not None
+    runtime = replace(runtime, storage_path=storage_path, attachment_ids=(record.attachment_id,) if granted else ())
+    video = Video(content=data, id=record.attachment_id, format="mp4")
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    _saved(
+        store,
+        runtime.session_id,
+        RunRecord(
+            run_id="saved-run",
+            session_id=runtime.session_id,
+            agent_id="helper",
+            status=RunStatus.cancelled,
+            messages=[Message(role="user", content="Review the clip", videos=[video])],
+        ),
+    )
+    call = ToolExecution(tool_call_id="call", tool_name="run_shell_command", tool_args={}, requires_confirmation=True)
+    continuation = approval_continuation(
+        run_id="saved-run",
+        session_id=runtime.session_id,
+        entity_name="helper",
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        requester_id=runtime.requester_id,
+        state="claimed",
+        calls=(
+            ApprovalCall(
+                "call",
+                call.tool_name,
+                "helper",
+                0,
+                decision=ApprovalDecision.DENIED,
+                reason="Not this time",
+                toolkit_name="shell",
+                human_approval_required=True,
+            ),
+        ),
+        cli_call=CliApprovalCall(
+            toolkit="shell",
+            function=call.tool_name,
+            arguments={},
+            call_id="call",
+            parent_bash_call_id="bash",
+            requirements=(RunRequirement(call),),
+            delegation_depth=0,
+        ).to_dict(),
+    )
+    execution = _approval_execution(tmp_path, runtime, monkeypatch, None)
+    provider = ScriptedProvider(steps=["Reported the denial."])
+    provider.install(monkeypatch)
+    with approval_receipt_context(continuation.calls, run_id=continuation.run_id):
+        result = await execution.continue_run(
+            continuation,
+            paused_answer=PausedAnswer(),
+            tool_context=runtime,
+            quiet=False,
+            progress=None,
+            system_enrichment_items=(),
+        )
+    assert isinstance(result, CompletedApprovalRun)
+    [request] = provider.requests
+    [receipt] = receipts(request)
+    assert "`run_shell_command` (tool call id `call`): approval was denied" in receipt
+    assert [item for message in request.messages for item in message.videos or ()] == ([video] if granted else [])
 
 
 @pytest.mark.asyncio
@@ -2471,6 +2582,11 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     bot = make_test_agent_bot(user, config, paths, rooms=[runtime.room_id])
     bot.client = make_matrix_client_mock(user_id=user.user_id)
+    bot.client.rooms[runtime.room_id] = _matrix_room(
+        runtime.room_id,
+        user.user_id,
+        user_ids=(user.user_id, runtime.requester_id),
+    )
     bot.client.room_send.side_effect = lambda *_args, **_kwargs: nio.RoomSendResponse(
         event_id=f"$approval-edit-{uuid4().hex}",
         room_id=runtime.room_id,
@@ -2499,7 +2615,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     clock = Mock()
     clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 23, 59, tzinfo=tz)
-    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
+    monkeypatch.setattr("mindroom.prompt_rendering.session_context.datetime", clock)
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
         await ai.ai_response(
             replace(
@@ -2716,6 +2832,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     )
     bot = make_test_agent_bot(user, runtime.config, runtime.runtime_paths, rooms=[runtime.room_id])
     client = make_matrix_client_mock(user_id=user.user_id)
+    client.rooms[runtime.room_id] = _matrix_room(
+        runtime.room_id,
+        user.user_id,
+        user_ids=(user.user_id, runtime.requester_id),
+    )
     client.room_send.side_effect = lambda *_args, **_kwargs: nio.RoomSendResponse(
         event_id=f"$approval-edit-{uuid4().hex}",
         room_id=runtime.room_id,

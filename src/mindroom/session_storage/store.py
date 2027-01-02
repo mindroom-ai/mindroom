@@ -17,15 +17,17 @@ import copy
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import stat
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import chain, islice
+from sys import getsizeof
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
@@ -33,10 +35,16 @@ from uuid import uuid4
 
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
+from mindroom.llm.media import INLINE_TOOL_VIDEO_VIEW_KEY
 from mindroom.llm.message_meta import ModelProvenance
-from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, decode_provider_calls
-from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
+from mindroom.llm.messages import (
+    MEDIA_FOLLOW_UP_TEXT,
+    PRUNED_MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    is_media_follow_up,
+)
+from mindroom.llm.runs import RunRecord, RunStatus, SettledTool, TeamRunRecord, ToolExecution, decode_provider_calls
+from mindroom.llm.usage import Decoded, HelperUsage, ModelMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
@@ -66,6 +74,7 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.sqlite_utils import begun
+from mindroom.usage.evidence import stored_token_counts
 from mindroom.usage.storage import helper_usage_snapshot, run_usage_snapshot
 
 if TYPE_CHECKING:
@@ -76,7 +85,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.llm.provider import ModelIdentity
-    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.activity import SessionActivityScope
     from mindroom.session_storage.postgres_backend import StoreKey
@@ -216,11 +225,51 @@ class ConversationStore:
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
     store_key: StoreKey | None = field(default=None, kw_only=True, repr=False)
     _resolved_path: Path | None = field(default=None, init=False, compare=False, repr=False)
+    _payload_digests: _PayloadDigests | None = field(default=None, kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         """Resolve the SQLite identity once at handle creation, assuming the path is not retargeted live."""
         if self.postgres is None:
             object.__setattr__(self, "_resolved_path", self.path.resolve())
+
+    def for_checkpoints(self) -> ConversationStore:
+        """Return a handle for one turn's checkpoints, with bounded, private SQLite payload digest reuse."""
+        if self.is_postgres:
+            return self
+        # Hook construction runs on the event loop; preserve the identity resolved when the store was opened.
+        store = copy.copy(self)
+        object.__setattr__(store, "_payload_digests", _PayloadDigests())
+        return store
+
+    def settle_tool(self, tool: ToolExecution) -> SettledTool | None:
+        """Encode a finished version off-loop, or keep it live if decoding would change its arguments or options."""
+        if not (_is_plain_json(tool.tool_args) and _is_plain_json(tool.worker_approval_options)):
+            return None
+        data = tool.to_dict()
+        prepared = _split_row(data, "result", payload_digests=self._payload_digests)
+        checkpoint_row = None
+        if prepared is None:
+            row = json.dumps(data)
+            digest = _digest(row)
+        elif self.is_postgres:
+            row, checkpoint_row = prepared[0], json.dumps(data)
+            digest = _digest(checkpoint_row)
+        else:
+            row, digest, _ = prepared
+        return SettledTool(
+            row=row,
+            digest=digest,
+            external_result=prepared is not None,
+            tool_call_id=tool.tool_call_id,
+            result=tool.result,
+            is_error=tool.is_error,
+            stop_after_call=tool.stop_after_call,
+            owner_run_option=tool.owner_run_option,
+            counts_as_tool_failure=tool.counts_as_tool_failure,
+            human_approved=tool.human_approved,
+            approved_worker_digest=tool.approved_worker_digest,
+            checkpoint_row=checkpoint_row,
+        )
 
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
@@ -436,7 +485,11 @@ class ConversationStore:
                     header, entries = _select_pg_log(connection, self.names, session_id)
                 return _decode_pg_log(header, entries)
         with self.transaction(write=False) as connection:
-            return self.read_log(connection, session_id)
+            if isinstance(connection, PostgresSession):
+                return self.read_log(connection, session_id)
+            rows = _select_sqlite_log(connection, self.names, session_id)
+        # A rollback-journal reader blocks commits until its transaction ends, not just until its queries finish.
+        return _decode_log(rows)
 
     def read_log(self, connection: Connection, session_id: str) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
@@ -445,26 +498,7 @@ class ConversationStore:
             with connection.raw.pipeline() if PostgresBackend.pipeline_supported() else nullcontext():
                 header, entries = _select_pg_log(connection, names, session_id)
             return _decode_pg_log(header, entries)
-        row = connection.execute(
-            "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
-            f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        owner = database_owner(connection, names)
-        return _Load(
-            owner=owner,
-            row=row,
-            runs=_read_runs(
-                connection,
-                names,
-                _load_condition(connection, names),
-                (session_id, session_id),
-                members_in_result=True,
-            ),
-            summary=_replay_summary(connection, relation(connection, names.log_summaries), session_id, owner.key),
-        )
+        return _decode_log(_select_sqlite_log(connection, names, session_id))
 
     def write_transaction[T](
         self,
@@ -578,7 +612,16 @@ class ConversationStore:
             written: dict[str, _Rows],
         ) -> tuple[dict[str, Any] | None, _Saved, dict[str, Any] | None]:
             created = ensure_session_row(connection, self.names, session)
-            saved = _write_run(connection, self.names, session.session_id, data, kind, interrupted, written)
+            saved = _write_run(
+                connection,
+                self.names,
+                session.session_id,
+                data,
+                kind,
+                interrupted,
+                written,
+                payload_digests=self._payload_digests,
+            )
             snapshot, updated_at = saved.session_updates(usage, data["status"])
             if snapshot is not None:
                 _upsert_usage(connection, self.names, session.session_id, saved.run_id, snapshot)
@@ -871,6 +914,34 @@ class ConversationStore:
                 calls.sort(key=lambda call: call.started_at)
         return Decoded(tuple(call for calls in by_run.values() for call in calls), complete and not missing)
 
+    def ledger_only_run_usage(self, session_id: str) -> Decoded[tuple[dict[str, RunMetrics], ProviderCalls]]:
+        """Read ordinary top-level billing evidence with no corresponding replay row in this session."""
+        usage: dict[str, RunMetrics] = {}
+        calls: list[ProviderCall] = []
+        complete = True
+        with self._read_connection() as connection:
+            runs = relation(connection, self.names.log_runs)
+            rows = connection.execute(
+                f"SELECT usage.run_id, usage.usage_data FROM {relation(connection, self.names.usage)} AS usage "  # noqa: S608
+                f"WHERE usage.session_id = ? AND NOT EXISTS (SELECT 1 FROM {runs} AS run "
+                "WHERE run.run_id = usage.run_id AND run.session_id = usage.session_id) ORDER BY usage.id",
+                (session_id,),
+            )
+            for run_id, raw in rows:
+                data = decoded_mapping(raw)
+                parent = data.get("parent_run_id") if data else None
+                if not data or not run_id or not isinstance(parent, str | None):
+                    complete = False
+                elif parent is None and data.get("kind", "run") == "run":
+                    evidence = decode_provider_calls(data)
+                    calls.extend(evidence.value)
+                    complete &= evidence.complete
+                    try:
+                        usage[run_id] = _ledger_metrics(data.get("metrics"))
+                    except (AttributeError, TypeError, ValueError):
+                        complete = False
+        return Decoded((usage, tuple(calls)), complete)
+
     def list_runs(self, session_id: str) -> list[AnyRunRecord]:
         """Return every stored run of the session, member runs included, in ``seq`` order, each in its replay view."""
         with self._read_connection() as connection:
@@ -1063,6 +1134,15 @@ class _Load:
     summary: ScopeSummary | None
 
 
+class _LogRows(NamedTuple):
+    """One session's replay rows, before JSON decoding and paused member copies."""
+
+    owner: HistoryScope
+    row: tuple[Any, ...]
+    entries: Iterable[tuple[Any, ...]]
+    latest: tuple[Any, ...] | None
+
+
 type _PgRows = Cursor[tuple[Any, ...]]
 
 
@@ -1072,6 +1152,25 @@ def _load_condition(connection: Connection, names: TableNames) -> str:
         f"run.session_id = ? AND ({_loads_sql('run', summaries)} OR run.parent_run_id IN "  # noqa: S608
         f"(SELECT top.run_id FROM {runs} AS top WHERE top.session_id = ? AND {_loads_sql('top', summaries)}))"
     )
+
+
+def _select_sqlite_log(connection: sqlite3.Connection, names: TableNames, session_id: str) -> _LogRows | None:
+    row = connection.execute(
+        "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
+        f"FROM {relation(connection, names.sessions)} WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    owner = database_owner(connection, names)
+    condition = _load_condition(connection, names)
+    entries = _select_sqlite_runs(connection, names, f"{condition} ORDER BY run.seq", (session_id, session_id))
+    latest = connection.execute(
+        f"SELECT summary, created_at, id FROM {relation(connection, names.log_summaries)} "  # noqa: S608
+        "WHERE session_id = ? AND scope_key = ? ORDER BY id DESC LIMIT 1",
+        (session_id, owner.key),
+    ).fetchone()
+    return _LogRows(owner, row, entries, latest)
 
 
 def _select_pg_log(
@@ -1097,12 +1196,20 @@ def _decode_pg_log(header: _PgRows, entries: _PgRows) -> _Load | None:
     row = header.fetchone()
     if row is None:
         return None
-    kind, owner_id, text, at, row_id = row[4:]
-    summary = (
-        None if text is None else ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
-    )
-    records = _with_members([entry.value for entry in _decode_pg_runs(entries)], [])
-    return _Load(HistoryScope(kind=kind, scope_id=owner_id), row[:4], [entry.run for entry in records], summary)
+    kind, owner_id = row[4:6]
+    return _decode_log(_LogRows(HistoryScope(kind=kind, scope_id=owner_id), row[:4], entries, row[6:]))
+
+
+def _decode_log(rows: _LogRows | None) -> _Load | None:
+    if rows is None:
+        return None
+    summary = None
+    if rows.latest is not None:
+        text, at, row_id = rows.latest
+        if text is not None:
+            summary = ScopeSummary(text=text, updated_at=datetime.fromtimestamp(at, UTC), row_id=row_id)
+    records = _with_members([entry.value for entry in _decode_runs(rows.entries)], [])
+    return _Load(rows.owner, rows.row, [entry.run for entry in records], summary)
 
 
 def _adopt_log(session: ConversationSession, loaded: _Load | None) -> None:
@@ -1163,6 +1270,36 @@ def _digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode(), digest_size=16).digest()
 
 
+_PAYLOAD_DIGEST_BUDGET = 16 * 1024**2
+
+
+class _PayloadDigests:
+    """Exact large strings and their digests, shared by one turn's sealing and SQLite saves.
+
+    No entries depend on a previous row or transaction outcome, and none are stored in global row hints.
+    """
+
+    __slots__ = ("_digests", "_lock", "_remaining")
+
+    def __init__(self) -> None:
+        self._digests: dict[str, bytes] = {}
+        self._lock = threading.Lock()
+        self._remaining = _PAYLOAD_DIGEST_BUDGET
+
+    def digest(self, text: str) -> bytes:
+        if len(text) > _PAYLOAD_DIGEST_BUDGET:
+            return _digest(text)
+        with self._lock:
+            if (digest := self._digests.get(text)) is not None:
+                return digest
+            digest = _digest(text)
+            cost = getsizeof(text) + 256  # Include the digest and conservative dictionary overhead.
+            if cost <= self._remaining:
+                self._digests[text] = digest
+                self._remaining -= cost
+            return digest
+
+
 type _RowValue = str | dict[str, Any]
 type _EncodedRow = tuple[_RowValue, bytes]
 
@@ -1171,33 +1308,100 @@ def _encode_row(
     data: Mapping[str, Any],
     split_key: str | None,
     known: bytes | None,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _EncodedRow:
     """Return SQL JSON, or a private decoded row when a split SQLite hint matches."""
-    if split_key is not None and type(data) is dict:
-        payload = data.get(split_key)
-        if type(payload) is str and len(payload) >= 4096 and all(type(key) is str for key in data):
-            try:
-                payload_digest = _digest(payload)
-            except UnicodeEncodeError:
-                pass  # JSON accepts unpaired surrogates and can combine pairs on decoding.
-            else:
-                # Keep the payload's key in place. The two digests have a different width from a full row's digest.
-                metadata = json.dumps({**data, split_key: None})
-                digest = _digest(metadata) + payload_digest
-                decoded = json.loads(metadata)
-                unchanged = known == digest
-                # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
-                # changed the bytes (e.g. two nested keys encoded to the same JSON key).
-                if unchanged or json.dumps(decoded) == metadata:
-                    decoded[split_key] = payload
-                    return (decoded if unchanged else json.dumps(decoded)), digest
+    if (prepared := _split_row(data, split_key, known=known, payload_digests=payload_digests)) is not None:
+        _, digest, decoded = prepared
+        return (decoded if known == digest else json.dumps(decoded)), digest
     text = json.dumps(data)
     return text, _digest(text)
 
 
+def _split_row(
+    data: Mapping[str, Any],
+    key: str | None,
+    *,
+    known: bytes | None = None,
+    payload_digests: _PayloadDigests | None = None,
+) -> tuple[str, bytes, dict[str, Any]] | None:
+    """Prepare a splittable row without serializing its large payload."""
+    if key is None or type(data) is not dict:
+        return None
+    payload = data.get(key)
+    if type(payload) is not str or len(payload) < 4096 or any(type(name) is not str for name in data):
+        return None
+    try:
+        payload_digest = _digest(payload) if payload_digests is None else payload_digests.digest(payload)
+    except UnicodeEncodeError:
+        return None  # JSON accepts unpaired surrogates and can combine pairs on decoding.
+    # Keep the payload's key in place. Split digests have a different width from full row digests.
+    metadata = json.dumps({**data, key: None})
+    digest = _digest(metadata) + payload_digest
+    decoded = json.loads(metadata)
+    # A changed row must be encoded from the same snapshot as its hint. Fall back if normalization
+    # changed the bytes (e.g. two nested keys encoded to the same JSON key).
+    if known != digest and json.dumps(decoded) != metadata:
+        return None
+    decoded[key] = payload
+    return metadata, digest, decoded
+
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def _is_plain_json(value: object) -> bool:
+    """Recognize values the durable JSON can restore without coercing their live types or contents."""
+    if type(value) is dict:
+        return all(type(key) is str and _is_plain_json(key) and _is_plain_json(item) for key, item in value.items())
+    if type(value) is list:
+        return all(map(_is_plain_json, value))
+    if type(value) is str:
+        # JSON decoding can combine two surrogate code points into one character.
+        return value.isascii() or not _SURROGATE.search(value)
+    if type(value) is float:
+        return math.isfinite(value)
+    return value is None or type(value) in (bool, int)
+
+
+def _without_inline_video_views(message: Message) -> Message:
+    if not message.videos:
+        return message
+    videos = [
+        video
+        for video in message.videos
+        if video.content is None or (video.metadata or {}).get(INLINE_TOOL_VIDEO_VIEW_KEY) is not True
+    ]
+    if len(videos) == len(message.videos):
+        return message
+    content = message.content
+    if (
+        is_media_follow_up(message)
+        and isinstance(content, str)
+        and content.startswith(MEDIA_FOLLOW_UP_TEXT)
+        and not (videos or message.images or message.audio or message.files)
+    ):
+        content = PRUNED_MEDIA_FOLLOW_UP_TEXT + content[len(MEDIA_FOLLOW_UP_TEXT) :]
+    return replace(message, videos=videos or None, content=content)
+
+
+def stored_replay_messages(run: AnyRunRecord) -> list[Message]:
+    """Return the unfolded messages a save writes, preserving exact media in recovery checkpoints."""
+    paused = run.status is RunStatus.paused
+    completed = run.status is RunStatus.completed
+    return [
+        _without_inline_video_views(message) if completed else message
+        for message in run.messages
+        if not message.from_history and (paused or message.role != "system")
+    ]
+
+
 def _stored_dict(run: AnyRunRecord) -> dict[str, Any]:
-    """Return ``run.to_dict()`` without the history copies its messages carry, which no save stores."""
-    return replace(run, messages=[message for message in run.messages if not message.from_history]).to_dict()
+    """Encode replay without transient completed video views or re-encoding settled tools."""
+    data = replace(run, messages=stored_replay_messages(run), tools=None).to_dict()
+    if run.tools is not None:
+        data["tools"] = [tool if isinstance(tool, SettledTool) else tool.to_dict() for tool in run.tools]
+    return data
 
 
 class _StoredRow(NamedTuple):
@@ -1235,6 +1439,17 @@ def _mirror(session: ConversationSession, saved: _Saved) -> None:
     # A new list, so a reader of the old one is unaffected. Only the store assigns a session's runs and summary, and
     # async callers run its writes in the database's lane one at a time, so no write's assignment overtakes another's.
     session.runs = runs
+
+
+def _ledger_metrics(data: Any) -> RunMetrics:  # noqa: ANN401 - a damaged row can hold any shape
+    """Decode projected counters, raising on an invalid shape instead of treating it as zero."""
+    metrics = RunMetrics.from_dict({"details": data.get("details")})
+    metrics.tokens = stored_token_counts(data) or TokenCounts()
+    for entry in chain.from_iterable((metrics.details or {}).values()):
+        if not (isinstance(entry, ModelMetrics) and isinstance(entry.id, str) and isinstance(entry.provider, str)):
+            raise TypeError
+        entry.tokens = stored_token_counts(entry.tokens.to_dict()) or TokenCounts()
+    return metrics
 
 
 def _upsert_usage(
@@ -1607,6 +1822,8 @@ def _write_run(
     kind: SessionKind,
     interrupted: bool,
     written: dict[str, _Rows],
+    *,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _Saved:
     """Write one run from its stored dict by ``ConversationStore.save_run``'s rules; an interrupted one is not final.
 
@@ -1645,8 +1862,17 @@ def _write_run(
         created_at=saved.created_at,
         updated_at=now,
         known=known,
+        payload_digests=payload_digests,
     )
-    messages = set_visible_messages(connection, names, run_id, data["messages"], data["status"], known=known)
+    messages = set_visible_messages(
+        connection,
+        names,
+        run_id,
+        data["messages"],
+        data["status"],
+        known=known,
+        payload_digests=payload_digests,
+    )
     _adopt_requester(connection, names, session_id, data.get("user_id"))
     if stored is None or (kind == "team" and data["status"] == RunStatus.paused.value):
         # A new row can be another session's that holds the id, and a paused team run's copy holds its paused member
@@ -1759,7 +1985,7 @@ def _commit_pg_save(
     tools, changed_tools, trim_tools = _encode_tools(raw_tools, known)
     messages, changed_messages, trim_messages = _encode_messages(run_id, data["messages"], data["status"], known)
     copied = _run_copy(session_id, data, columns, messages, tools, {row[0] for row in folded})
-    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_pg_runs(members)])
+    _with_members([LoggedRun(0, copied)], [entry.value for entry in _decode_runs(members)])
     run_args = (data.get("parent_run_id"), *astuple(columns), saved.updated_at, _digest(columns.record))
 
     with db.commit_pipeline():
@@ -1863,6 +2089,7 @@ def upsert_run(
     created_at: int,
     updated_at: int,
     known: _Rows | None = None,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[RunColumns, list[_EncodedRow]]:
     """Upsert the row and the tool rows of the run whose stored dict is ``data``; return its columns and tool rows.
 
@@ -1890,16 +2117,17 @@ def upsert_run(
         raise ValueError(_RUN_ID_CONFLICT)
     raw_tools = data.get("tools") or []
     split = not pg and (known is not None or columns.status in _NON_VISIBLE)
-    tools, changed, trim = _encode_tools(raw_tools, known, split=split)
+    tools, changed, trim = _encode_tools(raw_tools, known, split=split, payload_digests=payload_digests)
     _write_tools(connection, names, run_id, raw_tools, changed, trim=trim)
     return columns, tools
 
 
 def _encode_tools(
-    raw_tools: Sequence[Mapping[str, Any]],
+    raw_tools: Sequence[Mapping[str, Any] | SettledTool],
     known: _Rows | None,
     *,
     split: bool = False,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[list[_EncodedRow], list[tuple[int, str, bytes]], bool]:
     stored = known.tools if known is not None else []
     key = "result" if split else None
@@ -1907,7 +2135,14 @@ def _encode_tools(
     changed = []
     for i, tool in enumerate(raw_tools):
         prior = stored[i] if i < len(stored) else None
-        value, digest = _encode_row(tool, key, prior)
+        if isinstance(tool, SettledTool):
+            value = tool.to_dict() if tool.external_result else tool.row
+            tools.append((value, tool.digest))
+            if prior != tool.digest:
+                text = tool.checkpoint_row or (value if isinstance(value, str) else json.dumps(value))
+                changed.append((i, text, tool.digest))
+            continue
+        value, digest = _encode_row(tool, key, prior, payload_digests)
         tools.append((value, digest))
         if prior != digest:
             assert isinstance(value, str)
@@ -1919,7 +2154,7 @@ def _write_tools(
     connection: Connection,
     names: TableNames,
     run_id: str,
-    raw_tools: Sequence[Mapping[str, Any]],
+    raw_tools: Sequence[Mapping[str, Any] | SettledTool],
     changed: list[tuple[int, str, bytes]],
     *,
     trim: bool,
@@ -1941,7 +2176,10 @@ def _write_tools(
                 connection.store_id,
                 run_id,
                 *map(list, zip(*changed, strict=True)),
-                [raw_tools[i].get("tool_call_id") for i, *_ in changed],
+                [
+                    tool.tool_call_id if isinstance(tool, SettledTool) else tool.get("tool_call_id")
+                    for tool in (raw_tools[i] for i, *_ in changed)
+                ],
             ),
         )
     if trim:
@@ -1995,6 +2233,8 @@ def set_visible_messages(
     messages: Sequence[Mapping[str, Any]],
     status: str,
     known: _Rows | None = None,
+    *,
+    payload_digests: _PayloadDigests | None = None,
 ) -> _MessageRows:
     """Make the replay view of run ``run_id``, saved with ``status``, its message dicts, rewriting changed rows only.
 
@@ -2004,7 +2244,14 @@ def set_visible_messages(
     what the run's previous save left, holds is not sent. Returns each row's place, JSON or decoded value, and digest.
     """
     split = not isinstance(connection, PostgresSession) and (known is not None or status in _NON_VISIBLE)
-    rows, changed, trim = _encode_messages(run_id, messages, status, known, split=split)
+    rows, changed, trim = _encode_messages(
+        run_id,
+        messages,
+        status,
+        known,
+        split=split,
+        payload_digests=payload_digests,
+    )
     _write_messages(connection, names, run_id, rows, changed, trim=trim)
     return rows
 
@@ -2020,6 +2267,7 @@ def _encode_messages(
     known: _Rows | None,
     *,
     split: bool = False,
+    payload_digests: _PayloadDigests | None = None,
 ) -> tuple[_MessageRows, list[_MessageChange], bool]:
     paused = status == RunStatus.paused.value
     kept = [
@@ -2037,7 +2285,7 @@ def _encode_messages(
         message_id = message["id"]
         old = stored.get(message_id)
         prior = old[1] if old is not None and old[0] == position else None
-        value, digest = _encode_row(message, key, prior)
+        value, digest = _encode_row(message, key, prior, payload_digests)
         rows[message_id] = (position, value, digest)
         if prior != digest:
             assert isinstance(value, str)
@@ -2235,7 +2483,7 @@ def _logged_run(seq: int, decoded: Decoded[AnyRunRecord]) -> Decoded[LoggedRun]:
     return Decoded(LoggedRun(seq, decoded.value), decoded.complete)
 
 
-def _decode_pg_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
+def _decode_runs(rows: Iterable[tuple[Any, ...]]) -> list[Decoded[LoggedRun]]:
     return [
         _logged_run(
             seq,
@@ -2259,38 +2507,66 @@ def _decoded_runs(
     parameters: tuple[object, ...],
 ) -> list[Decoded[LoggedRun]]:
     """Decode runs in their replay view; each call parses its own copy of the JSON."""
-    if isinstance(connection, PostgresSession):
-        return _decode_pg_runs(_select_pg_runs(connection, names, condition, parameters))
-    rows = connection.execute(
-        f"SELECT seq, run_id, session_id, parent_run_id, {', '.join(_RECORD_COLUMNS)} "  # noqa: S608
-        f"FROM {relation(connection, names.log_runs)} AS run WHERE {condition}",
-        parameters,
-    ).fetchall()
-    run_ids = [run_id for _, run_id, *_ in rows]
-    messages = _rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
-    tools = _rows_by_run(connection, names.log_tools, run_ids)
-    return [
-        _logged_run(seq, run_record(run_id, session_id, parent, RunColumns(*columns), messages[run_id], tools[run_id]))
-        for seq, run_id, session_id, parent, *columns in rows
-    ]
+    rows = (
+        _select_pg_runs(connection, names, condition, parameters)
+        if isinstance(connection, PostgresSession)
+        else _select_sqlite_runs(connection, names, condition, parameters)
+    )
+    return _decode_runs(rows)
 
 
-def _rows_by_run(
+def _select_sqlite_runs(
+    connection: sqlite3.Connection,
+    names: TableNames,
+    condition: str,
+    parameters: tuple[object, ...],
+) -> Iterator[tuple[Any, ...]]:
+    rows = deque(
+        connection.execute(
+            f"SELECT seq, run_id, session_id, parent_run_id, {', '.join(_RECORD_COLUMNS)} "  # noqa: S608
+            f"FROM {relation(connection, names.log_runs)} AS run WHERE {condition}",
+            parameters,
+        ),
+    )
+    run_ids = [row[1] for row in rows]
+    messages = _collect_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL")
+    tools = _collect_rows_by_run(connection, names.log_tools, run_ids)
+
+    def consume() -> Iterator[tuple[Any, ...]]:
+        # All SQL has completed; drop each run's raw payloads as decoding advances.
+        while rows:
+            row = rows.popleft()
+            run_id = row[1]
+            yield (*row, messages.pop(run_id, ()), tools.pop(run_id, ()))
+
+    return consume()
+
+
+def _collect_rows_by_run(
     connection: Connection,
     table: str,
     run_ids: list[str],
     condition: str = "TRUE",
-) -> dict[str, list[dict[str, Any]]]:
-    """Decode the ``data`` of ``table``'s rows of the runs ``run_ids`` that meet ``condition``, by run, in ``ord`` order."""
-    decoded: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+) -> dict[str, list[str]]:
+    rows: defaultdict[str, list[str]] = defaultdict(list)
+    for run_id, data in _select_rows_by_run(connection, table, run_ids, condition):
+        rows[run_id].append(data)
+    return rows
+
+
+def _select_rows_by_run(
+    connection: Connection,
+    table: str,
+    run_ids: Sequence[str],
+    condition: str,
+) -> Iterable[tuple[Any, ...]]:
+    """Select raw JSON rows grouped by run and ordered by ``ord``."""
     predicate = matching(connection, "run_id")
-    for run_id, data in connection.execute(
+    return connection.execute(
         f"SELECT run_id, data FROM {relation(connection, table)} WHERE {condition} "  # noqa: S608
         f"AND {predicate} ORDER BY run_id, ord",
         (array(connection, run_ids),),
-    ):
-        decoded[run_id].append(json.loads(data))
-    return decoded
+    )
 
 
 def read_run_messages(
@@ -2301,8 +2577,10 @@ def read_run_messages(
     """Decode the unfolded stored messages of ``run_ids`` in ``ord`` order using the store's message codec."""
     if not run_ids:
         return {}
-    raw = _rows_by_run(connection, names.log_messages, list(run_ids), "folded_by IS NULL")
-    return {run_id: [Message.from_dict(item) for item in items] for run_id, items in raw.items()}
+    messages: dict[str, list[Message]] = {}
+    for run_id, data in _select_rows_by_run(connection, names.log_messages, run_ids, "folded_by IS NULL"):
+        messages.setdefault(run_id, []).append(Message.from_dict(json.loads(data)))
+    return messages
 
 
 def _loads_sql(alias: str, summaries: str) -> str:
@@ -2325,23 +2603,6 @@ def _after_latest_summary_sql(alias: str, summaries: str, *, barrier_only: bool 
         f"(SELECT row.through FROM {summaries} AS row WHERE row.session_id = {alias}.session_id "
         f"AND row.scope_key = {alias}.scope_key{barrier} ORDER BY row.id DESC LIMIT 1), 0)"
     )
-
-
-def _replay_summary(
-    connection: Connection,
-    summaries: str,
-    session_id: str,
-    owner_scope: str,
-) -> ScopeSummary | None:
-    """Return the text of the owner scope's latest summary row, which the session replays; a barrier has none."""
-    latest = connection.execute(
-        f"SELECT summary, created_at, id FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
-        "ORDER BY id DESC LIMIT 1",
-        (session_id, owner_scope),
-    ).fetchone()
-    if latest is None or latest[0] is None:
-        return None
-    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC), row_id=latest[2])
 
 
 def store_fold(
@@ -2468,6 +2729,7 @@ __all__ = [
     "save_native_after_checkpoint",
     "set_visible_messages",
     "store_fold",
+    "stored_replay_messages",
     "upsert_run",
     "watch_session_row",
     "write_with_session_state",

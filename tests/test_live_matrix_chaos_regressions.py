@@ -22,7 +22,6 @@ from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.cli import main as cli_main
 from mindroom.config.main import Config
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
 from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
@@ -34,6 +33,7 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import RevisionReplay, TurnRecord
+from mindroom.turns.replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
 from scripts.testing import fuzz_live_matrix as live_fuzz
 from tests.journal_helpers import admit_room_event
 from tests.support.turn_inputs import make_ingress_facts

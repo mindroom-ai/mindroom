@@ -9,11 +9,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
+from mindroom.ai_policy import entity_ai_policy_scope, selectable_models, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
+from mindroom.authorization import ReplyMembershipPendingError, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.config.models import split_model_reference
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
@@ -24,10 +25,6 @@ from mindroom.constants import (
     RuntimePaths,
 )
 from mindroom.dispatch_handoff import PreparedIngress, room_level_context_event
-from mindroom.dispatch_replay_guard import (
-    has_newer_unresponded_in_thread,
-    has_newer_unresponded_journal_thread_event,
-)
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
@@ -39,10 +36,12 @@ from mindroom.entity_resolution import current_internal_sender_ids, entity_ident
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.hooks.types import EVENT_BOT_READY, split_hook_source
+from mindroom.llm.request_context import bind_logging_config
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
     is_thread_history_degraded,
@@ -68,6 +67,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
 )
+from mindroom.model_selection_scope import joined_model_picker_entities, model_selection_targets
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import (
@@ -106,6 +106,10 @@ from mindroom.turn_record import (
     TurnRecord,
     canonicalize_turn_record,
 )
+from mindroom.turns.replay_guard import (
+    has_newer_unresponded_in_thread,
+    has_newer_unresponded_journal_thread_event,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -115,7 +119,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.coalescing.batch import PreparedTurn
-    from mindroom.command_turn_executor import CommandTurnExecutor
+    from mindroom.commands.turn_executor import CommandTurnExecutor
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import DispatchEvent
@@ -258,7 +262,7 @@ def _split_opening_prompt_summary_inputs(
     return (prompt, all_prompt_event_ids) if prompt.strip() else None
 
 
-def _apply_root_thread_model(
+async def _apply_root_thread_model(
     deps: TurnDispatchDeps,
     turn: PreparedTurn,
     thread_id: str | None,
@@ -267,6 +271,15 @@ def _apply_root_thread_model(
     """Seed the opening pick before inheriting any remaining fork models."""
     choice = turn.thread_model_choice
     if choice is None:
+        return
+    requester_id = turn.facts.run_requester_id
+    dispatch_client = deps.runtime.client
+    if dispatch_client is None or not await ensure_room_membership_synced(
+        dispatch_client,
+        turn.room,
+        sender_id=requester_id,
+    ):
+        deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="membership_unavailable")
         return
     config, paths = deps.runtime.config, deps.runtime_paths
     entity = entity_identity_registry(config, paths).current_entity_name_for_user_id(choice.runtime_user_id)
@@ -283,16 +296,12 @@ def _apply_root_thread_model(
     if reason is not None or thread_id is None or thread_id not in turn.handled_turn.source_event_ids:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason=reason or "not_opening_turn")
         return
-    # Use the same sender rule as `!model`, including reply-authorized bridge accounts.
-    names = addressable_responder_names(
-        turn.facts.run_requester_id,
-        turn.room.room_id,
-        config,
-        paths,
-        deps.runtime.agent_reply_memberships,
+    membership_index = deps.runtime.agent_reply_memberships
+    names = tuple(
+        name for name, _ in joined_model_picker_entities(turn.room, requester_id, config, paths, membership_index)
     )
-    if not names:
-        deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="no_addressable_responder")
+    if not names or split_model_reference(choice.model)[0] not in selectable_models(config, names):
+        deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="model_not_selectable")
         return
     root = (turn.handled_turn.source_event_metadata or {}).get(thread_id)
     timestamp_ms = turn.event.server_timestamp if turn.event.event_id == thread_id else None
@@ -301,7 +310,14 @@ def _apply_root_thread_model(
         thread_id=thread_id,
         root_timestamp_ms=timestamp_ms if root is None else root.timestamp_ms,
         model_name=choice.model,
-        entity_names=names,
+        entity_names=model_selection_targets(
+            choice.model,
+            requester_id,
+            turn.room.room_id,
+            config,
+            paths,
+            membership_index,
+        ),
         parent_thread_id=_same_room_fork_parent_thread_id(thread_history, thread_id, room_id=turn.room.room_id),
     )
 
@@ -460,12 +476,15 @@ async def run_response_action(
     if action.kind != "team":
         return await runner.generate_response(request)
     assert action.form_team is not None
-    mode = action.form_team.mode
+    team = action.form_team
+    mode = team.mode
     assert mode is not None
     return await runner.generate_team_response_helper(
         request,
-        member_names=action.form_team.eligible_member_names,
+        member_names=team.eligible_member_names,
         team_mode=mode.value,
+        configured_team=team.intent is TeamIntent.CONFIGURED_TEAM,
+        allow_text_logs=team.intent is not None and len(team.requested_members) == len(team.eligible_member_names),
     )
 
 
@@ -693,24 +712,25 @@ class TurnDispatcher:
             prompt = turn.event.body
             if turn.payload.voice_transcript:
                 prompt = prompt.removeprefix(VOICE_PREFIX)
-        create_background_task(
-            maybe_generate_prompt_summary(
-                self._client(),
-                turn.room.room_id,
-                thread_id,
-                self.deps.runtime.config,
-                self.deps.runtime_paths,
-                prompt_event_ids=prompt_event_ids,
-                prompt=prompt,
-                prompt_as_shown=bool(routed_event_ids),
-                conversation_reader=self.deps.resolver.deps.conversation_reader,
-                entity_name=self.deps.agent_name,
-                membership_index=self.deps.runtime.agent_reply_memberships,
-                requester_id=turn.facts.run_requester_id,
-            ),
-            name=f"prompt_summary_{turn.room.room_id}_{thread_id}",
-            owner=self.deps.runtime,
-        )
+        with bind_logging_config(lambda: self.deps.runtime.config):
+            create_background_task(
+                maybe_generate_prompt_summary(
+                    self._client(),
+                    turn.room.room_id,
+                    thread_id,
+                    self.deps.runtime.config,
+                    self.deps.runtime_paths,
+                    prompt_event_ids=prompt_event_ids,
+                    prompt=prompt,
+                    prompt_as_shown=bool(routed_event_ids),
+                    conversation_reader=self.deps.resolver.deps.conversation_reader,
+                    entity_name=self.deps.agent_name,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    requester_id=turn.facts.run_requester_id,
+                ),
+                name=f"prompt_summary_{turn.room.room_id}_{thread_id}",
+                owner=self.deps.runtime,
+            )
 
     async def _maybe_queue_passive_thread_summary(
         self,
@@ -781,21 +801,22 @@ class TurnDispatcher:
             trusted_sender_ids = current_internal_sender_ids(config, paths)
             count_hint = max(0, thread_summary_message_count_hint(history, trusted_sender_ids=trusted_sender_ids) - 1)
         if should_queue_thread_summary(room_id, thread_id, config, paths, message_count_hint=count_hint):
-            create_background_task(
-                maybe_generate_thread_summary(
-                    self._client(),
-                    room_id,
-                    thread_id,
-                    config,
-                    paths,
-                    conversation_reader=reader,
-                    entity_name=self.deps.agent_name,
-                    membership_index=self.deps.runtime.agent_reply_memberships,
-                    delivered_response=None,
-                ),
-                name=f"passive_thread_summary_{room_id}_{thread_id}",
-                owner=self.deps.runtime,
-            )
+            with bind_logging_config(lambda: self.deps.runtime.config):
+                create_background_task(
+                    maybe_generate_thread_summary(
+                        self._client(),
+                        room_id,
+                        thread_id,
+                        config,
+                        paths,
+                        conversation_reader=reader,
+                        entity_name=self.deps.agent_name,
+                        membership_index=self.deps.runtime.agent_reply_memberships,
+                        delivered_response=None,
+                    ),
+                    name=f"passive_thread_summary_{room_id}_{thread_id}",
+                    owner=self.deps.runtime,
+                )
 
     async def _with_routed_text(self, turn: PreparedTurn) -> PreparedTurn | None:
         """Return a routed turn with its steward's prompt, the route's text or its long-text file's, or None while unread."""
@@ -1395,7 +1416,7 @@ class TurnDispatcher:
             path=context_path,
         )
         try:
-            _apply_root_thread_model(self.deps, turn, target.resolved_thread_id, context.thread_history)
+            await _apply_root_thread_model(self.deps, turn, target.resolved_thread_id, context.thread_history)
         except OSError:
             self.deps.logger.warning("Opening model storage failed", thread_id=target.resolved_thread_id, exc_info=True)
         _inherit_fork_thread_models(self.deps, turn, target.resolved_thread_id, context.thread_history)

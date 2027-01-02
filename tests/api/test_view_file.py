@@ -22,6 +22,7 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ViewFileRequest
 from tests.support.common import loop_runs_while_blocked
+from tests.support.video import clip_bytes
 
 TOKEN = "view-file-test-token"  # noqa: S105
 HEADERS = {"x-mindroom-sandbox-token": TOKEN}
@@ -170,13 +171,13 @@ async def test_view_file_endpoint_keeps_event_loop_responsive_during_decode(
     loop = asyncio.get_running_loop()
     view_saw_loop_running: list[bool] = []
 
-    def blocking_view(_path: str, *, workspace: Path, file_access: FileAccess) -> ToolValue:
+    def blocking_view(_path: str, *, workspace: Path, file_access: FileAccess, **_limits: int) -> ToolValue:
         assert workspace.name == "workspace"
         assert file_access == "workspace"
         view_saw_loop_running.append(loop_runs_while_blocked(loop))
         return ToolValue(content="decoded")
 
-    monkeypatch.setattr(sandbox_runner, "view_agent_image", blocking_view)
+    monkeypatch.setattr(sandbox_runner, "view_agent_media", blocking_view)
     request = type("Request", (), {"app": client.app})()
 
     response = await sandbox_runner.view_file_in_worker(request, ViewFileRequest(**_view(workspace, "plot.png")))
@@ -230,3 +231,25 @@ async def test_view_file_endpoint_reads_the_routing_agent_workspace_in_a_prepare
     assert isinstance(result, ToolValue)
     assert result.images
     assert result.images[0].content == data
+
+
+@pytest.mark.parametrize("excessive", [False, True])
+def test_worker_file_view_transports_original_video_with_existing_cap(
+    view_file_client: tuple[TestClient, Path],
+    excessive: bool,
+) -> None:
+    """Video uses the existing bounded transport; no partial video is returned."""
+    client, workspace = view_file_client
+    data = clip_bytes()
+    (workspace / "clip.mp4").write_bytes(data.ljust(10 * 1024 * 1024 + 1, b"\0") if excessive else data)
+    response = client.post("/api/sandbox-runner/view-file", headers=HEADERS, json=_view(workspace, "clip.mp4"))
+    assert response.status_code == 200
+    result = decode_media_result(response.json()["result"])
+    assert isinstance(result, ToolValue)
+    if excessive:
+        assert not result.videos
+        assert "limit" in json.loads(result.content)["message"]
+    else:
+        assert result.videos
+        assert result.videos[0].content == data
+        assert json.loads(result.content)["path"] == "clip.mp4"

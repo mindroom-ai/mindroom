@@ -28,6 +28,7 @@ __all__ = [
     "JobTool",
     "authorized_tool_call",
     "check_current_execution_authority",
+    "current_execution_grant",
     "current_job_call",
     "enclosing_grant",
     "without_tool_call_authority",
@@ -121,6 +122,13 @@ def current_job_call() -> JobCall | None:
     """Return the exact call whose result a management tool consumes."""
     current = _CALL.get()
     return current.call if current is not None else None
+
+
+def current_execution_grant() -> tuple[ToolExecutionIdentity, JobCall] | None:
+    """Return the actor and exact tool grant for the entering application, not an enclosing call's grant."""
+    if (current := _CALL.get()) is not None and current.entering:
+        return current.owner, current.call
+    return None
 
 
 def check_current_execution_authority(

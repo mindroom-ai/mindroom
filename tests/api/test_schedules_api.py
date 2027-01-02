@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -158,6 +159,7 @@ def test_list_schedules_success(test_client: TestClient) -> None:
     assert tasks_by_id["once1234"]["new_thread"] is False
     assert tasks_by_id["once1234"]["history_limit"] is None
     assert tasks_by_id["once1234"]["silent"] is False
+    assert tasks_by_id["once1234"]["skip_if_running"] is False
     assert tasks_by_id["cron1234"]["cron_expression"] == "0 9 * * *"
     assert tasks_by_id["cron1234"]["new_thread"] is True
     assert tasks_by_id["cron1234"]["thread_id"] is None
@@ -1042,3 +1044,34 @@ def test_list_and_update_schedules_expose_and_preserve_cron_timezone(test_client
     assert keep_local.json()["cron_timezone"] == "America/Los_Angeles"
     assert keep_local.json()["cron_description"] == "At 10:30 (America/Los_Angeles)"
     assert keep_local.json()["created_by"] == "@user:localhost"
+
+
+@pytest.mark.parametrize("enable", [True, False, None])
+def test_overlap_option_round_trips_on_update_and_list(test_client: TestClient, enable: bool | None) -> None:
+    """PUT can toggle the recurring option; omission leaves it unchanged for GET."""
+    _record_test_room()
+    task = _task("cron1234", schedule_type="cron", cron_fields={"minute": "0", "hour": "9"})
+    if enable is not True:
+        task = replace(task, workflow=task.workflow.model_copy(update={"skip_if_running": True}))
+    client = AsyncMock()
+    with (
+        _served_by(client),
+        patch("mindroom.api.schedules.require_scheduled_task", return_value=task),
+        patch("mindroom.api.schedules.save_edited_scheduled_task") as save,
+        patch("mindroom.api.schedules.get_scheduled_tasks_for_room") as list_tasks,
+    ):
+
+        def save_to_room(*, workflow: ScheduledWorkflow, **_kwargs: object) -> ScheduledTaskRecord:
+            updated_task = replace(task, workflow=workflow)
+            list_tasks.return_value = [updated_task]
+            return updated_task
+
+        save.side_effect = save_to_room
+        body: dict[str, object] = {"room_id": "test_room"}
+        if enable is not None:
+            body["skip_if_running"] = enable
+        updated = test_client.put("/api/schedules/cron1234", json=body)
+        listed = test_client.get("/api/schedules")
+    assert updated.status_code == listed.status_code == 200
+    assert updated.json()["skip_if_running"] is (enable is not False)
+    assert listed.json()["tasks"][0]["skip_if_running"] is (enable is not False)

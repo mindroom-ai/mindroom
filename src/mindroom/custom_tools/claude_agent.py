@@ -24,16 +24,16 @@ from claude_agent_sdk import (
 )
 
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
-from mindroom.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.providers.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_requester_id, get_tool_runtime_context
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
-from mindroom.tools.native_helpers import validate_action_params
+from mindroom.tool_system.native_helpers import validate_action_params
 
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction

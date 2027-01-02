@@ -857,15 +857,17 @@ def collect_requester_daily_usage(
     runtime_paths: RuntimePaths,
     since: float,
     prices: Mapping[tuple[str, str], PricedModel] | None = None,
-) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage]:
+) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage, bool]:
     """Collect each canonical requester's daily usage by model across admin sources, with the scan's daily coverage.
 
     The rows and coverage equal the ``user_breakdown`` daily rows and the ``daily_coverage`` of
     ``collect_admin_usage(include_daily=True, since=since)``, without computing the report's other views.
     ``prices`` overrides the config-derived rates applied to those rows.
+    The last result flags busy stores for the budget monitor, independently of coverage.
     """
     scanned_sources: set[str] = set()
     unavailable_sources: set[str] = set()
+    busy_sources: set[str] = set()
     requester_days: dict[str | None, _DailyUsageAccumulator] = {}
     prices = model_prices(config) if prices is None else prices
     for row, entries in _dated_admin_rows(
@@ -874,6 +876,7 @@ def collect_requester_daily_usage(
         scanned_sources,
         unavailable_sources,
         canonical_requester=_canonical_requester_resolver(config, runtime_paths),
+        busy_sources=busy_sources,
     ):
         for entry in entries:
             requester_days.setdefault(entry[0].requester_id, _DailyUsageAccumulator(prices)).add_run(
@@ -886,6 +889,7 @@ def collect_requester_daily_usage(
     return (
         {requester_id: days.rows() for requester_id, days in requester_days.items()},
         UsageCoverage(len(scanned_sources), len(unavailable_sources), _DAILY_COVERAGE_NOTE),
+        bool(busy_sources),
     )
 
 
@@ -896,17 +900,24 @@ def _dated_admin_rows(
     unavailable: set[str],
     *,
     canonical_requester: Callable[[str], str] | None = None,
+    busy_sources: set[str] | None = None,
 ) -> Iterator[tuple[UsageSessionRow, list[_ModelUsageEntry]]]:
     """Share admission and dated evidence across retained spend scans."""
+
+    def note_unavailable(diagnostic: UsageStorageDiagnostic) -> None:
+        unavailable.add(diagnostic.path_label)
+        if busy_sources is not None and diagnostic.status == "busy":
+            busy_sources.add(diagnostic.path_label)
+
     seen_runs: set[tuple[str, str, str]] = set()
     for source in sources:
         if isinstance(source, UsageStorageDiagnostic):
-            unavailable.add(source.path_label)
+            note_unavailable(source)
             continue
         scanned.add(source.path_label)
         for item in iter_usage_storage_rows(source, since=since):
             if isinstance(item, UsageStorageDiagnostic):
-                unavailable.add(item.path_label)
+                note_unavailable(item)
                 continue
             row = _canonical_row(item, canonical_requester) if canonical_requester is not None else item
             if entries := _admitted_runs(

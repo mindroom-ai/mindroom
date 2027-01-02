@@ -784,6 +784,68 @@ def test_claim_firing_enforces_once_disabled_expired_cooldown_and_rate_limit(tmp
     assert store.claim_firing(f_r4.id, now=7600.0) == "claimed"
 
 
+@pytest.mark.parametrize("replace_rule", [True, False], ids=["replaced", "expired"])
+def test_claim_rechecks_terminal_pr_after_preflight(tmp_path: Path, replace_rule: bool) -> None:
+    """Claim rechecks eligibility and only retires a PR watch of the firing's own generation."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    source = GitHubPRSourceSpec(repo="org/repo", number=1)
+    rule = store.create_trigger(_make_record(source=source, expires_at=1203.0))
+    event = _make_event(
+        source_type="github_pr",
+        source_id=source.repo,
+        kind="github_pr.closed",
+        data={"terminal": True},
+    )
+    assert store.update_github_pr_checkpoint_and_enqueue(
+        rule.trigger_id,
+        GitHubPRCheckpoint(pr_state="closed", updated_at=1200.0),
+        event=event,
+    )
+    (firing,) = store.list_firings(trigger_id=rule.trigger_id)
+    assert store.defer_pending_firing(firing.id, "triage unavailable", now=1201.0) == "retrying"
+    (pending,) = store.list_firings(trigger_id=rule.trigger_id)
+
+    assert store.can_claim_now(firing.id, now=1202.0) == "ok"
+    assert store.list_firings(trigger_id=rule.trigger_id) == [pending]
+    assert store.get_trigger(rule.trigger_id) == rule
+
+    live_rule = rule
+    if replace_rule:
+        # Ordinary deletes cascade; retain the pending ledger row to exercise the stale-generation guard.
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DELETE FROM github_pr_checkpoints WHERE trigger_id = ?", (rule.trigger_id,))
+            conn.execute("DELETE FROM reactive_triggers WHERE trigger_id = ?", (rule.trigger_id,))
+        assert store.can_claim_now(firing.id, now=1207.0) == "missing"
+        assert store.claim_firing(firing.id, now=1207.0) == "missing"
+        assert store.list_firings(trigger_id=rule.trigger_id) == [pending]
+        live_rule = store.create_trigger(
+            _make_record(trigger_id=rule.trigger_id, owner_user_id=_OTHER_OWNER, source=source),
+        )
+
+    reason = "rule_replaced" if replace_rule else "expired"
+    assert store.can_claim_now(firing.id, now=1207.0) == reason
+    assert store.list_firings(trigger_id=rule.trigger_id) == [pending]
+    assert store.get_trigger(rule.trigger_id) == live_rule
+    assert store.claim_firing(firing.id, now=1208.0, triage_reason="Relevant") == reason
+    assert store.list_firings(trigger_id=rule.trigger_id) == [
+        pending.model_copy(
+            update={
+                "status": "skipped",
+                "triage_reason": "Relevant",
+                "error_message": reason,
+                "next_retry_at": None,
+                "updated_at": 1208.0,
+            },
+        ),
+    ]
+    if not replace_rule:
+        live_rule = live_rule.model_copy(
+            update={"enabled": False, "disabled_reason": "pr_closed", "updated_at": 1208.0},
+        )
+    assert store.get_trigger(rule.trigger_id) == live_rule
+
+
 def test_delivery_retry_exponential_backoff_and_terminal_failure(tmp_path: Path) -> None:
     """mark_delivery_retry backs off exponentially and marks failed after max_attempts."""
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))

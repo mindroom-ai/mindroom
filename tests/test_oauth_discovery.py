@@ -27,7 +27,7 @@ from mindroom.oauth.discovery import (
     oauth_runtime_bootstrapper,
 )
 from mindroom.oauth.providers import OAuthProvider, OAuthProviderError
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.outbound_http.server_fetch import ServerFetchUrlError
 from tests.oauth_test_utils import oauth_authorization_url
 
 if TYPE_CHECKING:
@@ -130,8 +130,8 @@ def _install_dns_rebinding(monkeypatch: pytest.MonkeyPatch, *, safe_resolutions:
         msg = "unsafe address reached the network backend"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", resolve)
-    monkeypatch.setattr("mindroom.server_fetch_url.AnyIOBackend.connect_tcp", unexpected_connect)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", resolve)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.AnyIOBackend.connect_tcp", unexpected_connect)
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +139,7 @@ def _allow_example_test_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     _DISCOVERY_CACHE.clear()
     _DYNAMIC_CLIENT_REGISTRATION_LOCKS.clear()
     monkeypatch.setattr(
-        "mindroom.server_fetch_url.socket.getaddrinfo",
+        "mindroom.outbound_http.server_fetch.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],
     )
 
@@ -517,7 +517,7 @@ async def test_cached_endpoints_are_revalidated_before_reuse(
         address = "10.0.0.5" if blocked_auth_host and host == "auth.example.test" else "93.184.216.34"
         return [(0, 0, 0, "", (address, 0))]
 
-    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", resolve)
+    monkeypatch.setattr("mindroom.outbound_http.server_fetch.socket.getaddrinfo", resolve)
     monkeypatch.setattr("mindroom.oauth.discovery.httpx.AsyncClient", _ResourceOriginDiscoveryClient)
     config = OAuthDiscoveryConfig(
         resource="https://resource.example.test",

@@ -42,6 +42,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
+from mindroom.logging_config import exception_log_fields, text_shape
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
@@ -60,13 +61,7 @@ from mindroom.providers.login_notices import (
     mark_disconnected_notice_sent,
 )
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
-from mindroom.reply_turn.request import (
-    correlation_id_for_request,
-    reply_authorization_entity_names,
-    requester_remains_authorized,
-)
-from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.response_attempt import (
+from mindroom.reply_turn.attempt import (
     ResponseAttemptDeps,
     ResponseAttemptRequest,
     ResponseAttemptRunner,
@@ -74,6 +69,12 @@ from mindroom.response_attempt import (
     add_stop_button_if_wanted,
     run_cancellable_span_work,
 )
+from mindroom.reply_turn.request import (
+    correlation_id_for_request,
+    reply_authorization_entity_names,
+    requester_remains_authorized,
+)
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.response_lifecycle import ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
@@ -105,7 +106,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.message_target import MessageTarget
-    from mindroom.participation import ParticipationGate
+    from mindroom.participation.gate import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.reply_turn.request import ResponseRequest
@@ -262,15 +263,6 @@ class LockedTurns:
 
         return notify
 
-    def _log_delivery_failure(self, *, response_kind: str, error: Exception) -> None:
-        """Log one response delivery failure with its raw error text; the attempt runner logged its traceback."""
-        self.deps.logger.error(
-            "Error in response delivery",
-            response_kind=response_kind,
-            failure_reason=str(error),
-            error_type=error.__class__.__name__,
-        )
-
     def thread_summary_message_count_hint(self, request: ResponseRequest) -> int:
         """Return the thread's size after this reply, counted from the request's visible history; it can over-count."""
         return thread_summary_message_count_hint(
@@ -382,6 +374,7 @@ class LockedTurns:
                         execution_identity=execution_identity,
                         team_name=team_name,
                         source=source,
+                        handoff_author_id=origin._handoff_author_id,
                     )
                 except (MemoryPolicyError, MemoryBackendUnavailableError):
                     self._report_memory_failure(selector)
@@ -580,7 +573,10 @@ class LockedTurns:
             try:
                 return await approval_suspension_handler(error)
             except Exception as suspension_error:
-                self.deps.logger.exception("approval_suspension_failed", error=str(suspension_error))
+                self.deps.logger.error(  # noqa: TRY400
+                    "approval_suspension_failed",
+                    **exception_log_fields(suspension_error),
+                )
                 # The span's exit shows the failure unless the pause already committed, which hands the reply to its
                 # approval's failure settlement.
                 return FinalDeliveryOutcome(
@@ -592,9 +588,17 @@ class LockedTurns:
                 raise
             if participation is not None and participation.decline("run_failed_before_decision"):
                 # A failure before the participation decision stays quiet.
-                self.deps.logger.exception("Response skipped before participation", error=str(error))
+                self.deps.logger.error(  # noqa: TRY400
+                    "Response skipped before participation",
+                    **exception_log_fields(error),
+                )
                 return participation_silence(participation)
-            self._log_delivery_failure(response_kind=response_kind, error=error)
+            self.deps.logger.error(  # noqa: TRY400
+                "Error in response delivery",
+                response_kind=response_kind,
+                error_type=type(error).__name__,
+                failure_reason_shape=text_shape(str(error)),
+            )
             if isinstance(error, PausePresentationError):
                 # The run paused, but its reply could not show the pause: no approval exists for it.
                 return FinalDeliveryOutcome(ending=Failed(FailureCause.APPROVAL_NOT_STARTED))

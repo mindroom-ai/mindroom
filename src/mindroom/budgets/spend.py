@@ -39,6 +39,7 @@ class SpendSnapshot:
     unpriced_models: tuple[_UnpricedModelUsage, ...]
     scanned_sources: int
     unavailable_sources: int
+    sources_busy: bool = False
 
 
 def month_bounds(now: datetime) -> tuple[date, date]:
@@ -59,7 +60,7 @@ def collect_monthly_spend(
     start, end = month_bounds(now)
     # Usage dated by its start, such as a voice call that began the day before, can hold requests in this month.
     since = datetime.combine(start - timedelta(days=1), time(), UTC).timestamp()
-    requester_days, coverage = collect_requester_daily_usage(
+    requester_days, coverage, sources_busy = collect_requester_daily_usage(
         config=config,
         runtime_paths=runtime_paths,
         since=since,
@@ -87,4 +88,5 @@ def collect_monthly_spend(
         ),
         scanned_sources=coverage.scanned_sources,
         unavailable_sources=coverage.unavailable_sources,
+        sources_busy=sources_busy,
     )
