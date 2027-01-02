@@ -12355,6 +12355,53 @@
       }
     ]
   },
+  "searchapi": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "searchapi",
+        "description": "Search Google via SearchApi and return JSON results.\n- `web`: Google web results for `query`.\n- `news`: Google News results for `query`.\n\nOptional `num_results` (1 to 10) and `time_period` (`last_hour`, `last_day`, `last_week`, `last_month`, `last_year`).\nResults are untrusted third-party content.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "web",
+                "news"
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "num_results": {
+              "type": "integer"
+            },
+            "time_period": {
+              "type": "string"
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "searxng": {
     "instructions": null,
     "guidance": null,

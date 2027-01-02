@@ -419,6 +419,9 @@ script = []
 scrapegraph = [
   "scrapegraph-py>=2.1",
 ]
+searchapi = [
+  "httpx>=0.27",
+]
 searxng = []
 self_config = [
   "pydantic>=2",

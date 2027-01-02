@@ -307,6 +307,7 @@ _TEXT_ERROR_PREFIXES = {
         "Error crawling ",
         "Error scraping ",
     ),
+    "searchapi": ("Error: ",),
     "searxng": ("Error fetching results from searxng: ",),
     "self_config": ("Error: ", "Error saving configuration: "),
     "serpapi": ("Error searching for the query ",),

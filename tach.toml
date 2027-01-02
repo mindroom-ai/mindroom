@@ -20429,6 +20429,7 @@ visibility = [
     "mindroom.custom_tools.matrix_api",
     "mindroom.custom_tools.microsoft_graph",
     "mindroom.custom_tools.script",
+    "mindroom.custom_tools.searchapi",
     "mindroom.custom_tools.serper",
     "mindroom.custom_tools.shared_directories",
     "mindroom.custom_tools.slack",
@@ -20662,6 +20663,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.script"
 depends_on = ["mindroom.custom_tools.script", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
+
+[[modules]]
+path = "mindroom.tools.searchapi"
+depends_on = ["mindroom.custom_tools.searchapi", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
 path = "mindroom.tools.searxng"
@@ -21600,6 +21605,10 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.context_scope",
 ]
+
+[[modules]]
+path = "mindroom.custom_tools.searchapi"
+depends_on = ["mindroom.tool_system.authoring", "mindroom.tools.native_helpers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.custom_tools.searxng"

@@ -111,6 +111,7 @@ DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "openweather": {"api_key": _KEY},
     "oxylabs": {"username": _KEY, "password": _KEY},
     "scrapegraph": {"api_key": _KEY},
+    "searchapi": {"api_key": _KEY},
     "searxng": {"host": _URL},
     "sql": {"db_url": "sqlite://"},
     "tavily": {"api_key": _KEY},
