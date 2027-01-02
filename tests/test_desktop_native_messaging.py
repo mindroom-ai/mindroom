@@ -43,7 +43,12 @@ from mindroom.desktop.browser_extension_install import (
     install_browser_extension,
     is_extension_version_outdated,
 )
-from mindroom.desktop.native_config import NativeBrowserConfig, NativeCaptureConfig, NativeDesktopConfig
+from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
+    NativeCaptureConfig,
+    NativeControllerEntry,
+    NativeDesktopConfig,
+)
 from mindroom.desktop.native_host import _NativeDesktopHost, _NativeHostDependencies, _serve_native_stream
 from mindroom.desktop.native_messaging_framing import (
     _CHUNK_THRESHOLD_BYTES,
@@ -954,9 +959,13 @@ async def test_browser_session_start_autosyncs_only_outdated_installed_extension
         allowed_app_ids=(),
         capture=NativeCaptureConfig(),
         browser=NativeBrowserConfig(enabled=layout != "disabled"),
-        controller=PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
-        allowed_requester_ids=("@requester:example.org",),
-        allowed_agent_names=("assistant",),
+        controllers=(
+            NativeControllerEntry(
+                PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
+                ("@requester:example.org",),
+                ("assistant",),
+            ),
+        ),
     )
     async with AsyncExitStack() as resources:
         await hub.start()

@@ -59,9 +59,13 @@ def _config() -> NativeDesktopConfig:
     return NativeDesktopConfig(
         revision=0,
         enabled=True,
-        controller=PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint"),
-        allowed_requester_ids=("@person:example.org",),
-        allowed_agent_names=("mind",),
+        controllers=(
+            NativeControllerEntry(
+                PinnedMatrixDevice("@controller:example.org", "CLOUD", "fingerprint"),
+                ("@person:example.org",),
+                ("mind",),
+            ),
+        ),
         allowed_app_ids=("com.apple.TextEdit",),
         capture=NativeCaptureConfig(max_screenshot_width=1200, jpeg_quality=75),
         browser=NativeBrowserConfig(),

@@ -87,9 +87,7 @@ def _config(
     return NativeDesktopConfig(
         revision=3,
         enabled=True,
-        controller=_CONTROLLER,
-        allowed_requester_ids=("@person:example.org",),
-        allowed_agent_names=("mind",),
+        controllers=(NativeControllerEntry(_CONTROLLER, ("@person:example.org",), ("mind",)),),
         allowed_app_ids=apps,
         capture=NativeCaptureConfig(),
         browser=NativeBrowserConfig(enabled=browser),
@@ -690,6 +688,7 @@ from mindroom.desktop.bridge_session import start_desktop_bridge_session
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeCaptureConfig,
+    NativeControllerEntry,
     NativeDesktopConfig,
     NativeFilesConfig,
     NativeShellConfig,
@@ -703,9 +702,7 @@ async def main() -> None:
     config = NativeDesktopConfig(
         revision=3,
         enabled=True,
-        controller=PinnedMatrixDevice("@controller:example.org", "CTRL1234", "ed25519-key"),
-        allowed_requester_ids=("@person:example.org",),
-        allowed_agent_names=("mind",),
+        controllers=(NativeControllerEntry(PinnedMatrixDevice("@controller:example.org", "CTRL1234", "ed25519-key"), ("@person:example.org",), ("mind",)),),
         allowed_app_ids=(),
         capture=NativeCaptureConfig(),
         browser=NativeBrowserConfig(enabled={browser_enabled!r}),

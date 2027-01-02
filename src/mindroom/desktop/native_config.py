@@ -175,7 +175,7 @@ class NativeShellConfig:
     enabled: bool = False
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class NativeDesktopConfig:
     """Complete non-secret configuration for one helper."""
 
@@ -188,38 +188,10 @@ class NativeDesktopConfig:
     shell: NativeShellConfig = field(default_factory=NativeShellConfig)
     controllers: tuple[NativeControllerEntry, ...] = ()
 
-    def __init__(
-        self,
-        *,
-        revision: int,
-        enabled: bool,
-        allowed_app_ids: tuple[object, ...],
-        capture: NativeCaptureConfig,
-        browser: NativeBrowserConfig,
-        files: NativeFilesConfig | None = None,
-        shell: NativeShellConfig | None = None,
-        controllers: tuple[NativeControllerEntry, ...] | None = None,
-        controller: PinnedMatrixDevice | None = None,
-        allowed_requester_ids: tuple[str, ...] | None = None,
-        allowed_agent_names: tuple[str, ...] | None = None,
-    ) -> None:
-        """Accept either multi-controller entries or single-controller fields."""
-        if controller is not None:
-            if controllers is not None:
-                raise NativeConfigError("invalid_request", "Provide either controllers or a single controller.")
-            controllers = (NativeControllerEntry(controller, allowed_requester_ids or (), allowed_agent_names or ()),)
-        elif allowed_requester_ids is not None or allowed_agent_names is not None:
-            raise NativeConfigError("invalid_request", "Native desktop controller must be set with allowlists.")
-        controllers = () if controllers is None else tuple(controllers)
-        _validate_controllers(controllers, enabled=enabled)
-        object.__setattr__(self, "revision", revision)
-        object.__setattr__(self, "enabled", enabled)
-        object.__setattr__(self, "allowed_app_ids", _allowed_app_ids(allowed_app_ids))
-        object.__setattr__(self, "capture", capture)
-        object.__setattr__(self, "browser", browser)
-        object.__setattr__(self, "files", NativeFilesConfig() if files is None else files)
-        object.__setattr__(self, "shell", NativeShellConfig() if shell is None else shell)
-        object.__setattr__(self, "controllers", controllers)
+    def __post_init__(self) -> None:
+        """Validate the controller list and normalize allowed applications."""
+        _validate_controllers(self.controllers, enabled=self.enabled)
+        object.__setattr__(self, "allowed_app_ids", _allowed_app_ids(self.allowed_app_ids))
 
     @property
     def controller(self) -> PinnedMatrixDevice:
@@ -301,7 +273,10 @@ class NativeDesktopConfig:
             revision=revision,
             enabled=enabled,
             controllers=controllers,
-            allowed_app_ids=_list_as_tuple(payload.get("allowed_app_ids"), "allowed application"),
+            allowed_app_ids=cast(
+                "tuple[str, ...]",
+                _list_as_tuple(payload.get("allowed_app_ids"), "allowed application"),
+            ),
             capture=capture,
             browser=browser,
             files=files,
@@ -310,7 +285,7 @@ class NativeDesktopConfig:
 
     def with_allowed_apps(self, raw: object) -> NativeDesktopConfig:
         """Validate an app-only edit without revalidating unrelated browser paths."""
-        return replace(self, allowed_app_ids=_list_as_tuple(raw, "allowed application"))
+        return replace(self, allowed_app_ids=cast("tuple[str, ...]", _list_as_tuple(raw, "allowed application")))
 
     def with_browser_config(self, raw: object) -> NativeDesktopConfig:
         """Edit the browser section, validating only new or changed filesystem paths."""
