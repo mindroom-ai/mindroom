@@ -101,6 +101,9 @@ arxiv = [
 ]
 atlassian = []
 attachments = []
+automatio = [
+  "httpx>=0.27",
+]
 aws_lambda = [
   "boto3>=1.40.8",
 ]

@@ -20,6 +20,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
 | [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
+| [`automatio`] | API key | Ranked web results and single pages read as Markdown. |
 
 ## Setup
 
@@ -37,6 +38,7 @@ Each API-backed tool also reads its key from the environment when no `api_key` i
 | `serper` | `SERPER_API_KEY` |
 | `linkup` | `LINKUP_API_KEY` |
 | `tinyfish` | `TINYFISH_API_KEY` |
+| `automatio` | `AUTOMATIO_API_KEY` |
 
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](index.md#automatic-dependency-installation).
 Every toolkit that has an `all` option enables all of its functions when `all: true`, regardless of the individual `enable_*` flags, except that [`tavily`] still provides only one search function.
@@ -333,6 +335,34 @@ agents:
     tools:
       - tinyfish:
           location: GB
+```
+
+## [`automatio`]
+
+`automatio` provides `automatio(action, query=None, country=None, language=None, url=None)` (`search`, `read`) on one Automatio API key.
+Create the key at <https://automatio.ai/integrations?tab=api-keys>.
+`automatio(action="search", query=...)` returns JSON results with `title`, `url`, `description`, and `date` when known.
+A call that passes `country` or `language` uses only its own values; with neither set anywhere, results are not limited to a country.
+`automatio(action="read", url=...)` reads one page per call and returns JSON with its `url`, `title`, and `content` as Markdown.
+Queries and page URLs are sent to Automatio's API and are subject to Automatio's terms, so do not pass private URLs or URLs that carry credentials or tokens.
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | Automatio API key; required unless `AUTOMATIO_API_KEY` is set. |
+| `country` | `text` | `null` | Default two-letter country code for searches, such as `us`. |
+| `language` | `text` | `null` | Default two-letter language code for searches, such as `en`. |
+| `max_content_length` | `number` | `20000` | Characters kept per page; values below 1 count as 1. |
+| `timeout` | `number` | `60` | Request timeout in seconds; values below 5 count as 5. |
+| `enable_search` | `boolean` | `true` | Enable `automatio(action="search")`. |
+| `enable_read` | `boolean` | `true` | Enable `automatio(action="read")`. |
+| `all` | `boolean` | `false` | Enable all functions. |
+
+```yaml
+agents:
+  researcher:
+    tools:
+      - automatio:
+          country: de
 ```
 
 ## Related Docs

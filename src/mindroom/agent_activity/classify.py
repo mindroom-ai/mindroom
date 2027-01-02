@@ -248,6 +248,7 @@ def _gmail_text_error(function_name: str, result: str) -> bool:
 # Match text only in toolkits whose successful results use a different format (structured or fixed prose).
 _TEXT_ERROR_PREFIXES = {
     "agent_manager": ("Error: ",),
+    "automatio": ("Error: ",),
     "aws_lambda": ("Error listing functions: ", "Error invoking function: "),
     "cal_com": (
         "Error: ",
