@@ -1543,7 +1543,9 @@ async def _summaries(
             return httpx.Response(200, json=claude_message([signed], stop_reason="compaction", usage=usage))
         return sse_reply(_assistant()["content"], usage=usage)
 
+    # A fold sends one of these: a new XML request, or a fork of the prompt that the provider still has cached.
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    monkeypatch.setattr("mindroom.history.summarizer.request_compaction_summary", summarize)
     if direct:
         conversation.wire.replies = [reported]
         monkeypatch.setattr(conversation, "respond", conversation.wire.respond)

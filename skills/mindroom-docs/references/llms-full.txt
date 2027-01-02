@@ -4252,7 +4252,7 @@ Native checkpoints survive restarts and are tied to their provider, configured m
 Changing only a `request_params` model override keeps the checkpoint stored; on OpenRouter Responses the override turns native compaction off, so the checkpoint is not replayed while the override is present.
 A warm text summary keeps the native replay prefix when it can prove the checkpoint covers the history it replaces.
 Responses can omit the automatic trigger from the summary request, but provider-triggered Claude keeps its original trigger and falls back to XML if the summary request approaches it.
-A custom automatic trigger makes warm text summaries ineligible.
+A provider compaction policy set through the model's own `context_management` makes warm text summaries ineligible; `threshold_tokens` and `threshold_percent` do not.
 The XML fallback can start from a readable Claude checkpoint whose covered history is unchanged, but cannot read encrypted Responses checkpoints.
 If a reply's request still would not fit, for example after a very large tool result, native compaction stays off for the rest of that reply and it [compacts as text](#compaction-during-a-reply).
 A completed response that carries a provider checkpoint logs a `Native compaction checkpoint` event with the trigger (`threshold_tokens`, `null` for an authored policy) and the checkpoint's serialized size in characters (`checkpoint_chars`).

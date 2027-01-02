@@ -73,7 +73,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   The fork keeps the tools, system prompt, and thinking setting unchanged, and sends the prompt as transient context so that Claude and OpenRouter cache breakpoints stay on the reply's prefix.
   It keeps replaying provider checkpoints, but OpenAI Responses routes leave out the automatic compaction trigger, which does not change the cached prefix.
 - A fork needs the reply's own model and connection, a prefix that still matches the request of the newest assistant answer within the route's cache lifetime, and room in the model's real context window.
-  `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output, a custom compaction trigger, or provider checkpoints that it cannot prove cover the history the summary replaces.
+  `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output, a provider compaction policy in the model config, or provider checkpoints that it cannot prove cover the history the summary replaces.
 - The fork's prompt asks for only the conversation and tool activity, because the resumed agent already receives the system prompt, tools, and standing context again.
 - A fork that is ineligible, refused, calls a tool, or fails falls back to a tool-less XML summary request.
   After a failed fork, backup summary models go before the original one, because its route just failed.
