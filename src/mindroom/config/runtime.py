@@ -625,6 +625,7 @@ def validate_loaded_config_source(
     *,
     uses_includes: bool,
     tolerate_plugin_load_errors: bool = False,
+    validate_change: Callable[[Config], None] | None = None,
 ) -> Config:
     """Validate and, when needed, persist one already-parsed config source."""
     path = runtime_paths.config_path
@@ -638,6 +639,8 @@ def validate_loaded_config_source(
             runtime_paths,
             tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         )
+        if validate_change is not None:
+            validate_change(config)
         if migration.changed:
             # Config commits write under this lock, so the migration's compare-and-replace cannot lose one.
             with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths)):

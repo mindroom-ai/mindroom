@@ -5322,7 +5322,8 @@ class TestDoctor:
         assert f"✗ Matrix homeserver HTTP 502: {homeserver}" in failing
         assert (
             f"✗ Matrix homeserver does not advertise MSC4186 Simplified Sliding Sync ({MSC4186_UNSTABLE_FEATURE}): "
-            f"{homeserver}. Set matrix_sync.mode: classic or upgrade the homeserver."
+            f"{homeserver}. Upgrade the homeserver to keep using Sliding Sync. "
+            "Use matrix_sync.mode: classic only with fresh storage or storage already bound to classic."
         ) in without_sliding_sync
 
     def test_doctor_prints_config_issues_whole_on_one_line(

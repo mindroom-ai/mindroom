@@ -24,7 +24,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi.testclient import TestClient
-from nio.durable import DurableSyncConfig, open_durable_sync
+from nio.durable import DurableSyncConfig, SlidingSyncConfig, open_durable_sync
 from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
@@ -1287,10 +1287,12 @@ async def test_owned_matrix_session_factory_creates_one_fresh_store_and_binding(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sliding", [False, True], ids=["classic", "sliding"])
 async def test_owned_matrix_session_factory_reopens_with_established_consumer_identity(
     tmp_path: Path,
+    sliding: bool,
 ) -> None:
-    """A later creation candidate must reopen the exact durable consumer."""
+    """Only the original mode can reopen the exact durable consumer, even after a refused switch."""
     first_candidate = UUID("22222222-2222-4222-8222-222222222222")
     later_candidate = UUID("33333333-3333-4333-8333-333333333333")
     runtime_paths = _runtime_paths(tmp_path)
@@ -1299,7 +1301,7 @@ async def test_owned_matrix_session_factory_reopens_with_established_consumer_id
         "AGENTDEVICE",
         "access-token",
     )
-    config = DurableSyncConfig(sync_timeout_ms=30_000)
+    config = DurableSyncConfig(sliding=SlidingSyncConfig() if sliding else None)
     journal = EventJournalStore.open_sqlite(tmp_path / "event-journal.db")
     principal = journal.principal(credentials.user_id)
     reopened: _owned_session.OwnedMatrixSession | None = None
@@ -1338,6 +1340,22 @@ async def test_owned_matrix_session_factory_reopens_with_established_consumer_id
             )
 
         before = await consumer_row()
+        original_mode = "sliding" if sliding else "classic"
+        with pytest.raises(
+            PermanentMatrixStartupError,
+            match=rf"restore matrix_sync\.mode: {original_mode} in YAML, then restart",
+        ) as error:
+            await _owned_session.open_owned_matrix_session(
+                "https://matrix.example.org",
+                credentials,
+                runtime_paths,
+                consumer_store=principal,
+                new_consumer_generation=later_candidate,
+                config=DurableSyncConfig(sliding=None if sliding else SlidingSyncConfig()),
+            )
+        assert isinstance(error.value.__cause__, nio.LocalProtocolError)
+        assert str(error.value.__cause__) == "durable store transport cannot be changed"
+
         reopened = await _owned_session.open_owned_matrix_session(
             "https://matrix.example.org",
             credentials,

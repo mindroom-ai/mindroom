@@ -263,5 +263,9 @@ async def open_owned_matrix_session(  # noqa: C901 - ordered store adoption, bin
         except BaseException:
             logger.exception("owned_matrix_http_cleanup_failed")
         if isinstance(error, nio.LocalProtocolError):
-            raise matrix_startup_error(str(error), permanent=True) from error
+            msg = str(error)
+            if msg == "durable store transport cannot be changed":
+                original = "sliding" if config.sliding is None else "classic"
+                msg = f"{msg}; restore matrix_sync.mode: {original} in YAML, then restart MindRoom"
+            raise matrix_startup_error(msg, permanent=True) from error
         raise

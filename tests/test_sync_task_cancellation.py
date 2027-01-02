@@ -167,6 +167,7 @@ def _mock_startup_config(*, members_of_rooms: dict[str, list[str]] | None = None
         background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
         budgets=None,
         database=defaults.database,
+        matrix_sync=defaults.matrix_sync,
         session_storage=defaults.session_storage,
         workflow_runs=defaults.workflow_runs,
         agents={"general": MagicMock()},

@@ -1280,7 +1280,7 @@ async def test_reload_that_loses_to_a_dashboard_save_adopts_nothing_and_stays_pe
     }
     real_load_attempt = load_config_attempt
 
-    def load_then_lose_to_dashboard_save(paths: object) -> object:
+    def load_then_lose_to_dashboard_save(paths: object, **_kwargs: object) -> object:
         attempt = real_load_attempt(paths)
         save_config(request_for(api_app), saved_payload)
         return attempt
@@ -1319,7 +1319,7 @@ async def test_one_edit_is_loaded_once_and_the_dashboard_holds_the_config_the_ru
     real_load_attempt = load_config_attempt
     load_attempts: list[object] = []
 
-    def counted_load_attempt(paths: object) -> object:
+    def counted_load_attempt(paths: object, **_kwargs: object) -> object:
         load_attempts.append(paths)
         return real_load_attempt(paths)
 

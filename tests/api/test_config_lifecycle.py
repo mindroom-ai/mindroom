@@ -494,7 +494,7 @@ class TestFileWatcherReload:
         runtime_paths = state.snapshot.runtime_paths
         real_load = load_config_attempt
 
-        def load_then_lose_race(paths: constants.RuntimePaths) -> ConfigLoad:
+        def load_then_lose_race(paths: constants.RuntimePaths, **_kwargs: object) -> ConfigLoad:
             attempt = real_load(paths)
             with state.config_lock:
                 state.snapshot = config_lifecycle._published_snapshot(state.snapshot)

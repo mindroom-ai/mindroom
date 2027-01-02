@@ -19,6 +19,7 @@ from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.api.conftest import api_snapshot, make_api_app
 from tests.support.config_reload import make_config_reload_lifecycle
 
@@ -71,7 +72,7 @@ async def test_config_load_in_a_thread_cannot_publish_after_shutdown(
     entered = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def load_then_pause(runtime_paths: RuntimePaths) -> ConfigLoad:
+    def load_then_pause(runtime_paths: RuntimePaths, **_kwargs: object) -> ConfigLoad:
         attempt = load_config_attempt(runtime_paths)
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=5)
@@ -131,6 +132,38 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
     assert lifecycle.status.fingerprint != current.source_fingerprint
     # The dashboard's generation advanced with the new bytes, so trigger delivery rebinds to it.
     lifecycle.rebind_published_config_consumers.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("original", "requested"), [("classic", "sliding"), ("sliding", "classic")])
+async def test_headless_matrix_reload_refuses_mode_but_applies_limits(
+    tmp_path: Path,
+    original: str,
+    requested: str,
+) -> None:
+    """The reload veto does not need a dashboard or a bot; explicit same-mode edits still apply."""
+    paths = _paths(tmp_path)
+    paths.config_path.write_text(f"matrix_sync: {{mode: {original}}}\n")
+    startup = load_config(paths)
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=startup, api_enabled=False)
+    lifecycle = runtime.config_reload
+    apply = lifecycle.apply_update_plan = AsyncMock(return_value=False)
+    before_replacement = lifecycle.before_runtime_replacement = AsyncMock()
+    refused = f"matrix_sync: {{mode: {requested}}}\n"
+    paths.config_path.write_text(refused)
+    await lifecycle._apply_queued_config_reload()
+    fingerprint = hashlib.sha256(refused.encode()).hexdigest()
+    assert lifecycle.status == ConfigReloadStatus(status="failed", fingerprint=fingerprint)
+    assert paths.config_path.read_text() == refused
+    assert not lifecycle.response_admission_gate.closed
+    apply.assert_not_awaited()
+    before_replacement.assert_not_awaited()
+
+    paths.config_path.write_text(f"matrix_sync: {{mode: {original}, max_response_bytes: 8000000}}\n")
+    await lifecycle._apply_queued_config_reload()
+    assert lifecycle.status.status == "applied"
+    apply.assert_awaited_once()
+    assert apply.await_args.args[1].new_config.matrix_sync.max_response_bytes == 8_000_000
 
 
 @pytest.mark.asyncio

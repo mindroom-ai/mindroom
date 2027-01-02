@@ -670,6 +670,7 @@ class _MultiAgentOrchestrator:
                 self.runtime_paths,
                 api_enabled=self.api_enabled,
                 shutdown_pending=lambda: self.config_reload.shutting_down,
+                validate=lambda config: self.config_reload.validate_matrix_sync_mode(config),
             ),
             shutdown_pending=self._shutdown_pending,
             apply_update_plan=self._apply_api_only_update_plan if self.no_matrix else self._apply_config_update_plan,
@@ -679,6 +680,7 @@ class _MultiAgentOrchestrator:
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._after_config_reload,
             config_update_lock=self._config_update_lock,
+            startup_sync_mode=None if self.no_matrix else self.config.matrix_sync.mode,
         )
         self._approval_hook_events = ApprovalHookEvents(self)
         self._approval_transport = ApprovalMatrixTransport(
@@ -2101,6 +2103,7 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             reminders=self._reminders,
             active_config=lambda: self.config,
+            validate_config_change=self.config_reload.validate_matrix_sync_mode,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
             redacted_event_ids=self._audit_redactions,

@@ -706,7 +706,7 @@ async def load_config(
 ) -> dict[str, Any]:
     """Return the committed configuration as authored, with its generation and state headers."""
     generation = config_lifecycle.committed_generation(request)
-    config, _ = config_lifecycle.read_committed_runtime_config(request)
+    config, _ = config_lifecycle.read_committed_runtime_config(request, editor=True)
     _set_config_generation_header(response, generation)
     # Keep config state metadata in headers so the payload is the config itself.
     response.headers[config_lifecycle.CONFIG_USES_INCLUDES_HEADER] = (

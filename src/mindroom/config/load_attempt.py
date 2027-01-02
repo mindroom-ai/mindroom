@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.main import (
     CONFIG_LOAD_USER_ERROR_TYPES,
     ConfigLoadUserError,
+    ConfigRuntimeValidationError,
     config_validation_issues,
 )
 from mindroom.config.runtime import validate_loaded_config_source
@@ -22,14 +23,19 @@ from mindroom.config.yaml_includes import (
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ConfigLoad", "config_error_detail", "load_config_attempt", "raw_source_fingerprint"]
+__all__ = ["ConfigLoad", "SyncModeChangeError", "config_error_detail", "load_config_attempt", "raw_source_fingerprint"]
 
 logger = get_logger(__name__)
+
+
+class SyncModeChangeError(ConfigRuntimeValidationError):
+    """A config edit tries to change the Matrix process's startup transport."""
 
 
 @dataclass(frozen=True)
@@ -81,7 +87,7 @@ def raw_source_fingerprint(source: bytes | str) -> str:
     return hashlib.sha256(source_bytes).hexdigest()
 
 
-def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
+def load_config_attempt(runtime_paths: RuntimePaths, *, validate: Callable[[Config], None] | None = None) -> ConfigLoad:
     """Load and validate the config files once, reporting a failure instead of raising it."""
     source_fingerprint: str | None = None
     parsed_fingerprint: str | None = None
@@ -109,6 +115,7 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
             runtime_paths,
             uses_includes=uses_includes,
             tolerate_plugin_load_errors=True,
+            validate_change=validate,
         )
         source_files = runtime_config.source_files
         source_fingerprint = runtime_config.source_fingerprint

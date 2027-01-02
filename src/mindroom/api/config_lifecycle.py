@@ -15,12 +15,14 @@ from mindroom.api.app_state import app_state
 from mindroom.config.commit import ConfigCommit, ConfigComposedFromIncludesError, write_config_commit
 from mindroom.config.load_attempt import (
     ConfigLoad,
+    SyncModeChangeError,
     config_error_detail,
     load_config_attempt,
 )
 from mindroom.config.main import (
     CONFIG_LOAD_USER_ERROR_TYPES,
     Config,
+    ConfigFileChangedError,
     ConfigRuntimeValidationError,
 )
 from mindroom.event_journal.opening import pending_event_journal_restart
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
     from fastapi.requests import HTTPConnection
 
     from mindroom import constants
+    from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.oauth.providers import OAuthProvider
 
 __all__ = [
@@ -151,14 +154,16 @@ def embedded_room_api_app(runtime_paths: constants.RuntimePaths) -> FastAPI | No
         return matches[0] if len(matches) == 1 else None
 
 
-def _registered_api_states() -> list[ApiState]:
-    """Return all live API states that still expose config state; the caller holds the registry lock."""
-    states: list[ApiState] = []
+def _registered_api_states() -> list[tuple[ApiState, EmbeddedRuntime | None]]:
+    """Return live API states and their embedded runtimes; the caller holds the registry lock."""
+    states: list[tuple[ApiState, EmbeddedRuntime | None]] = []
     for api_app in list(_REGISTERED_API_APPS):
         try:
-            states.append(require_api_state(api_app))
+            state = app_state(api_app)
         except TypeError:
             continue
+        if state.api_state is not None:
+            states.append((state.api_state, state.embedded))
     return states
 
 
@@ -288,8 +293,8 @@ def commit_dashboard_config(
     """Commit one dashboard save built against the request's snapshot, and return the published snapshot.
 
     Blocking: `build` validates the new config, which loads plugins, so callers run this in a worker thread.
-    A save replaces the whole config, so it is exempt from the file check and can repair a broken file no load
-    has read.
+    A save usually replaces the whole config, including a broken file no load has read. After a sync mode veto,
+    raw repair must still be based on the refused source.
     """
     state = require_api_state(request.app)
     pinned = bind_current_request_snapshot(request)
@@ -310,6 +315,8 @@ def commit_dashboard_config(
         )
     except HTTPException:
         raise
+    except ConfigFileChangedError as exc:
+        raise _stale_snapshot_error() from exc
     except ConfigComposedFromIncludesError as exc:
         # The code tells this permanent rejection apart from the retryable stale-write 409's plain string detail.
         raise HTTPException(
@@ -349,21 +356,31 @@ def _commit(
     come before the config file lock.
     """
     with _REGISTERED_API_APPS_LOCK, ExitStack() as stack:
-        states = {id(state): state for state in _registered_api_states()}
+        registered = _registered_api_states()
+        states = {id(state): state for state, _ in registered}
         if writer is not None:
             states[id(writer.state)] = writer.state
         for state in sorted(states.values(), key=id):
             stack.enter_context(state.config_lock)
+        refused_source = None
         if writer is not None:
             current = writer.state.snapshot
             if current.revision != writer.pinned.revision or current.runtime_paths != writer.pinned.runtime_paths:
                 raise _stale_snapshot_error()
+            if isinstance(current.load_error, SyncModeChangeError):
+                if commit.structured:
+                    raise current.load_error
+                refused_source = current.source_fingerprint
         targets = [state for state in states.values() if state.snapshot.runtime_paths == runtime_paths]
+        for state, embedded in registered:
+            if state.snapshot.runtime_paths == runtime_paths and embedded and embedded.validate_config_change:
+                embedded.validate_config_change(commit.config)
         write_config_commit(
             runtime_paths,
             commit,
             loaded=loaded,
             committed_uses_includes=any(state.snapshot.uses_includes for state in targets),
+            expected_source_fingerprint=refused_source,
         )
         for state in targets:
             state.snapshot = _published_snapshot(
@@ -395,11 +412,12 @@ def load_config_into_app(
     api_app: FastAPI,
     *,
     shutdown_pending: Callable[[], bool] | None = None,
+    validate: Callable[[Config], None] | None = None,
 ) -> ConfigLoad:
     """Load config from disk unless shutdown began or a newer commit won."""
     state = require_api_state(api_app)
     snapshot = state.snapshot
-    attempt = load_config_attempt(runtime_paths)
+    attempt = load_config_attempt(runtime_paths, validate=validate)
     with state.config_lock:
         if shutdown_pending is not None and shutdown_pending():
             return replace(attempt, superseded=True)
@@ -414,10 +432,13 @@ def load_config_into_app(
         same_source = (
             attempt.source_fingerprint is not None and attempt.source_fingerprint == current.source_fingerprint
         )
+        config = attempt.config or current.runtime_config
+        if isinstance(attempt.error, SyncModeChangeError) and (embedded := app_state(api_app).embedded):
+            config = embedded.active_config() if embedded.active_config is not None else config
         state.snapshot = _published_snapshot(
             current,
             increment_generation=not same_source,
-            runtime_config=attempt.config if attempt.config is not None else current.runtime_config,
+            runtime_config=config,
             load_error=attempt.error,
             source_fingerprint=attempt.source_fingerprint,
             uses_includes=attempt.uses_includes is True or (attempt.error is not None and current.uses_includes),
@@ -425,9 +446,10 @@ def load_config_into_app(
     return attempt
 
 
-def _loaded_runtime_config(snapshot: ApiSnapshot) -> tuple[Config, constants.RuntimePaths]:
+def _loaded_runtime_config(snapshot: ApiSnapshot, *, editor: bool = False) -> tuple[Config, constants.RuntimePaths]:
     """Return the snapshot's validated runtime config and runtime, or raise its load failure or the missing-config error."""
-    error = snapshot.load_error
+    # The refused source is visible only to the editor; runtime consumers keep the applied config.
+    error = None if not editor and isinstance(snapshot.load_error, SyncModeChangeError) else snapshot.load_error
     if isinstance(error, CONFIG_LOAD_USER_ERROR_TYPES):
         raise HTTPException(status_code=422, detail=config_error_detail(error))
     if error is not None or snapshot.runtime_config is None:
@@ -466,11 +488,9 @@ def read_app_committed_runtime_config(
         return _loaded_runtime_config(state.snapshot)
 
 
-def read_committed_runtime_config(
-    request: Request,
-) -> tuple[Config, constants.RuntimePaths]:
-    """Read the request's config only while the current config file is valid, raising the last load's failure."""
-    return _loaded_runtime_config(_request_or_current_snapshot(request))
+def read_committed_runtime_config(request: Request, *, editor: bool = False) -> tuple[Config, constants.RuntimePaths]:
+    """Read the request's config; the editor also needs to see a refused transport change."""
+    return _loaded_runtime_config(_request_or_current_snapshot(request), editor=editor)
 
 
 def last_good_runtime_config(request: Request) -> Config | None:

@@ -17,6 +17,7 @@ __all__ = [
     "EventJournalConfig",
     "MatrixSpaceConfig",
     "MatrixSyncConfig",
+    "MatrixSyncMode",
     "MatrixUserConfig",
     "MindRoomUserConfig",
     "RoomDirectoryVisibility",
@@ -24,7 +25,7 @@ __all__ = [
     "ServerEmojiConfig",
 ]
 
-_MatrixSyncMode = Literal["sliding", "classic"]
+MatrixSyncMode = Literal["sliding", "classic"]
 RoomJoinRule = Literal["invite", "public", "knock"]
 RoomDirectoryVisibility = Literal["public", "private"]
 
@@ -41,7 +42,7 @@ class MatrixSyncConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: _MatrixSyncMode = Field(
+    mode: MatrixSyncMode = Field(
         default="classic",
         description=(
             "Matrix sync transport. 'classic' uses /v3/sync and 'sliding' opts into MSC4186 Simplified Sliding"

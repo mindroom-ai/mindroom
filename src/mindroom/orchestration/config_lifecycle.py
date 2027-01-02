@@ -9,7 +9,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
+from mindroom.config.load_attempt import ConfigLoad, SyncModeChangeError, load_config_attempt
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.database_runtime import pending_database_restart
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.config.matrix import MatrixSyncMode
     from mindroom.constants import RuntimePaths
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
@@ -95,6 +96,7 @@ def load_published_config(
     *,
     api_enabled: bool,
     shutdown_pending: Callable[[], bool] | None = None,
+    validate: Callable[[Config], None] | None = None,
 ) -> ConfigLoad:
     """Load the config once, publishing it to the embedded dashboard API when one runs.
 
@@ -104,11 +106,11 @@ def load_published_config(
     if shutdown_pending is not None and shutdown_pending():
         return ConfigLoad(config=None, source_fingerprint=None, source_files=None, uses_includes=None, superseded=True)
     if not api_enabled:
-        return load_config_attempt(runtime_paths)
+        return load_config_attempt(runtime_paths, validate=validate)
     from mindroom.api import main as api_main  # noqa: PLC0415
     from mindroom.api.config_lifecycle import load_config_into_app  # noqa: PLC0415
 
-    return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending)
+    return load_config_into_app(runtime_paths, api_main.app, shutdown_pending=shutdown_pending, validate=validate)
 
 
 def hold_published_config(runtime_paths: RuntimePaths, *, api_enabled: bool) -> AbstractContextManager[Config]:
@@ -168,6 +170,7 @@ class ConfigReloadLifecycle:
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     shutdown_pending: Callable[[], bool] = lambda: False
+    startup_sync_mode: MatrixSyncMode | None = None
     _response_admission_apply_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _reload_task: asyncio.Task | None = field(default=None, init=False)
     _requested_at: float | None = field(default=None, init=False)
@@ -296,7 +299,20 @@ class ConfigReloadLifecycle:
         if self.shutting_down or published.superseded:
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
+        if isinstance(published.error, SyncModeChangeError):
+            self.rebind_published_config_consumers()
         return published
+
+    def validate_matrix_sync_mode(self, config: Config) -> None:
+        """Matrix transport is fixed for the process lifetime, even before any bot starts."""
+        if self.startup_sync_mode is not None and config.matrix_sync.mode != self.startup_sync_mode:
+            msg = (
+                f"Cannot change Matrix sync mode while MindRoom is running (started with matrix_sync.mode: "
+                f"{self.startup_sync_mode}). If Matrix sync is working, keep the running mode to hot-reload other "
+                "settings. If the mode does not match existing stores, set matrix_sync.mode in YAML to the mode "
+                "your existing stores use, then restart MindRoom."
+            )
+            raise SyncModeChangeError(msg)
 
     async def _update_config(self) -> bool | None:
         """Reload config, returning whether agents changed or ``None`` when superseded."""

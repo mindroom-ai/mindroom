@@ -1005,7 +1005,8 @@ def _check_matrix_homeserver(runtime_paths: RuntimePaths, config: Config | None 
             print_literal(
                 "[red]✗[/red] ",
                 f"Matrix homeserver does not advertise MSC4186 Simplified Sliding Sync ({MSC4186_UNSTABLE_FEATURE}): "
-                f"{homeserver}. Set matrix_sync.mode: classic or upgrade the homeserver.",
+                f"{homeserver}. Upgrade the homeserver to keep using Sliding Sync. "
+                "Use matrix_sync.mode: classic only with fresh storage or storage already bound to classic.",
             )
             return 0, 1, 0
         print_literal("[green]✓[/green] Matrix homeserver: ", homeserver)
