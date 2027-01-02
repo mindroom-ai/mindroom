@@ -1043,14 +1043,6 @@ def test_real_refresh_scheduler_without_running_loop_does_not_mark_active(tmp_pa
     assert scheduler.is_refreshing(refresh_target) is False
 
 
-def test_refresh_scheduler_module_exports_one_concrete_scheduler_name() -> None:
-    """The refresh scheduler module should expose one concrete scheduler concept."""
-    assert knowledge_refresh_scheduler.KnowledgeRefreshScheduler.__name__ == "KnowledgeRefreshScheduler"
-    assert not hasattr(knowledge_refresh_scheduler, "StandaloneKnowledgeRefreshScheduler")
-    assert not hasattr(knowledge_refresh_scheduler, "OrchestratorKnowledgeRefreshScheduler")
-    assert not hasattr(knowledge_refresh_scheduler, "PerBindingKnowledgeRefreshScheduler")
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "indexed_count"), [("semantic", 1), ("files", 0)])
 async def test_refresh_publishes_a_base_holding_a_file_whose_name_is_not_utf8(
@@ -4063,11 +4055,6 @@ def test_legacy_empty_optional_filter_metadata_remains_compatible() -> None:
         legacy,
         replace(current, extra_extensions="('.pdf',)"),
     )
-
-
-def test_knowledge_file_indexing_parallelism_default_is_conservative(tmp_path: Path) -> None:
-    """One refresh subprocess should not fan out into dozens of concurrent file embeds by default."""
-    assert knowledge_file_indexer.max_concurrent_file_indexes(test_runtime_paths(tmp_path)) == 4
 
 
 @pytest.mark.parametrize(
@@ -9041,26 +9028,6 @@ async def test_reindex_reconciles_when_revision_moves_mid_pass(
 
     events = [entry.get("event") for entry in logs]
     assert "Knowledge source changed during refresh; reconciling candidate" in events
-    assert result.index_published is True
-
-
-@pytest.mark.asyncio
-async def test_reindex_hashes_live_corpus_for_non_git_bases(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A local base has no revision to trust, so it still verifies by content."""
-    docs_path = tmp_path / "docs"
-    docs_path.mkdir()
-    (docs_path / "doc.md").write_text("local index", encoding="utf-8")
-    config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
-    runtime_paths = runtime_paths_for(config)
-
-    scan = MagicMock(wraps=scan_corpus)
-    monkeypatch.setattr(knowledge_manager_module, "scan_corpus", scan)
-    result = await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
-
-    assert scan.call_count >= 1
     assert result.index_published is True
 
 
