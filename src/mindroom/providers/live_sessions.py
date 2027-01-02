@@ -97,8 +97,15 @@ class SessionRegistry[Session: LiveProcess]:
         """Start in a reserved slot; a preflight returns None after closing its own process."""
         owned = _OWNED_BY_ROOT.get(storage_root)
         exiting = self._reserve(provider, replaces)
+        launching = False
+
+        async def begin_launch() -> Session | None:
+            nonlocal launching
+            launching = True
+            return await launch()
+
         task = create_background_task(
-            self._launch(provider, launch, exiting, owned),
+            self._launch(provider, begin_launch, exiting, owned),
             name=f"{self._route}_start",
             owner=self,
             context=Context(),
@@ -106,8 +113,8 @@ class SessionRegistry[Session: LiveProcess]:
         )
 
         def stop_waiting() -> None:
-            if exiting is not None and not exiting.closed:
-                task.cancel()  # Nothing has started yet.
+            if exiting is not None and not launching:
+                task.cancel()
 
         try:
             if owned is not None:
@@ -136,7 +143,7 @@ class SessionRegistry[Session: LiveProcess]:
         session = None
         try:
             if exiting is not None:
-                await self._retire(exiting, transfer=True)
+                await asyncio.shield(self._retire(exiting, transfer=True))
             session = await launch()
             if session is not None:
                 if self._shutting_down:
@@ -219,7 +226,7 @@ class SessionRegistry[Session: LiveProcess]:
 
     def retire(self, session: Session, *, error: BaseException | None = None) -> asyncio.Future[None]:
         """Close a process once; its slot can be reserved by a start waiting for the close."""
-        retirement = self._retire(session, transfer=False)
+        retirement = asyncio.shield(self._retire(session, transfer=False))
         if isinstance(error, ProviderError):
             error.session_retirement = retirement
         return retirement
@@ -228,7 +235,7 @@ class SessionRegistry[Session: LiveProcess]:
         for key in [key for key, resting in self.resting.items() if resting is session]:
             del self.resting[key]
 
-    def _retire(self, session: Session, *, transfer: bool) -> asyncio.Future[None]:
+    def _retire(self, session: Session, *, transfer: bool) -> asyncio.Task[None]:
         if session._closing is None:
             self._forget_rest(session)
             self.live.remove(session)
@@ -253,7 +260,7 @@ class SessionRegistry[Session: LiveProcess]:
                 owner=self,
                 context=Context(),
             )
-        return asyncio.shield(session._closing)
+        return session._closing
 
     def _expired(self, key: _RestKey, session: Session) -> bool:
         ttl = self.parked_ttl_seconds if key[2] else self.idle_ttl_seconds

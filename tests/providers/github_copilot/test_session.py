@@ -200,6 +200,7 @@ async def test_only_one_copilot_start_takes_an_exiting_slot(
     assert SESSIONS._slots == 1
 
 
+@pytest.mark.parametrize("as_close_ends", [False, True])
 @pytest.mark.parametrize("one_shot", [False, True])
 async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelled(
     tmp_path: Path,
@@ -207,6 +208,7 @@ async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelle
     clients: _Clients,
     *,
     one_shot: bool,
+    as_close_ends: bool,
 ) -> None:
     """The next request gets the slot, rather than a limit error caused by a request nobody waits for."""
     monkeypatch.setattr(SESSIONS, "max_processes", 1)
@@ -216,6 +218,8 @@ async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelle
     async def hold_close(process: LiveSession) -> None:
         await release.wait()
         await close(process)
+        if as_close_ends:
+            cancelled.cancel()
 
     monkeypatch.setattr(session.LiveSession, "close", hold_close)
     retirement = SESSIONS.retire(old)
@@ -224,8 +228,9 @@ async def test_a_slot_is_free_at_once_when_the_start_waiting_for_it_was_cancelle
         cancelled = asyncio.create_task(_start(tmp_path))
         await asyncio.sleep(0)
         assert not SESSIONS._exiting
-        cancelled.cancel()
-        await asyncio.sleep(0)
+        if not as_close_ends:
+            cancelled.cancel()
+            await asyncio.sleep(0)
         release.set()
         await retirement
         following = await _start(tmp_path / "following")
