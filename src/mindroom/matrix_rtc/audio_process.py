@@ -169,6 +169,7 @@ class ProcessLiveVoiceBridge:
         self._replies: dict[int, asyncio.Future[None]] = {}
         self._next_request = 0
         self._options: LiveVoiceAgentOptions | None = None
+        self._on_own_key_failure: Callable[[], None] | None = None
         self._agent_started = False
         self._encrypted = e2ee_enabled
         self._roster: frozenset[str] = frozenset()
@@ -364,6 +365,10 @@ class ProcessLiveVoiceBridge:
             {"type": "SetFrameKey", "identity": participant_identity, "key": encode_key(key), "index": key_index},
         )
 
+    def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
+        """Report the child's fatal key failure independent of the voice agent's options."""
+        self._on_own_key_failure = handler
+
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Resolve the instructions here, then start GPT-Live in the child."""
         if not isinstance(options, LiveVoiceAgentOptions):
@@ -478,6 +483,8 @@ class ProcessLiveVoiceBridge:
                 respond.cancel()
         elif kind == "Closed":
             self._closed.set()
+        elif kind == "OwnKeyFailure":
+            self._report_own_key_failure()
         else:
             self._dispatch_event(message)
 
@@ -630,6 +637,14 @@ class ProcessLiveVoiceBridge:
         self.clear_screen()
         if self._options is not None and self._options.on_session_terminated is not None:
             self._options.on_session_terminated(retryable)
+
+    def _report_own_key_failure(self) -> None:
+        if self._close_task is None:
+            # A fatal notification owns this exit; EOF and late Terminated events must not report it again.
+            self._termination_reported = True
+            self.begin_close()
+            if self._on_own_key_failure is not None:
+                self._on_own_key_failure()
 
     @staticmethod
     async def _wait_any(*events: asyncio.Event, limit_s: float) -> bool:

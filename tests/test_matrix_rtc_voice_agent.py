@@ -9,7 +9,7 @@ import sys
 import time
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -122,10 +122,12 @@ class _FakeE2EERoom:
 
     def __init__(self) -> None:
         self.local_participant = MagicMock()
+        self.local_participant.track_publications = {}
         self.cryptors: list[_FakeCryptor] = []
         self.slots: dict[tuple[str, int], bytes] = {}
         self.log: list[tuple[object, ...]] = []
         self.listeners: dict[str, list[Callable[..., object]]] = {}
+        self.disconnect = AsyncMock()
         self.e2ee_manager = SimpleNamespace(
             enabled=True,
             key_provider=SimpleNamespace(set_key=self._set_key),
@@ -144,6 +146,16 @@ class _FakeE2EERoom:
     def key_used_by(self, cryptor: _FakeCryptor) -> bytes | None:
         """The secret the native sender encrypts its next frame with."""
         return self.slots.get((cryptor.participant_identity, cryptor.key_index))
+
+    def publish_local_track(self, sid: str) -> SimpleNamespace:
+        track = SimpleNamespace(muted=False)
+
+        def mute() -> None:
+            track.muted = True
+
+        track.mute = mute
+        self.local_participant.track_publications[sid] = SimpleNamespace(track=track)
+        return track
 
     def on(self, event: str, callback: Callable[..., object]) -> Callable[..., object]:
         self.listeners.setdefault(event, []).append(callback)
@@ -262,6 +274,38 @@ async def test_reconnect_moves_a_sender_whose_publish_event_was_suppressed(monke
     room.emit("reconnected")
 
     assert during_reconnect.key_indices == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [None, "local_track_published", "local_track_republished", "reconnected"])
+async def test_own_key_failure_mutes_publication_before_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    event: str | None,
+) -> None:
+    """Mute even when shutdown has not run, and silence late publications while disconnecting."""
+    bridge, room = await _connected_e2ee_bridge(monkeypatch)
+    bridge.set_frame_key(_OWN, b"1" * 16, 1)
+    track = room.publish_local_track("TR_AUDIO")
+    failed = Mock(side_effect=RuntimeError("synthetic sender switch failure"))
+    monkeypatch.setattr(room.new_cryptor(_OWN, "TR_AUDIO"), "set_key_index", failed)
+    report = Mock()
+    bridge.set_own_key_failure_handler(report)
+
+    if event is None:
+        bridge.set_frame_key(_OWN, b"2" * 16, 2)
+    else:
+        room.emit(event)
+
+    report.assert_called_once_with()
+    assert track.muted
+    late_track = room.publish_local_track("TR_LATE")
+    room.emit("local_track_published")
+    assert late_track.muted
+    failed.assert_called_once()
+    await asyncio.sleep(0)
+    room.disconnect.assert_awaited_once()
+    await bridge.aclose()
+    room.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1932,6 +1976,28 @@ async def test_remote_key_never_leaves_data_sender_on_remote_index(monkeypatch: 
         assert bridge.data_encryption_ready()
     room.e2ee_manager.enabled = False
     assert not bridge.data_encryption_ready()
+
+
+@pytest.mark.asyncio
+async def test_failed_data_key_restore_stops_local_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A data send that cannot restore the active slot also stops the call's local tracks."""
+    bridge, room = await _connected_e2ee_bridge(monkeypatch)
+    bridge.set_frame_key(_OWN, b"K" * 16, 1)
+    track = room.publish_local_track("TR_AUDIO")
+    report = Mock()
+    bridge.set_own_key_failure_handler(report)
+    failure = Mock(side_effect=RuntimeError("synthetic data key restore failure"))
+    monkeypatch.setattr(room.e2ee_manager.key_provider, "set_key", failure)
+
+    try:
+        assert not bridge.data_encryption_ready()
+        assert track.muted
+        assert not bridge.data_encryption_ready()
+        report.assert_called_once_with()
+        failure.assert_called_once_with(_OWN, b"K" * 16, 1)
+    finally:
+        await bridge.aclose()
+    room.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio

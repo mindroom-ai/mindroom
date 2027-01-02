@@ -900,7 +900,9 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             try:
                 self._room.e2ee_manager.key_provider.set_key(publisher, sender_key, 0)
             finally:
-                self._restore_data_key()
+                if not self._restore_data_key():
+                    msg = "Cannot restore the local data key for the screen receiver"
+                    raise RuntimeError(msg)
 
         # Each grant binds its own callbacks; a retired reader cannot report a later grant.
         self._set_screen(

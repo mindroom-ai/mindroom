@@ -72,6 +72,7 @@ class _AudioChild:
         self._writer = writer
         self._bridge_factory = bridge_factory
         self._bridge: Any = None
+        self._own_key_failed = False
         self._desktop: LiveRelay | None = None
         self._requests: set[asyncio.Task[None]] = set()
         self._responses: dict[int, asyncio.Future[CallAgentResponse]] = {}
@@ -83,8 +84,8 @@ class _AudioChild:
     async def serve(self) -> None:
         """Handle messages until ``Close`` or end of stream; always close the bridge."""
         try:
-            while (message := await read_frame(self._reader)) is not None:
-                if await self._handle(message):
+            while not self._own_key_failed and (message := await read_frame(self._reader)) is not None:
+                if self._own_key_failed or await self._handle(message):
                     return
         finally:
             await self._close_bridge()
@@ -94,6 +95,7 @@ class _AudioChild:
         kind = message["type"]
         if kind == "Start":
             self._bridge = self._bridge_factory(message["local_identity"], message["e2ee"])
+            self._bridge.set_own_key_failure_handler(self._report_own_key_failure)
         elif kind == "SetRoster":
             self._bridge.set_participant_identities(frozenset(message["identities"]))
         elif kind == "VacateRoster":
@@ -118,6 +120,11 @@ class _AudioChild:
         else:
             self._handle_desktop(message)
         return False
+
+    def _report_own_key_failure(self) -> None:
+        if not self._closed and not self._own_key_failed:
+            self._own_key_failed = True
+            self._send({"type": "OwnKeyFailure"})
 
     def _handle_screen(self, message: dict[str, Any]) -> None:
         kind = message["type"]
@@ -367,6 +374,9 @@ async def _serve_socket(fd: int) -> int:
         return 1
     finally:
         writer.close()
+        # Flush any final events, including a fatal key notice, before the process exits.
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
     return 0
 
 

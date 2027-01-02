@@ -57,6 +57,8 @@ _MEMBERSHIP_REFRESH_RETRY_MS = 60 * 1000
 _KEY_DISTRIBUTION_RETRY_DELAYS_S = (1.0, 5.0, 30.0)
 
 _MATRIX_NETWORK_ERRORS = (nio.exceptions.ProtocolError, OSError, aiohttp.ClientError)
+_OWN_KEY_FAILURE = "own_key_install_failed"
+_OWN_KEY_FAILURE_NOTICE = "Encrypted call error: the agent left because it could not switch keys."
 
 
 class CallJoinError(RuntimeError):
@@ -92,7 +94,11 @@ class VoiceBridgeLike(Protocol):
         ...
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
-        """Install a media frame key for one participant."""
+        """Install a frame key; report fatal local failures through the registered handler."""
+        ...
+
+    def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
+        """Report a fatal local key failure during an install or a media event, even before agent startup."""
         ...
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
@@ -143,7 +149,7 @@ class CallSessionDeps:
     #: Awaited once after the session fully stopped (transcript finalization).
     on_stopped: Callable[[], Coroutine[None, None, None]] | None = None
     #: Publish a safe, actionable failure notice into the Matrix room.
-    on_failure: Callable[[str], Coroutine[None, None, None]] | None = None
+    on_failure: Callable[[str], None] | None = None
     #: Fence the process bridge synchronously, before cancellation or Matrix cleanup can yield.
     begin_bridge_close: Callable[[], None] | None = None
 
@@ -185,6 +191,8 @@ class CallSession:
     _undelivered_key_device_ids: frozenset[str] = field(default_factory=frozenset, init=False)
     _reported_failure_codes: set[str] = field(default_factory=set, init=False)
     _preparing_agent: asyncio.Task[CallVoiceAgentOptions] | None = field(default=None, init=False)
+    _starting: asyncio.Task[None] | None = field(default=None, init=False)
+    _own_key_failed: bool = field(default=False, init=False)
     #: When each start step finished, in ``time.monotonic()`` seconds.
     start_stages: dict[str, float] = field(default_factory=dict, init=False)
 
@@ -200,6 +208,11 @@ class CallSession:
     def members(self) -> tuple[CallMember, ...]:
         """Return the Matrix call roster this session last applied."""
         return tuple(self._members)
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the session has begun stopping, even if cleanup is still running."""
+        return self._stopped
 
     def exclusive_sender_key(self, member: CallMember) -> bool:
         """No screen-derived speech while a previously shared voice key could still be active."""
@@ -248,9 +261,12 @@ class CallSession:
                 task.exception()
 
         preparing: asyncio.Task[CallVoiceAgentOptions] | None = None
+        self._starting = asyncio.current_task()
         try:
             # A caller whose access went while the service was discovered gets no agent built.
             self._require_start_allowed()
+            if self.e2ee_enabled:
+                self.deps.bridge.set_own_key_failure_handler(self._fail_own_key)
             preparing = self._preparing_agent = asyncio.create_task(
                 self.deps.prepare_agent(),
                 name=f"matrix_rtc_prepare_agent_{self.room_id}",
@@ -279,19 +295,26 @@ class CallSession:
             # Shielded: a cancelled start leaves the media at once instead of after an agent build drains.
             options = self._agent_options = await asyncio.shield(preparing)
             self._require_start_allowed()
-            try:
-                await self.deps.bridge.start_agent(options)
-            except Exception as error:
-                if isinstance(error, CallJoinError):
-                    raise
-                msg = f"Voice agent start failed: {error}"
-                raise CallJoinError(msg) from error
+            await self._start_agent(options)
             stages["agent_started"] = time.monotonic()
             self._require_start_allowed()
         except BaseException as error:
             await self._end_failed_start(error, preparing)
+            if self._own_key_failed and isinstance(error, asyncio.CancelledError) and error.args == (_OWN_KEY_FAILURE,):
+                self._require_start_allowed()
             raise
+        finally:
+            self._starting = None
         logger.info("call_joined", room_id=self.room_id, identity=self._local_identity)
+
+    async def _start_agent(self, options: CallVoiceAgentOptions) -> None:
+        try:
+            await self.deps.bridge.start_agent(options)
+        except CallJoinError:
+            raise
+        except Exception as error:
+            msg = f"Voice agent start failed: {error}"
+            raise CallJoinError(msg) from error
 
     async def _end_failed_start(
         self,
@@ -303,6 +326,10 @@ class CallSession:
             preparing.cancel()
         try:
             await self.stop()
+        except Exception:
+            # The manager logs the tracked stop failure separately; preserve the startup outcome.
+            if self.deps.on_stop_started is None:
+                raise
         finally:
             if preparing is not None:
                 # The real agent build finishes before it takes a cancellation, and none may outlive the start.
@@ -317,6 +344,8 @@ class CallSession:
 
     def _require_start_allowed(self) -> None:
         """Abort before the next call-start side effect when ownership was revoked or the agent's preparation failed."""
+        if self._own_key_failed and self.deps.start_is_allowed():
+            raise CallJoinError(_OWN_KEY_FAILURE_NOTICE)
         if self._stopped or not self.deps.start_is_allowed():
             raise CallStartRevokedError
         preparing = self._preparing_agent
@@ -347,9 +376,9 @@ class CallSession:
             self.deps.bridge.vacate_roster()
 
     def on_key_received(self, received: ReceivedFrameKey, *, sender: nio.AuthenticatedDevice | None = None) -> bool:
-        """Install a current participant's frame key and report roster admission."""
+        """Handle an inbound frame key; return false when the manager should buffer it."""
         if self._stopped:
-            return True
+            return not self._own_key_failed  # Only fatal cleanup expects a replacement session.
         member = next(
             (
                 candidate
@@ -386,6 +415,8 @@ class CallSession:
                 else:
                     self._caller_frame_key = admitted
         self.deps.bridge.set_frame_key(inbound.participant_identity, inbound.key, inbound.key_index)
+        if self._stopped:
+            return False  # A synchronous fatal callback needs this event on the replacement.
         logger.info(
             "call_frame_key_installed",
             room_id=self.room_id,
@@ -551,26 +582,31 @@ class CallSession:
         if code in self._reported_failure_codes or self.deps.on_failure is None:
             return
         self._reported_failure_codes.add(code)
-        self._spawn(self.deps.on_failure(message))
+        self.deps.on_failure(message)
 
     def _apply_own_key(self, key: bytes, key_index: int, generation: int) -> None:
         # Only a newer generation applies, so an older key never takes slot 0 or our senders back.
         if self._stopped or generation <= self._applied_key_generation:
             return
-        try:
-            self.deps.bridge.set_frame_key(self._local_identity, key, key_index)
-        except Exception:
-            # Fail closed: end the call rather than keep sending on a key that should have retired.
-            logger.exception("call_own_key_install_failed", room_id=self.room_id, key_index=key_index)
-            self._stopped = True
-            options = self._agent_options
-            if options is None or options.on_session_terminated is None:
-                raise
-            if options.on_session_error is not None:
-                options.on_session_error("Encrypted call error: the agent left because it could not switch keys.")
-            options.on_session_terminated(True)
+        self.deps.bridge.set_frame_key(self._local_identity, key, key_index)
+        if not self._stopped:
+            self._applied_key_generation = generation
+
+    def _fail_own_key(self) -> None:
+        """Stop without the room lock, then let the manager retry the join or replace the active session."""
+        if self._stopped:
             return
-        self._applied_key_generation = generation
+        self._own_key_failed = True
+        starting = self._starting
+        if starting is not None and starting is not asyncio.current_task() and not starting.cancelling():
+            # A child or SDK event may fail while startup is waiting on the agent or a provider.
+            starting.cancel(_OWN_KEY_FAILURE)
+        self.begin_stop()
+        self._report_failure_once(_OWN_KEY_FAILURE, _OWN_KEY_FAILURE_NOTICE)
+        if starting is None and self._agent_options is not None:
+            terminate = self._agent_options.on_session_terminated
+            if terminate is not None:
+                terminate(True)
 
     def _sync_bridge_participants(self) -> None:
         """Apply the authoritative Matrix call roster to the SFU bridge."""

@@ -132,6 +132,7 @@ class FakeLiveBridge:
         self.calls: list[tuple[object, ...]] = []
         self.options: LiveVoiceAgentOptions | None = None
         self.connect_error: Exception | None = None
+        self.on_own_key_failure: Callable[[], None] | None = None
         self.on_close: Callable[[], Awaitable[None]] | None = None
         self.closed = False
         self.block_start = False
@@ -156,6 +157,10 @@ class FakeLiveBridge:
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Record the frame key."""
         self.calls.append(("key", participant_identity, key, key_index))
+
+    def set_own_key_failure_handler(self, handler: Callable[[], None]) -> None:
+        """Record the callback independently of the speech agent's lifetime."""
+        self.on_own_key_failure = handler
 
     latest: LatestScreenFrame | None = None
     matched: Callable[[str, int], None] | None = None
@@ -580,6 +585,7 @@ async def proxy_bridge(
     *,
     encrypted: bool = True,
     hang_on_close: bool = False,
+    local_identity: str = "@bot:x:DEV",
 ) -> AsyncIterator[tuple[ProcessLiveVoiceBridge, list[FakeLiveBridge], list[InProcessChild]]]:
     """Build a ``ProcessLiveVoiceBridge`` whose child runs in-process with a fake media bridge."""
     bridges: list[FakeLiveBridge] = []
@@ -590,7 +596,7 @@ async def proxy_bridge(
         children.append(InProcessChild(child_socket, bridges, hang_on_close=hang_on_close))
         return main_socket, children[-1]
 
-    bridge = ProcessLiveVoiceBridge(local_identity="@bot:x:DEV", e2ee_enabled=encrypted, start_child=start_child)
+    bridge = ProcessLiveVoiceBridge(local_identity=local_identity, e2ee_enabled=encrypted, start_child=start_child)
     try:
         yield bridge, bridges, children
     finally:
@@ -631,6 +637,53 @@ async def test_proxy_queues_roster_before_connect() -> None:
             ("key", "@a:x:D1", key, 2),
             ("connect", SfuGrant(url="wss://sfu", jwt="j")),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("started", "identity"),
+    [(False, "@bot:x:DEV"), (True, "@caller:x:DEV"), (True, None)],
+    ids=["before-options", "caller-update", "room-event"],
+)
+async def test_child_own_key_failure_is_delivered_once_over_ipc(
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+    identity: str | None,
+) -> None:
+    """Report the install failure itself, not a generic exit or late termination."""
+    main = _main_side()
+    failures: list[bool] = []
+    async with proxy_bridge() as (bridge, media, children):
+        await bridge.connect(SfuGrant(url="wss://sfu", jwt="j"))
+        if started:
+            await bridge.start_agent(main.options())
+            options = media[0].options
+            assert options is not None
+            assert options.on_session_terminated is not None
+            terminate = options.on_session_terminated
+
+            async def report_late_close() -> None:
+                terminate(True)
+
+            media[0].on_close = report_late_close
+        bridge.set_own_key_failure_handler(lambda: failures.append(True))
+        report = media[0].on_own_key_failure
+        assert report is not None
+        if identity is None:
+            report()
+            report()
+        else:
+            # An inbound command may fail locally while restoring our own sender.
+            monkeypatch.setattr(media[0], "set_frame_key", lambda *_: report())
+            bridge.set_frame_key(identity, b"K" * 16, 1 if started else 0)
+
+        await _until(lambda: bool(failures))
+        await asyncio.wait_for(children[0].wait(), 5)
+        await bridge.aclose()
+
+        assert media[0].closed
+        assert failures == [True]
+        assert main.terminated == []
 
 
 @pytest.mark.asyncio
