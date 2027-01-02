@@ -60,7 +60,7 @@ describe("Schedules", () => {
     expect(screen.queryByTestId("create-button")).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText("Search schedules..."), {
-      target: { value: "inbox" },
+      target: { value: "urgent mail" },
     });
     expect(screen.getByText("Quiet inbox check")).toBeInTheDocument();
     expect(screen.queryByText("Visible status check")).not.toBeInTheDocument();
