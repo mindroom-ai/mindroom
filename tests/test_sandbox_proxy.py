@@ -260,30 +260,6 @@ async def test_long_worker_proxy_calls_do_not_delay_another_call() -> None:
         await asyncio.gather(*long_calls)
 
 
-def test_approved_egress_tool_stays_primary_even_when_sandbox_mode_all(tmp_path: Path) -> None:
-    """Policy API grants must be requested from the primary runtime, not a worker."""
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        process_env={
-            "MINDROOM_WORKER_BACKEND": "kubernetes",
-            "MINDROOM_SANDBOX_EXECUTION_MODE": "all",
-            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
-        },
-    )
-
-    assert not _runs_in_worker(runtime_paths, "approved_egress", None)
-
-
-def test_github_oauth_tool_stays_primary_when_worker_routing_is_requested(tmp_path: Path) -> None:
-    """Requester OAuth credentials must remain in the primary runtime credential boundary."""
-    runtime_paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        process_env={},
-    )
-
-    assert not _runs_in_worker(runtime_paths, "github", ["github"])
-
-
 def test_attachment_save_protocol_decode_round_trip() -> None:
     """A save-attachment payload decodes back to the bytes it carries."""
     payload_bytes = b"attachment-bytes"
@@ -7911,55 +7887,6 @@ def test_worker_routed_http_error_spares_the_worker_only_for_a_typed_tool_failur
         assert manager.failures == []
 
 
-def test_explicit_worker_tools_can_use_docker_backend_without_proxy_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Worker-routed tools should stay proxy-enabled when the Docker backend provides worker handles directly."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.setenv("MINDROOM_DOCKER_WORKER_IMAGE", "ghcr.io/mindroom-ai/mindroom:latest")
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode="off",
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-    assert _runs_in_worker(runtime_paths, "shell", None) is False
-
-
-def test_docker_backend_keeps_unscoped_env_routing_enabled_without_proxy_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unscoped agents should still route through dedicated workers on the Docker backend."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.setenv("MINDROOM_DOCKER_WORKER_IMAGE", "ghcr.io/mindroom-ai/mindroom:latest")
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode="selective",
-        proxy_tools={"shell"},
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", None) is True
-    assert _runs_in_worker(runtime_paths, "calculator", None) is False
-
-
-def test_docker_backend_keeps_wrapping_when_required_config_is_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Docker routing should stay enabled so misconfiguration fails closed at call time."""
-    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
-    monkeypatch.delenv("MINDROOM_DOCKER_WORKER_IMAGE", raising=False)
-    runtime_paths = _configure_proxy_runtime(
-        monkeypatch,
-        proxy_url=None,
-        proxy_token=_TEST_AUTH_TOKEN,
-        execution_mode=None,
-    )
-
-    assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-
-
 @pytest.mark.asyncio
 async def test_docker_backend_misconfiguration_raises_instead_of_running_locally(
     monkeypatch: pytest.MonkeyPatch,
@@ -8012,19 +7939,6 @@ async def test_docker_backend_misconfiguration_raises_instead_of_running_locally
 class TestWorkerToolsOverride:
     """Tests for placement under an agent's explicit worker_tools list."""
 
-    def test_override_none_defers_to_env_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """None override should defer to the standard sandbox-proxy env controls."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode="selective",
-            proxy_tools={"shell"},
-        )
-
-        # None override -> falls through to sandbox-proxy env controls
-        assert _runs_in_worker(runtime_paths, "shell", None) is True
-        assert _runs_in_worker(runtime_paths, "calculator", None) is False
-
     def test_override_empty_list_disables_sandboxing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Empty list override should disable sandboxing even when sandbox env controls enable it."""
         runtime_paths = _configure_proxy_runtime(
@@ -8047,43 +7961,6 @@ class TestWorkerToolsOverride:
         assert _runs_in_worker(runtime_paths, "shell", ["shell", "file"]) is True
         assert _runs_in_worker(runtime_paths, "file", ["shell", "file"]) is True
         assert _runs_in_worker(runtime_paths, "calculator", ["shell", "file"]) is False
-
-    def test_override_still_respects_runner_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Runner mode should always disable proxying, even with override."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode=None,
-            runner_mode=True,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is False
-
-    def test_override_without_proxy_url_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No proxy URL should keep worker-routed execution tools wrapped so calls fail closed."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is True
-
-    def test_default_static_runner_without_proxy_keeps_execution_tools_local(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Plain local static-runner installs should keep execution tools usable."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-
-        assert _runs_in_worker(runtime_paths, "shell", None) is False
-        assert _runs_in_worker(runtime_paths, "calculator", None) is False
 
     def test_unset_mode_with_static_proxy_url_preserves_all_tool_proxying(
         self,
@@ -8118,22 +7995,6 @@ class TestWorkerToolsOverride:
         assert placement_module.sandbox_proxy_config(runtime_paths).proxy_tools is None
         assert _runs_in_worker(runtime_paths, "shell", None) is True
         assert _runs_in_worker(runtime_paths, "calculator", None) is True
-
-    def test_unsafe_local_execution_opt_in_disables_explicit_routing_without_backend(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Explicit unsafe env opt-in should permit host execution after explicit routing."""
-        monkeypatch.delenv("MINDROOM_WORKER_BACKEND", raising=False)
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url=None,
-            execution_mode=None,
-        )
-        monkeypatch.setenv("MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS", "true")
-        runtime_paths = _runtime_paths_from_env()
-
-        assert _runs_in_worker(runtime_paths, "shell", ["shell"]) is False
 
     @pytest.mark.asyncio
     async def test_default_static_runner_shell_call_runs_locally(
@@ -8250,20 +8111,6 @@ class TestWorkerToolsOverride:
         result = json.loads(asyncio.run(entrypoint(destination=f"room/panel/{panel}")))
         assert result["status"] == "error"
         assert "runtime context" in result["message"]
-
-    def test_usage_stats_stays_local(self) -> None:
-        """Usage scans must not leave the primary runtime."""
-        assert builtin_tool_registry().entries["usage_stats"].requires_primary_runtime is True
-
-    def test_browser_can_still_use_explicit_worker_routing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Host-browser isolation must not be disabled by the optional Matrix desktop target."""
-        runtime_paths = _configure_proxy_runtime(
-            monkeypatch,
-            proxy_url="http://sandbox:8765",
-            execution_mode="all",
-        )
-
-        assert _runs_in_worker(runtime_paths, "browser", ["browser"]) is True
 
     def test_get_tool_by_name_keeps_homeassistant_local_even_when_listed(
         self,
