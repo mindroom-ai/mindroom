@@ -79,6 +79,9 @@ async def test_a_tool_turn_runs_on_the_signed_in_subscription(tmp_path: Path, mo
         return record
 
     first = await turn("run-1")
+    [idle] = session_module.SESSIONS.resting.values()
+    # Claude Code made no request of its own, such as one that names the terminal.
+    assert idle.ledger == idle.counted
     answers = [message for message in messages if message.role == "assistant"]
     messages.append(Message(role="user", content="Reply with only the word DONE."))
     second = await turn("run-2")
@@ -96,7 +99,5 @@ async def test_a_tool_turn_runs_on_the_signed_in_subscription(tmp_path: Path, mo
     # The requests after the first continue the same Claude Code turn, so they read its prompt from the cache.
     assert answers[-1].metrics.tokens.cache_read_tokens > 0
     assert all(message.metrics.tokens.output_tokens > 0 for message in answers)
-    # Claude Code made no request of its own, such as one that names the terminal.
-    assert all(message.metrics.tokens.input_tokens == message.metrics.context.input_tokens for message in answers)
     # MindRoom's history is the only record of the conversation.
     assert _transcripts() == transcripts
